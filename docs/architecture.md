@@ -1,0 +1,86 @@
+# Architecture and extensions
+
+## Request and snapshot
+
+The CLI and newline-delimited MCP bridge connect to a private Unix socket in `~/.semledger`. Set `SEMLEDGER_HOME` to an absolute, private, short directory outside all source trees for another namespace. The daemon holds an exclusive lock for its lifetime. A disconnected client reconnects on the next query. A stale socket is replaced only by the lock holder. A daemon serves one local account. Do not share its data directory with other users. Index rows contain excerpts of source and previews contain edit text.
+
+1. Canonicalize the required root. No active project is stored on the server. A library client can construct `Ledger::new(private_existing_directory)` and pass a JSON request to `query`.
+2. Read Git prefix and HEAD. A shared baseline maps this revision and prefix to tracked paths and Git blob IDs. Unborn or non-Git roots use the first observed snapshot. SHA-1 is used only for comparing ordinary Git objects. SHA-256 repositories, checkout filters, ignored tracked files and line-ending transformations can inflate the delta. A rename counts as removal plus addition.
+3. Walk source files using ignore rules and skip symlinks, .git, target, node_modules, .venv, __pycache__, obj, dist, .next and .cache. UTF-8 files over 2 MiB and invalid source encodings are reported as skipped. Non-UTF-8 paths can fail a request. Metadata stamps include inode, length, change and modification times. On a changed stamp, hash bytes and look up a grammar/version-specific BLAKE3 key. A miss parses one file with Tree-sitter, persists flat facts, then drops the tree. The materialized path map for each root includes unchanged paths for fast joins. Only facts are shared by content. This costs O(paths per checkout) extra metadata and an O(files) scan per request.
+4. Compare graph summaries. Invalidate memoized traces that read affected definitions, including previously missing targets. File deletion invalidates readers of the old blob. A change to HEAD, observed configs, lockfiles, skipped paths, RUSTUP_TOOLCHAIN or VIRTUAL_ENV resets root memos. The config list is in [index.rs](../src/index.rs). Arbitrary installed dependency changes and compiler binaries are outside the parser fingerprint. LSP answers are never reused across sessions. Restart after changing daemon environment. Run verify if filesystem stamps are unreliable.
+5. Readers share WAL snapshots. A deferred transaction losing a write race retries with an immediate writer transaction. Concurrent external writes can race a scan. The next request reconciles again. A rename preview compares full content generations on both sides of the LSP call. Apply rehashes the workspace and every affected document, validates non-overlapping identifier ranges, stages replacements beside originals and checks again before persistence. Avoid external writes during apply. Tokens are local content hashes. There is no global filesystem transaction, rollback, collision proof or guarantee the server found every reference.
+
+SQLite cache is capped at about 8 MiB per connection. Each root retains up to 256 effect memos. Old blobs are collected by clean. SQLite may retain free pages. Unused previews remain in the private directory until removed. Use a separate data directory for sensitive runs and retire it after stopping its daemon. No source or project is uploaded by Semledger.
+
+`SEMLEDGER_WORKERS` controls concurrent request slots (default 6, range 1–32). One semantic worker runs at a time. It starts on demand and is unloaded immediately, including its process group. This avoids resident duplicate language servers and trades latency for isolation. `SEMLEDGER_MIB` defaults to 2048 per daemon. The sampled guard sums RSS of the daemon and its descendants via ps during long scans and LSP waits. It aborts on an observed excess. Sampling can miss peaks, ps may be unavailable, shared pages can be counted twice, external processes can detach, and individual allocations can exceed the threshold. This is a soft limit. The benchmark independently includes CLI processes.
+
+## Evidence
+
+An effect trace uses breadth-first traversal, at most 256 expanded symbols, depth 32, a bounded queue and a target of 256 sites. Limit hits are reported as incomplete. Each expanded symbol keeps one representative chain. Multiple paths and cycles through already visited nodes can collapse. Direct repeated event sites survive. Names are exact. Simple named import aliases are normalized for calls. Qualified targets without a model remain unknown. Cross-language matches, ambiguous definitions and missing dependencies are reported conservatively. Row queries show candidates, including qualified calls by terminal name. The engine does not model runtime dispatch, reflection, general import resolution, data flow, receiver types, macro expansion, execution order or path feasibility.
+
+| Evidence | Meaning |
+|---|---|
+| proven | A particular syntactic operation exists at the reported site. Execution is still conditional. |
+| inferred | A spelling, call edge, risk or server answer supports a hypothesis. |
+| declared | A user model or contract made the claim. |
+| unknown | No applicable evidence, unresolved boundary or analysis limit. |
+
+Assignments can be local or repeat-safe. Compound updates, increments and repeated events warrant review. A database write alone leaves idempotence unknown. A transaction call does not establish coverage, isolation or rollback. Assertions indicate checks that might be disabled. No property query certifies purity or determinism. The possible-conflicts list reports declared positive guarantees with opposing risk evidence.
+
+Place a data-only `.semledger.json` in the queried root:
+
+```json
+{
+  "models": {"orders.save": ["db.write"], "clock.read": ["time"]},
+  "contracts": {
+    "submit": {"purity": true, "idempotence": true, "invariants": ["amount > 0"]},
+    "notify": {"effects": ["event"], "transactions": "after commit"}
+  }
+}
+```
+
+Models match the exact callee expression. Use db.read, db.write, network, fs.read, fs.write, event, mutation.assign, mutation.increment, time, random, error or transaction. Custom labels appear in traces. Only known labels drive the built-in property rules. Models override the corresponding traversal. Configuration is trusted data. Incorrect contracts can mislead readers.
+
+## Providers
+
+The following isolated setup matches the macOS smoke run. Use Node 24, .NET SDK 10 and Python 3. Run from the repository after building the release binary.
+
+```sh
+lab=$(mktemp -d)
+npm install --prefix "$lab" typescript@5.9.3 typescript-language-server@6.1.0 pyright@1.1.414
+dotnet tool install --tool-path "$lab/bin" csharp-ls --version 0.22.0
+rustup component add --toolchain 1.91.0 rust-analyzer rust-src
+export RUSTUP_TOOLCHAIN=1.91.0
+export PATH="$lab/node_modules/.bin:$lab/bin:$PATH"
+python3 scripts/live.py
+```
+
+TypeScript 7.0.2 lacked the tsserver.js expected by this provider. A workspace TypeScript installation takes precedence over the sibling npm installation. The direct Rust worker needs a usable rust-analyzer proxy or executable in PATH. On startup the client requests UTF-16, checks static capabilities, handles configuration requests, push diagnostics and pull diagnostics, and retries transient content-modified errors with a deadline. Server versions come from initialization, a nearby npm manifest or a configured fallback. Missing information is null. Dynamic registration, interactive server requests and all provider-specific initialization settings are not fully supported.
+
+The trusted daemon directory can contain `providers.json` with an ordered list. No shell is involved. The first matching successful provider wins, followed by built-in candidates. Frontends cannot supply an arbitrary executable. Example:
+
+```json
+[
+  {"language":"python","command":"basedpyright-langserver","args":["--stdio"]},
+  {"language":"python","command":"/opt/tools/pyright-langserver","args":["--stdio"],"version":"1.1.414"}
+]
+```
+
+## Language extensions
+
+A grammar module and a provider can be installed independently. This example registers an alternate Python dialect extension in a library client. The equivalent [integration test](../tests/e2e.rs) checks the line and a missing provider. For the packaged CLI register the same module in `parser::modules()`. Use a fresh module ID when changing extraction semantics.
+
+```rust
+use semledger::{Ledger, parser::Module};
+let mut ledger = Ledger::new(private_directory);
+ledger.modules.push(Module {
+    id: "demo",
+    extract: None,
+    extensions: &["pys"],
+    grammar: || tree_sitter_python::LANGUAGE.into(),
+    definitions: &["function_definition"],
+    calls: &["call"],
+});
+```
+
+Supply a Tree-sitter grammar compatible with the pinned API. The generic visitor expects name fields and function, constructor, macro or type fields on call nodes. For other conventions set extract to a function taking the root node, source string and mutable fact vector. It can replace or augment the generic facts before the AST is dropped. The test overrides the signature through that hook. The storage and daemon protocol are independent of these rules.

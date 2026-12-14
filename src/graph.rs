@@ -1,0 +1,332 @@
+use crate::*;
+use rusqlite::{params, Connection};
+use std::collections::{BTreeSet, VecDeque};
+
+pub struct Graph<'a> {
+    pub c: &'a Connection,
+    pub root: &'a str,
+    pub config: Value,
+}
+impl Graph<'_> {
+    fn rows(
+        &self,
+        kind: &str,
+        name: &str,
+        scope: Option<(&str, &str)>,
+        limit: usize,
+    ) -> Result<Vec<Value>> {
+        let mut sql=String::from("SELECT path,line,col,name,owner,detail FROM facts t JOIN files f ON f.blob=t.blob WHERE f.root=?1 AND kind=?2");
+        if !name.is_empty() {
+            sql.push_str(" AND name=?3")
+        } else {
+            sql.push_str(" AND ?3=''")
+        }
+        if scope.is_some() {
+            sql.push_str(" AND path=?4 AND owner=?5")
+        } else {
+            sql.push_str(" AND ?4='' AND ?5=''")
+        }
+        sql.push_str(" ORDER BY path,line,col LIMIT ?6");
+        let (path, owner) = scope.unwrap_or_default();
+        let mut stmt = self.c.prepare_cached(&sql)?;
+        let rows = stmt
+            .query_map(params![self.root, kind, name, path, owner, limit], |r| {
+                Ok(json!({
+                    "path":r.get::<_,String>(0)?,
+                    "line":r.get::<_,i64>(1)?,
+                    "column":r.get::<_,i64>(2)?,
+                    "name":r.get::<_,String>(3)?,
+                    "owner":r.get::<_,String>(4)?,
+                    "detail":r.get::<_,String>(5)?
+                }))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+    pub fn query(&self, op: &str, name: &str, limit: usize) -> Result<Value> {
+        let mut rows = vec![];
+        match op {
+            "symbols" | "definitions" | "references" | "imports" | "types" | "implementations"
+            | "diagnostics" | "callers" => {
+                rows = self.rows(
+                    match op {
+                        "symbols" => "definitions",
+                        "callers" => "calls",
+                        _ => op,
+                    },
+                    name,
+                    None,
+                    limit + 1,
+                )?;
+            }
+            "callees" => {
+                for d in self.rows("definitions", name, None, limit + 1)? {
+                    rows.extend(self.rows(
+                        "calls",
+                        "",
+                        Some((strv(&d, "path"), &key(&d))),
+                        limit + 1,
+                    )?);
+                    if rows.len() > limit {
+                        break;
+                    }
+                }
+            }
+            "impact" => {
+                let mut queue = VecDeque::from([name.to_string()]);
+                let mut seen = BTreeSet::new();
+                while let Some(n) = queue.pop_front() {
+                    if !seen.insert(n.clone()) {
+                        continue;
+                    }
+                    for row in self.rows("calls", &n, None, limit + 1)? {
+                        queue.push_back(strv(&row, "owner").split('@').next().unwrap().into());
+                        rows.push(row);
+                    }
+                    if rows.len() > limit {
+                        break;
+                    }
+                }
+            }
+            "effects" | "purity" | "determinism" | "idempotence" | "transactions"
+            | "invariants" => return self.effects(name),
+            _ => bail!("unsupported operation {op}"),
+        }
+        let truncated = rows.len() > limit;
+        rows.truncate(limit);
+        Ok(
+            json!({"evidence":"inferred","basis":"syntax and spelling; no binding guarantee","items":rows,"truncated":truncated}),
+        )
+    }
+    fn effects(&self, name: &str) -> Result<Value> {
+        let p = params![self.root, name];
+        if let Some(data) = self
+            .c
+            .query_row("SELECT result FROM memo WHERE root=? AND name=?", p, |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+        {
+            let mut result: Value = serde_json::from_str(&data)?;
+            result["cached"] = json!(true);
+            return Ok(result);
+        }
+        let mut deps = BTreeSet::new();
+        let mut queue = VecDeque::from([(name.to_owned(), Vec::<Value>::new())]);
+        let mut events = vec![];
+        let mut expanded = BTreeSet::new();
+        let mut truncated = false;
+        while let Some((symbol, chain)) = queue.pop_front() {
+            if expanded.len() >= 256 || events.len() >= 256 || chain.len() > 32 {
+                truncated = true;
+                break;
+            }
+            deps.insert(symbol.clone());
+            if !expanded.insert(symbol.clone()) {
+                continue;
+            }
+            let defs = self.rows("definitions", &symbol, None, 2)?;
+            if defs.len() != 1 {
+                events.push(json!({"chain":chain,"kind":"unresolved","evidence":"unknown","reason":if defs.is_empty(){"missing definition or external dependency"}else{"ambiguous definitions"},"target":symbol}));
+                continue;
+            }
+            let d = &defs[0];
+            if let Some(caller) = chain.last() {
+                if family(strv(caller, "path")) != family(strv(d, "path")) {
+                    events.push(json!({"chain":chain,"kind":"unresolved","evidence":"unknown","reason":"cross-language spelling","target":symbol}));
+                    continue;
+                }
+            }
+            let id = key(d);
+            let scope = Some((strv(d, "path"), id.as_str()));
+            let contract = &self.config["contracts"][&symbol];
+            if let Some(items) = contract["effects"].as_array() {
+                for e in items.iter().filter(|e| e.is_string()).take(32) {
+                    events.push(json!({"kind":e,"chain":chain,"site":d,"evidence":"declared","reason":"function contract"}))
+                }
+            }
+            for kind in ["effect", "model", "diagnostics", "calls"] {
+                let rows = self.rows(kind, "", scope, 257)?;
+                if rows.len() > 256 {
+                    truncated = true
+                }
+                for site in rows.into_iter().take(256) {
+                    if events.len() >= 256 || queue.len() >= 512 {
+                        truncated = true;
+                        break;
+                    }
+                    let target = strv(&site, "name");
+                    let expr = strv(&site, "detail");
+                    let mut path = chain.clone();
+                    path.push(json!({"from":symbol,"via":expr,"path":site["path"],"line":site["line"],"column":site["column"]}));
+                    if kind != "calls" {
+                        events.push(json!({"kind":target,"chain":path,"evidence":match kind{"effect"=>"proven","model"=>"inferred",_=>"unknown"},"reason":"syntax at site only; execution and visibility unproven"}));
+                        continue;
+                    }
+                    deps.insert(target.into());
+                    if let Some(custom) = self.config["models"][expr].as_array() {
+                        for e in custom.iter().filter(|e| e.is_string()).take(32) {
+                            events.push(json!({"kind":e,"chain":path,"evidence":"declared","reason":"configured library model"}))
+                        }
+                        continue;
+                    }
+                    let dynamic = expr.contains(['.', '[', '(', '?', ':']);
+                    if !dynamic && !self.rows("definitions", target, None, 1)?.is_empty() {
+                        if path.iter().any(|e| e["from"] == target) {
+                            events.push(json!({"kind":"cycle","chain":path,"evidence":"inferred","reason":"recursive spelling"}))
+                        } else {
+                            queue.push_back((target.to_owned(), path))
+                        }
+                        continue;
+                    }
+                    if expr == "open" {
+                        events.push(json!({"kind":"fs.access","chain":path,"evidence":"inferred","reason":"open mode not resolved"}));
+                        continue;
+                    }
+                    if expr == "db.increment" {
+                        events.push(json!({"kind":"mutation.increment","chain":path,"evidence":"inferred","reason":"increment API spelling"}));
+                    }
+                    if let Some(model) = model(expr) {
+                        events.push(json!({"kind":model,"chain":path,"evidence":"inferred","reason":"built-in call spelling"}));
+                    } else if dynamic {
+                        events.push(json!({"kind":"dispatch","chain":path,"evidence":"unknown","reason":"qualified, dynamic or external call"}))
+                    } else {
+                        queue.push_back((target.to_owned(), path))
+                    }
+                }
+            }
+        }
+        if truncated {
+            events.push(json!({"kind":"incomplete","chain":[],"evidence":"unknown","reason":"graph traversal limit"}));
+        }
+        for event in &mut events {
+            let count = event["chain"].as_array().map_or(0, Vec::len);
+            event["direct"] = json!(if event.get("site").is_some() {
+                count == 0
+            } else {
+                count <= 1
+            });
+        }
+        let has = |names: &[&str]| events.iter().any(|e| names.contains(&strv(e, "kind")));
+        let contract = &self.config["contracts"][name];
+        let mut conflicts = vec![];
+        let mut properties = json!({});
+        for (property, reason) in [
+            (
+                "purity",
+                if has(&[
+                    "db.write",
+                    "network",
+                    "fs.write",
+                    "event",
+                    "mutation.increment",
+                    "mutation.assign",
+                    "mutation.compound",
+                    "db.read",
+                    "fs.read",
+                    "time",
+                    "random",
+                    "error",
+                ]) {
+                    Some("possible observable effect or local mutation")
+                } else {
+                    None
+                },
+            ),
+            (
+                "determinism",
+                if has(&["time", "random", "network", "fs.read", "db.read"]) {
+                    Some("depends on external state")
+                } else {
+                    None
+                },
+            ),
+            (
+                "idempotence",
+                if has(&["mutation.increment", "mutation.compound", "event"]) {
+                    Some("repetition may accumulate or emit again")
+                } else {
+                    None
+                },
+            ),
+            (
+                "transactions",
+                if has(&["transaction"]) {
+                    Some("transaction API present; coverage unverified")
+                } else {
+                    None
+                },
+            ),
+            (
+                "invariants",
+                if has(&["invariant.check"]) {
+                    Some("assertion present; enforcement depends on runtime and control flow")
+                } else {
+                    None
+                },
+            ),
+        ] {
+            let claim = &contract[property];
+            let conflict = !matches!(property, "transactions" | "invariants")
+                && claim == true
+                && reason.is_some();
+            if conflict {
+                conflicts.push(property)
+            }
+            properties[property] = json!({"evidence":if !claim.is_null(){"declared"}else if reason.is_some(){"inferred"}else{"unknown"},"declared":claim,"risk":reason,"possible_conflict":conflict});
+        }
+        let result = json!({"name":name,"effects":events,"properties":properties,"possible_conflicts":conflicts,"truncated":truncated,"cached":false,"scope":"Syntax only. Chains inferred by unique spelling. No proof of reachability, purity, atomicity or repeat safety."});
+        self.c
+            .execute("DELETE FROM deps WHERE root=? AND name=?", p)?;
+        for dep in deps {
+            self.c.execute(
+                "INSERT INTO deps VALUES(?,?,?)",
+                params![self.root, name, dep],
+            )?;
+        }
+        self.c.execute(
+            "INSERT OR REPLACE INTO memo VALUES(?,?,?)",
+            params![self.root, name, result.to_string()],
+        )?;
+        self.c.execute("DELETE FROM memo WHERE root=?1 AND rowid NOT IN (SELECT rowid FROM memo WHERE root=?1 ORDER BY rowid DESC LIMIT 256)",[self.root])?;
+        self.c.execute(
+            "DELETE FROM deps WHERE root=?1 AND name NOT IN (SELECT name FROM memo WHERE root=?1)",
+            [self.root],
+        )?;
+        Ok(result)
+    }
+}
+fn family(path: &str) -> &str {
+    match path.rsplit('.').next().unwrap_or("") {
+        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" => "ecmascript",
+        "py" | "pyi" => "python",
+        other => other,
+    }
+}
+fn key(d: &Value) -> String {
+    format!("{}@{}:{}", strv(d, "name"), d["line"], d["column"])
+}
+fn model(expr: &str) -> Option<&'static str> {
+    Some(match expr {
+        "db.query" | "db.select" | "db.find" | "db.read" | "db.get" => "db.read",
+        "db.save" | "db.insert" | "db.update" | "db.delete" | "db.write" | "db.increment" => {
+            "db.write"
+        }
+        "db.transaction" | "db.begin" | "BeginTransaction" => "transaction",
+        "fetch" | "axios.get" | "axios.post" | "requests.get" | "requests.post" | "http.get"
+        | "http.post" | "client.GetAsync" => "network",
+        "fs.readFile"
+        | "fs.readFileSync"
+        | "std::fs::read"
+        | "std::fs::read_to_string"
+        | "File.ReadAllText"
+        | "Path.read_text" => "fs.read",
+        "fs.writeFile" | "fs.writeFileSync" | "std::fs::write" | "File.WriteAllText"
+        | "file.write" => "fs.write",
+        "emit" | "bus.emit" | "events.emit" | "publish" | "bus.publish" => "event",
+        "Date.now" | "time.time" | "datetime.now" | "SystemTime::now" | "Instant::now" => "time",
+        "Math.random" | "random.random" | "rand::random" | "random.Next" => "random",
+        "panic" | "bail" | "unwrap" | "expect" => "error",
+        _ => return None,
+    })
+}

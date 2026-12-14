@@ -1,0 +1,32 @@
+name: checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  rust:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.91.0 --profile minimal --component rustfmt,clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+  providers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: rustup toolchain install 1.91.0 --profile minimal --component rust-analyzer,rust-src
+      - run: cargo build --locked --release
+      - run: npm install --prefix "$RUNNER_TEMP/servers" typescript@5.9.3 typescript-language-server@6.1.0 pyright@1.1.414
+      - run: dotnet tool install --tool-path "$RUNNER_TEMP/bin" csharp-ls --version 0.22.0
+      - run: PATH="$RUNNER_TEMP/servers/node_modules/.bin:$RUNNER_TEMP/bin:$PATH" RUSTUP_TOOLCHAIN=1.91.0 python3 scripts/live.py

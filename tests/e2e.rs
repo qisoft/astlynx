@@ -1,0 +1,387 @@
+use semledger::{parser::Module, Ledger};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+use tempfile::{tempdir, TempDir};
+struct Sandbox {
+    dir: TempDir,
+    root: PathBuf,
+}
+impl Sandbox {
+    fn new() -> Self {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("repo");
+        fs::create_dir(&root).unwrap();
+        Self { dir, root }
+    }
+    fn write(&self, file: &str, s: &str) {
+        fs::write(self.root.join(file), s).unwrap()
+    }
+    fn cmd(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_semledger"));
+        cmd.env("SEMLEDGER_HOME", self.dir.path().join("state"));
+        cmd
+    }
+    fn at(&self, root: &Path, op: &str, name: &str) -> Value {
+        let o = self
+            .cmd()
+            .arg(op)
+            .arg(root)
+            .args([name, "--json"])
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        serde_json::from_slice(&o.stdout).unwrap()
+    }
+    fn get(&self, op: &str, name: &str) -> Value {
+        self.at(&self.root, op, name)
+    }
+    fn stop(&self) {
+        assert!(self.cmd().arg("stop").output().unwrap().status.success())
+    }
+}
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+fn kinds(v: &Value) -> Vec<&str> {
+    v["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect()
+}
+#[test]
+fn changes_propagate_and_survive_restart() {
+    let s = Sandbox::new();
+    s.write(
+        "a.ts",
+        "function top(){middle()}\nfunction middle(){leaf()}",
+    );
+    s.write("b.ts", "function leaf(){db.insert(1)}");
+    let a = s.get("effects", "top");
+    assert_eq!(kinds(&a), ["db.write"]);
+    assert_eq!(a["effects"][0]["chain"].as_array().unwrap().len(), 3);
+    assert_eq!(s.get("effects", "top")["cached"], true);
+    s.write("c.ts", "function unrelated(){fetch('')}");
+    assert_eq!(s.get("effects", "top")["cached"], true);
+    s.write("b.ts", "function leaf(){db.select(1)}");
+    assert_eq!(kinds(&s.get("effects", "top")), ["db.read"]);
+    s.stop();
+    assert_eq!(s.get("status", "")["parsed"], 0);
+    assert_eq!(s.get("effects", "top")["cached"], true);
+    fs::rename(s.root.join("b.ts"), s.root.join("new.ts")).unwrap();
+    assert_eq!(
+        s.get("effects", "top")["effects"][0]["chain"][2]["path"],
+        "new.ts"
+    );
+    fs::remove_file(s.root.join("new.ts")).unwrap();
+    assert_eq!(kinds(&s.get("effects", "top")), ["unresolved"]);
+    s.write("new.ts", "function leaf(){db.select(1)}");
+    assert_eq!(kinds(&s.get("effects", "top")), ["db.read"]);
+    s.write("Cargo.lock", "changed");
+    assert_eq!(s.get("effects", "top")["cached"], false);
+    s.get("clean", "");
+    assert_eq!(s.get("index", "")["parsed"], 3);
+}
+#[test]
+fn evidence_and_boundaries() {
+    let s = Sandbox::new();
+    s.write(
+        "logic.js",
+        r#"
+ function assign(){state.x = 7; db.update(7)}
+ function inc(){state.x++; bus.emit("x");bus.emit("x")}
+ function rec(){rec(); plugin.run(); other()}
+ function pureLooking(){return "fetch(); db.insert()"} // inc()
+ function fetch(){return 1}
+ function local(){fetch()}
+ function protocol(){db.transaction(); Date.now(); Math.random(); fs.writeFile(); throw Error()}
+ "#,
+    );
+    let a = s.get("idempotence", "assign");
+    assert_eq!(a["properties"]["idempotence"]["evidence"], "unknown");
+    assert!(kinds(&a).contains(&"mutation.assign"));
+    let b = s.get("effects", "inc");
+    assert_eq!(kinds(&b).iter().filter(|x| **x == "event").count(), 2);
+    assert!(kinds(&b).contains(&"mutation.increment"));
+    for k in ["cycle", "dispatch", "unresolved"] {
+        assert!(kinds(&s.get("effects", "rec")).contains(&k))
+    }
+    for k in ["transaction", "time", "random", "fs.write", "error"] {
+        assert!(kinds(&s.get("effects", "protocol")).contains(&k))
+    }
+    assert!(kinds(&s.get("purity", "local")).is_empty());
+    let quiet = s.get("purity", "pureLooking");
+    assert_eq!(quiet["properties"]["purity"]["evidence"], "unknown");
+    assert!(s.get("references", "inc")["items"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    s.write(".semledger.json",r#"{"models":{"plugin.run":["network"]},"contracts":{"inc":{"purity":true,"idempotence":true,"invariants":["x > 0"]}}}"#);
+    let b = s.get("invariants", "inc");
+    assert_eq!(b["possible_conflicts"], json!(["purity", "idempotence"]));
+    assert_eq!(b["properties"]["invariants"]["evidence"], "declared");
+    assert!(kinds(&s.get("effects", "rec")).contains(&"network"));
+    s.write("other.js", "function rec(){}");
+    assert_eq!(kinds(&s.get("effects", "rec")), ["unresolved"]);
+}
+#[test]
+fn language_matrix() {
+    let s = Sandbox::new();
+    for (file, src, name) in [
+        (
+            "a.py",
+            "def python_fn() -> int: return helper()",
+            "python_fn",
+        ),
+        ("a.rs", "fn rust_fn() -> i32 { helper() }", "rust_fn"),
+        (
+            "a.cs",
+            "class Test { int CsFn() {return helper();} }",
+            "CsFn",
+        ),
+        ("a.tsx", "const View = () => <div>{helper()}</div>", "View"),
+        (
+            "a.jsx",
+            "function Widget(){return <p>{helper()}</p>}",
+            "Widget",
+        ),
+        ("a.ts", "function typed():number{return helper()}", "typed"),
+        ("a.js", "function js(){return helper()}", "js"),
+    ] {
+        s.write(file, src);
+        assert_eq!(s.get("definitions", name)["items"][0]["path"], file);
+        assert_eq!(
+            s.get("callees", name)["items"][0]["name"],
+            "helper",
+            "{file}"
+        );
+    }
+    assert_eq!(
+        s.get("callers", "helper")["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        7
+    );
+    assert_eq!(
+        s.get("impact", "helper")["items"].as_array().unwrap().len(),
+        7
+    );
+    assert_eq!(s.get("types", "typed")["items"][0]["detail"], ":number");
+    s.write(
+        "api.ts",
+        "import {helper} from './a'; interface Port {} class Adapter implements Port {}",
+    );
+    assert_eq!(s.get("imports", "")["items"][0]["path"], "api.ts");
+    assert_eq!(
+        s.get("implementations", "Port")["items"][0]["path"],
+        "api.ts"
+    );
+    s.write("bad.py", "def broken(:");
+    assert!(!s.get("diagnostics", "")["items"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+#[test]
+fn concurrent_roots_and_mcp() {
+    let s = Sandbox::new();
+    let other = s.dir.path().join("second");
+    fs::create_dir(&other).unwrap();
+    s.write("a.py", "def work(): return db.insert(1)");
+    fs::write(other.join("a.py"), "def work(): return db.read(1)").unwrap();
+    std::thread::scope(|scope| {
+        for i in 0..10 {
+            let (root, kind) = if i % 2 == 0 {
+                (&s.root, "db.write")
+            } else {
+                (&other, "db.read")
+            };
+            let s = &s;
+            scope.spawn(move || assert_eq!(kinds(&s.at(root, "effects", "work")), [kind]));
+        }
+    });
+    let mut child = s
+        .cmd()
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for (i, root) in [json!(s.root), json!(other), Value::Null]
+        .into_iter()
+        .enumerate()
+    {
+        writeln!(input,"{}",json!({"jsonrpc":"2.0","id":i,"method":"tools/call","params":{"name":"semledger","arguments":{"root":root,"op":"effects","name":"work"}}})).unwrap();
+    }
+    drop(input);
+    let out = child.wait_with_output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let mut lines = text.lines();
+    assert!(lines.next().unwrap().contains("db.write"));
+    assert!(lines.next().unwrap().contains("db.read"));
+    assert!(lines.next().unwrap().contains("absolute project"));
+}
+#[test]
+fn add_language_and_missing_provider() {
+    let s = Sandbox::new();
+    s.write("sample.pys", "def extension(): return 42");
+    let mut db = Ledger::new(s.dir.path().to_owned());
+    db.modules.push(Module {
+        id: "demo",
+        extract: Some(|tree, _, facts| {
+            assert_eq!(tree.kind(), "module");
+            for f in facts.iter_mut().filter(|f| f.kind == "definitions") {
+                f.detail = "demo signature".into();
+            }
+        }),
+        extensions: &["pys"],
+        grammar: || tree_sitter_python::LANGUAGE.into(),
+        definitions: &["function_definition"],
+        calls: &["call"],
+    });
+    assert_eq!(
+        db.query(&json!({"root":s.root,"op":"definitions","name":"extension"}))
+            .unwrap()["items"][0]["line"],
+        1
+    );
+    assert_eq!(
+        db.query(&json!({"root":s.root,"op":"symbols"})).unwrap()["items"][0]["detail"],
+        "demo signature"
+    );
+    fs::write(
+        s.dir.path().join("providers.json"),
+        r#"[{"language":"demo","command":"missing-demo-provider","version":"1"}]"#,
+    )
+    .unwrap();
+    let resp = db
+        .query(&json!({"root":s.root,"op":"lsp","method":"definition","file":"sample.pys"}))
+        .unwrap();
+    assert_eq!(resp["unavailable"][0], "missing-demo-provider missing");
+}
+
+#[test]
+fn git_worktree_overlays_and_branch_switch() {
+    let s = Sandbox::new();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&s.root)
+            .args([
+                "-c",
+                "user.name=Sample",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-b", "main"]);
+    s.write("lib.ts", "export function work(){db.read()}");
+    git(&["add", "."]);
+    git(&["commit", "-m", "base"]);
+    let initial = s.get("index", "");
+    let other = s.dir.path().canonicalize().unwrap().join("other");
+    git(&["worktree", "add", "--detach", other.to_str().unwrap()]);
+    let second = s.at(&other, "index", "");
+    assert_eq!(second["base"], initial["base"]);
+    assert_eq!(second["parsed"], 0);
+    fs::write(other.join("lib.ts"), "export function work(){db.insert()}").unwrap();
+    fs::write(other.join("extra.ts"), "function extra(){}").unwrap();
+    assert_eq!(s.at(&other, "status", "")["delta"], 2);
+    assert_eq!(kinds(&s.at(&other, "effects", "work")), ["db.write"]);
+    assert_eq!(kinds(&s.get("effects", "work")), ["db.read"]);
+    git(&["switch", "-c", "feature"]);
+    s.write("lib.ts", "export function work(){bus.emit()}");
+    git(&["commit", "-am", "update"]);
+    assert_ne!(s.get("status", "")["base"], initial["base"]);
+    assert_eq!(kinds(&s.get("effects", "work")), ["event"]);
+    git(&["switch", "main"]);
+    assert_eq!(kinds(&s.get("effects", "work")), ["db.read"]);
+    assert_eq!(kinds(&s.at(&other, "effects", "work")), ["db.write"]);
+}
+#[test]
+fn initializer_unknowns_and_limits() {
+    let s = Sandbox::new();
+    s.write(
+        "a.ts",
+        "function top(){const result=leaf(); return result} function leaf(){db.increment()}",
+    );
+    let v = s.get("effects", "top");
+    assert_eq!(v["effects"][0]["direct"], false);
+    assert!(kinds(&v).contains(&"mutation.increment"));
+    s.write("a.py", "def verify(x):\n    assert x>0\n    return x\n");
+    assert_eq!(kinds(&s.get("invariants", "verify")), ["invariant.check"]);
+    s.write(
+        "b.ts",
+        &(0..40)
+            .map(|i| format!("function f{i}(){{f{}()}}\n", i + 1))
+            .collect::<String>(),
+    );
+    let v = s.get("effects", "f0");
+    assert_eq!(v["truncated"], true);
+    assert!(kinds(&v).contains(&"incomplete"));
+}
+
+#[test]
+fn imports_and_language_boundaries() {
+    let s = Sandbox::new();
+    s.write(
+        "main.ts",
+        "import { update as save } from './db'; function action(){save();foreign()}",
+    );
+    s.write("db.ts", "export function update(){db.write()}");
+    s.write("lib.py", "def foreign(): return time.time()");
+    let v = s.get("effects", "action");
+    assert!(kinds(&v).contains(&"db.write"), "{v}");
+    assert!(kinds(&v).contains(&"unresolved"));
+    assert!(!kinds(&v).contains(&"time"));
+    assert_eq!(s.get("callers", "update")["items"][0]["detail"], "save");
+}
+
+#[test]
+fn dirty_first_scan_uses_commit_as_base() {
+    let s = Sandbox::new();
+    s.write("a.py", "def work(): return 1");
+    s.write("old.py", "x=1");
+    for args in [
+        vec!["init", "-q"],
+        vec!["add", "."],
+        vec!["commit", "-qm", "fixture"],
+    ] {
+        assert!(Command::new("git")
+            .current_dir(&s.root)
+            .args([
+                "-c",
+                "user.name=Sample",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false"
+            ])
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    s.write("a.py", "def work(): return 2");
+    s.write("new.py", "def helper(): pass");
+    fs::remove_file(s.root.join("old.py")).unwrap();
+    assert_eq!(s.get("index", "")["delta"], 3);
+}

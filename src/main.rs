@@ -1,0 +1,290 @@
+use anyhow::{bail, ensure, Context, Result};
+use semledger::Ledger;
+use serde_json::{json, Value};
+use std::{
+    env, fs,
+    io::{self, BufRead, BufReader, Read, Write},
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    thread,
+    time::Duration,
+};
+const OPS:&str="index status verify clean doctor symbols definitions references types implementations imports callers callees impact diagnostics effects purity determinism idempotence transactions invariants lsp rename apply";
+fn home() -> Result<PathBuf> {
+    let p = env::var_os("SEMLEDGER_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").unwrap()).join(".semledger"));
+    ensure!(p.is_absolute(), "absolute SEMLEDGER_HOME required");
+    fs::create_dir_all(&p)?;
+    ensure!(p.symlink_metadata()?.is_dir(), "unsafe data directory");
+    if p.metadata()?.permissions().mode() & 0o077 != 0 {
+        ensure!(
+            p.read_dir()?.next().is_none(),
+            "use a private directory with mode 0700"
+        );
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(p)
+}
+fn serve(dir: PathBuf) -> Result<()> {
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("lock"))?;
+    fs2::FileExt::try_lock_exclusive(&lock)?;
+    let path = dir.join("sock");
+    let _ = fs::remove_file(&path);
+    let listener = UnixListener::bind(&path)?;
+    let ledger = Arc::new(Ledger::new(dir));
+    let active = Arc::new(AtomicUsize::new(0));
+    let workers = env::var("SEMLEDGER_WORKERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6usize)
+        .clamp(1, 32);
+    for conn in listener.incoming() {
+        let mut stream = conn?;
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let mut line = String::new();
+        if BufReader::new(&stream)
+            .take(1024 * 1024)
+            .read_line(&mut line)
+            .is_err()
+        {
+            continue;
+        }
+        let Ok(q) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if q["op"] == "stop" {
+            while active.load(Ordering::Acquire) > 0 {
+                thread::sleep(Duration::from_millis(10))
+            }
+            fs::remove_file(&path)?;
+            writeln!(stream, "{}", json!({"ok":{"stopped":true}}))?;
+            break;
+        }
+        while active.load(Ordering::Acquire) >= workers {
+            thread::sleep(Duration::from_millis(5))
+        }
+        let ledger = ledger.clone();
+        let count = active.clone();
+        count.fetch_add(1, Ordering::AcqRel);
+        thread::spawn(move || {
+            let result = match ledger.query(&q) {
+                Ok(v) => json!({"ok":v}),
+                Err(e) => json!({"error":format!("{e:#}")}),
+            };
+            let _ = writeln!(stream, "{result}");
+            count.fetch_sub(1, Ordering::Release);
+        });
+    }
+    Ok(())
+}
+fn call(home: &Path, q: Value) -> Result<Value> {
+    let socket = home.join("sock");
+    let mut conn = match UnixStream::connect(&socket) {
+        Ok(s) => s,
+        Err(_) => {
+            if q["op"] == "stop" {
+                return Ok(json!({"stopped":false}));
+            }
+            Command::new(env::current_exe()?)
+                .arg("serve")
+                .current_dir(home)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()?;
+            let mut retries = 0;
+            loop {
+                thread::sleep(Duration::from_millis(20));
+                if let Ok(conn) = UnixStream::connect(&socket) {
+                    break conn;
+                }
+                retries += 1;
+                ensure!(retries < 150, "cannot connect, try semledger serve")
+            }
+        }
+    };
+    writeln!(conn, "{q}")?;
+    let mut buf = String::new();
+    BufReader::new(conn).read_line(&mut buf)?;
+    let resp: Value = serde_json::from_str(&buf)?;
+    if let Some(msg) = resp["error"].as_str() {
+        bail!("{msg}")
+    }
+    Ok(resp["ok"].clone())
+}
+fn mcp(home: &Path) -> Result<()> {
+    for line in io::stdin().lock().lines() {
+        let Ok(req) = serde_json::from_str::<Value>(&line?) else {
+            println!(
+                "{}",
+                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}})
+            );
+            continue;
+        };
+        if req.get("id").is_none() {
+            continue;
+        }
+        let mut reply = json!({"jsonrpc":"2.0","id":req["id"]});
+        reply["result"] = match req["method"].as_str().unwrap_or("") {
+            "initialize" => {
+                json!({"protocolVersion":req["params"]["protocolVersion"].as_str().filter(|v|matches!(*v,"2024-11-05"|"2025-03-26"|"2025-06-18"|"2025-11-25")).unwrap_or("2025-06-18"),"capabilities":{"tools":{}},"serverInfo":{"name":"semledger","version":env!("CARGO_PKG_VERSION")}})
+            }
+            "ping" => json!({}),
+            "tools/list" => {
+                json!({"tools":[{"name":"semledger","description":"Local code queries. Always supply absolute root. Use name for symbol queries. LSP: file, method, 1-based line and UTF-16 column. Rename returns preview only. Apply writes files using approved token.","inputSchema":{"type":"object","required":["root","op"],"properties":{"root":{"type":"string"},"op":{"type":"string","enum":OPS.split_whitespace().collect::<Vec<_>>()},"file":{"type":"string"},"method":{"type":"string"},"provider":{"type":"string"},"name":{"type":"string"},"new_name":{"type":"string"},"token":{"type":"string"},"line":{"type":"integer"},"column":{"type":"integer"},"limit":{"type":"integer"}}}}]})
+            }
+            "tools/call" if req["params"]["name"] == "semledger" => {
+                let args = &req["params"]["arguments"];
+                let (failed, msg) = if !OPS.split_whitespace().any(|op| args["op"] == op) {
+                    (true, "invalid operation".into())
+                } else {
+                    match call(home, args.clone()) {
+                        Ok(v) => (false, v.to_string()),
+                        Err(e) => (true, e.to_string()),
+                    }
+                };
+                json!({"isError":failed,"content":[{"type":"text","text":msg}]})
+            }
+            _ => {
+                reply["error"] = json!({"code":-32601,"message":"method not found"});
+                println!("{reply}");
+                continue;
+            }
+        };
+        println!("{reply}");
+    }
+    Ok(())
+}
+fn main() -> Result<()> {
+    let mut args = env::args().skip(1);
+    let op = args.next().unwrap_or_default();
+    if matches!(op.as_str(), "" | "--help" | "help" | "-h") {
+        println!("semledger OP ROOT [NAME] [--json] [--limit N]\nsemledger lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nsemledger rename ROOT FILE LINE COLUMN NEW_NAME\nsemledger apply ROOT TOKEN\n{OPS}\nService: serve | stop | mcp");
+        return Ok(());
+    }
+    let dir = home()?;
+    match op.as_str() {
+        "serve" => return serve(dir),
+        "mcp" => return mcp(&dir),
+        "stop" => {
+            println!("{}", call(&dir, json!({"op":"stop"}))?);
+            return Ok(());
+        }
+        _ => {}
+    }
+    let root = PathBuf::from(args.next().context("project root required")?).canonicalize()?;
+    let mut q = json!({"op":op,"root":root});
+    let mut as_json = false;
+    let mut values = vec![];
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--json" => as_json = true,
+            "--limit" => q["limit"] = json!(args.next().context("limit")?.parse::<u64>()?),
+            "--provider" => q["provider"] = json!(args.next().context("command")?),
+            _ => values.push(a),
+        }
+    }
+    match op.as_str() {
+        "lsp" | "rename" => {
+            ensure!(
+                values.len() == 4,
+                "expected FILE LINE COLUMN METHOD/NEW_NAME"
+            );
+            q["file"] = json!(values[0]);
+            q["line"] = json!(values[1].parse::<usize>()?);
+            q["column"] = json!(values[2].parse::<usize>()?);
+            q[if op == "rename" { "new_name" } else { "method" }] = json!(values[3]);
+        }
+        "apply" => q["token"] = json!(values.first().context("token")?),
+        _ => q["name"] = json!(values.first().cloned().unwrap_or_default()),
+    }
+    let v = call(&dir, q)?;
+    if !as_json {
+        if let Some(rows) = v["items"].as_array() {
+            println!("inferred · syntax candidates");
+            for r in rows {
+                println!(
+                    "{}:{}:{} {} {} {}",
+                    r["path"].as_str().unwrap(),
+                    r["line"],
+                    r["column"],
+                    r["name"].as_str().unwrap(),
+                    r["owner"].as_str().unwrap(),
+                    r["detail"].as_str().unwrap()
+                )
+            }
+            if v["truncated"] == true {
+                println!("... truncated")
+            }
+            if v.get("skipped").is_some() {
+                println!("skipped {}", v["skipped"])
+            }
+            return Ok(());
+        }
+        if let Some(rows) = v["effects"].as_array() {
+            for e in rows {
+                print!(
+                    "{} {} {}",
+                    if e["direct"] == true {
+                        "direct"
+                    } else {
+                        "via calls"
+                    },
+                    e["evidence"].as_str().unwrap_or("unknown"),
+                    e["kind"].as_str().unwrap_or("unknown")
+                );
+                if let Some(site) = e.get("site") {
+                    print!(" {}:{}", site["path"].as_str().unwrap_or("?"), site["line"])
+                }
+                for step in e["chain"].as_array().unwrap() {
+                    print!(
+                        " -> {}:{} {} / {}",
+                        step["path"].as_str().unwrap(),
+                        step["line"],
+                        step["from"].as_str().unwrap(),
+                        step["via"].as_str().unwrap()
+                    )
+                }
+                println!(" ({})", e["reason"].as_str().unwrap_or(""))
+            }
+            for (key, value) in v["properties"].as_object().unwrap() {
+                if op != "effects" && op != *key {
+                    continue;
+                }
+                print!("{} {}", key, value["evidence"].as_str().unwrap());
+                if !value["declared"].is_null() {
+                    print!(" {}", value["declared"])
+                }
+                if let Some(reason) = value["risk"].as_str() {
+                    print!(" · {reason}")
+                }
+                if value["possible_conflict"] == true {
+                    print!(" · possible conflict")
+                }
+                println!()
+            }
+            if v.get("skipped").is_some() {
+                println!("skipped {}", v["skipped"])
+            }
+            println!("Syntax only. Call bindings and reachability are inferred.");
+            return Ok(());
+        }
+    }
+    println!("{v}");
+    Ok(())
+}

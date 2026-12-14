@@ -1,0 +1,147 @@
+//! Local content-addressed source facts and bounded semantic queries.
+use anyhow::{bail, ensure, Context, Result};
+use rusqlite::OptionalExtension;
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+mod graph;
+mod index;
+mod lsp;
+pub mod parser;
+mod rename;
+fn hash(data: &[u8]) -> String {
+    blake3::hash(data).to_hex().to_string()
+}
+fn strv<'a>(v: &'a Value, k: &str) -> &'a str {
+    v[k].as_str().unwrap_or("")
+}
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path, default: T) -> Result<T> {
+    match fs::read(path) {
+        Ok(b) => Ok(serde_json::from_slice(&b)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(default),
+        Err(e) => Err(e.into()),
+    }
+}
+pub fn budget() -> u64 {
+    std::env::var("SEMLEDGER_MIB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2048)
+}
+pub struct Ledger {
+    pub home: PathBuf,
+    pub modules: Vec<parser::Module>,
+}
+impl Ledger {
+    pub fn new(home: PathBuf) -> Self {
+        Self {
+            home,
+            modules: parser::modules(),
+        }
+    }
+    pub fn query(&self, q: &Value) -> Result<Value> {
+        let exclusive = matches!(
+            strv(q, "op"),
+            "clean" | "apply" | "rename" | "index" | "verify"
+        );
+        // WAL readers can share a snapshot. A competing writer can invalidate a
+        // deferred transaction before promotion. Retry once with a writer lock.
+        match self.execute(q, exclusive) {
+            Err(e)
+                if !exclusive
+                    && e.downcast_ref::<rusqlite::Error>()
+                        .and_then(|e| e.sqlite_error_code())
+                        == Some(rusqlite::ErrorCode::DatabaseBusy) =>
+            {
+                self.execute(q, true)
+            }
+            other => other,
+        }
+    }
+    fn execute(&self, q: &Value, exclusive: bool) -> Result<Value> {
+        let op = strv(q, "op");
+        let name = strv(q, "name");
+        let root = Path::new(strv(q, "root"));
+        ensure!(
+            root.is_absolute() && root.is_dir(),
+            "absolute project directory required"
+        );
+        let root = root.canonicalize()?;
+        let r = root.to_str().context("invalid path")?;
+        if op == "doctor" {
+            return Ok(
+                json!({"providers":lsp::doctor(&self.home)?,"budget_mib":budget(),"pid":std::process::id()}),
+            );
+        }
+        if op == "lsp" {
+            return lsp::run(&self.home, &root, q, &self.modules);
+        }
+        let mut c = index::open(&self.home)?;
+        let tx = if exclusive {
+            c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?
+        } else {
+            c.transaction()?
+        };
+        if op == "clean" {
+            index::clean(&tx, r)?;
+            tx.commit()?;
+            return Ok(json!({"cleaned":r}));
+        }
+        let status = index::refresh(&tx, &root, &self.modules, op)?;
+        let result = match op {
+            "status" | "index" | "verify" => status.clone(),
+            "apply" => rename::apply(&self.home, &root, &status["generation"], strv(q, "token"))?,
+            "rename" => {
+                tx.commit()?;
+                let mut v = lsp::run(&self.home, &root, q, &self.modules)?;
+                if v.get("result").is_some() {
+                    let tx =
+                        c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    let fresh = index::refresh(&tx, &root, &self.modules, "verify")?;
+                    ensure!(
+                        fresh["generation"] == status["generation"],
+                        "workspace changed during preview"
+                    );
+                    rename::preview(
+                        &tx,
+                        &self.home,
+                        &root,
+                        &status["generation"],
+                        strv(q, "new_name"),
+                        &mut v,
+                    )?;
+                    tx.commit()?;
+                }
+                return Ok(v);
+            }
+            _ => {
+                ensure!(
+                    !name.is_empty()
+                        || matches!(
+                            op,
+                            "symbols" | "imports" | "diagnostics" | "types" | "implementations"
+                        ),
+                    "name required"
+                );
+                let graph = graph::Graph {
+                    c: &tx,
+                    root: r,
+                    config: read_json(&root.join(".semledger.json"), json!({}))?,
+                };
+                graph.query(
+                    op,
+                    name,
+                    q["limit"].as_u64().unwrap_or(40).clamp(1, 500) as usize,
+                )?
+            }
+        };
+        tx.commit()?;
+        let mut result = result;
+        if status["skipped"] != json!([]) {
+            result["skipped"] = status["skipped"].clone();
+        }
+        Ok(result)
+    }
+}

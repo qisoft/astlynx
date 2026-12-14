@@ -1,0 +1,12 @@
+# Acceptance ledger
+
+| Area | Local evidence | Boundary |
+|---|---|---|
+| Source, licenses and releases | [Survey](research.md) and Cargo metadata inspection | No competitor runtime benchmark |
+| Daemon, CLI, stdio MCP | [Integration tests](../tests/e2e.rs) cover concurrent requests, root rejection and restart | Host configuration and marketplace publication untested |
+| Five languages | [Live smoke test](../scripts/live.py) includes TSX and JSX, definitions, references and rename | Server checks run on macOS |
+| Extension | add_language_and_missing_provider exercises a dialect, postprocessor and degraded provider | Built-in CLI grammar registration is compile time |
+| Evidence | Tests cover assignment, increment, event repetition, unknown calls, cycles, aliases, limits, contracts, assertions and ambiguity | Static syntax cannot prove general behavioral properties |
+| Worktrees | Dirty first scan, untracked files, removal, move, branch switch, three-hop update, unchanged memo and restart | Root path metadata is materialized in full |
+| Resource behavior | [Measurements](benchmarks.md), [raw JSONL](results.jsonl), separate low-budget rejection | Soft RSS sampling, generated workloads |
+| Packaging | MIT, README, lockfile, CI workflow, local fmt, Clippy with warnings denied and nine passing integration tests on macOS and Linux arm64 | GitHub Actions has not run. No remote or registry publication |
