@@ -9,6 +9,8 @@ TypeScript, TSX, JavaScript, JSX, Rust, C# and Python work without a language se
 Install Git, [rustup](https://rustup.rs/) and a C toolchain (Xcode Command Line Tools on macOS, build-essential on Debian/Ubuntu). SQLite is bundled.
 
 ```sh
+git clone https://github.com/qisoft/astlynx.git
+cd astlynx
 rustup toolchain install 1.91.0 --profile minimal
 cargo install --path . --locked
 astlynx --help

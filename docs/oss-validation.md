@@ -32,7 +32,7 @@ python3 scripts/oss.py
 
 ## Baseline before the fixes
 
-Local snapshot of Astlynx `44e2d0a` on macOS 27.0.1, Apple M4 Pro, release profile, 2,048 MiB soft guard. Each link pins a shallow checkout to the exact Git revision. No dependency installation, repository build or language server was involved.
+Local snapshot of Astlynx `8d09243` on macOS 27.0.1, Apple M4 Pro, release profile, 2,048 MiB soft guard. Each link pins a shallow checkout to the exact Git revision. No dependency installation, repository build or language server was involved.
 
 ### Measurements
 

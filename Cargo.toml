@@ -3,6 +3,7 @@ name = "astlynx"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+repository = "https://github.com/qisoft/astlynx"
 description = "Local multi-worktree code intelligence and effect traces"
 
 [dependencies]

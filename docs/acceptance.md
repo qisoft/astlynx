@@ -11,4 +11,4 @@
 | Worktrees | Dirty first scan, untracked files, removal, move, branch switch, three-hop update, unchanged memo and restart | Root path metadata is materialized in full |
 | Pinned OSS checkouts | [Five-repository checks](oss-validation.md) cover real definitions, calls, effects, clean Git deltas and concurrent restart | Selected source sites only |
 | Resource behavior | [Measurements](benchmarks.md), [raw JSONL](results.jsonl), separate low-budget rejection | Soft RSS sampling, generated workloads |
-| Packaging | MIT, README, lockfile, CI workflow, local fmt, Clippy with warnings denied and twenty-two passing integration tests on macOS and Linux arm64 | GitHub Actions has not run. No remote or registry publication |
+| Packaging | MIT, README, lockfile, CI workflow, local fmt, Clippy with warnings denied and twenty-two passing integration tests on macOS and Linux arm64 | [GitHub Actions](https://github.com/qisoft/astlynx/actions/workflows/ci.yml) tracks hosted checks. No registry publication |
