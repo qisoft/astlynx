@@ -1,0 +1,14 @@
+[models]
+"requests.get" = "network"
+"requests.post" = "network"
+"Path.read_text" = "fs.read"
+"file.write" = "fs.write"
+"open" = "fs.access"
+"time.time" = "time"
+"datetime.now" = "time"
+"random.random" = "random"
+
+[[conditional]]
+requires = "import secrets"
+calls = ["secrets.choice","secrets.randbelow","secrets.randbits","secrets.token_bytes","secrets.token_hex","secrets.token_urlsafe"]
+kind = "random"

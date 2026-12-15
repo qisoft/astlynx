@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 mod maps;
 mod unit;
+pub(crate) mod validation;
 use unit::Unit;
 const MAX_FILES: usize = 48;
 const MAX_NODES: usize = 64;
@@ -28,6 +29,7 @@ struct Target {
 
 pub struct Libraries<'a> {
     root: &'a Path,
+    modules: &'a [languages::Language],
     db: &'a Connection,
     config: &'a Value,
     resolver: Resolver,
@@ -43,7 +45,13 @@ pub struct Libraries<'a> {
     resolutions: usize,
 }
 impl<'a> Libraries<'a> {
-    pub fn new(db: &'a Connection, root: &'a str, config: &'a Value, require: bool) -> Self {
+    pub fn new(
+        modules: &'a [languages::Language],
+        db: &'a Connection,
+        root: &'a str,
+        config: &'a Value,
+        require: bool,
+    ) -> Self {
         let resolver = Resolver::new(ResolveOptions {
             condition_names: vec![
                 if require { "require" } else { "import" }.into(),
@@ -61,6 +69,7 @@ impl<'a> Libraries<'a> {
         });
         Self {
             root: Path::new(root),
+            modules,
             db,
             config,
             resolver,
@@ -138,12 +147,8 @@ impl<'a> Libraries<'a> {
                 .any(|suffix| path.to_string_lossy().ends_with(suffix)),
             "declaration only"
         );
-        let m = parser::modules()
-            .into_iter()
-            .find(|m| {
-                matches!(m.id, "typescript" | "typescriptreact" | "javascript")
-                    && m.extensions.contains(&ext)
-            })
+        let m = languages::find(self.modules, ext)
+            .filter(|m| m.package.meta.resolver == "node" && m.parses())
             .context("unsupported package file")?;
         let mut pkg = None;
         for dir in path.ancestors().skip(1).take_while(|d| {
@@ -173,7 +178,7 @@ impl<'a> Libraries<'a> {
         self.bytes += code.len();
         let key = hash(&serde_json::to_vec(&(
             2,
-            m.id,
+            &m.key,
             &package,
             &version,
             hash(code.as_bytes()),
@@ -187,7 +192,7 @@ impl<'a> Libraries<'a> {
         let unit = if let Some(bytes) = cached {
             serde_json::from_slice(&bytes)?
         } else {
-            let unit = Unit::parse(&m, &code)?;
+            let unit = Unit::parse(m, &code)?;
             self.db.execute(
                 "INSERT INTO library_units VALUES(?,?)",
                 params![key, serde_json::to_vec(&unit)?],
@@ -346,7 +351,11 @@ impl<'a> Libraries<'a> {
                 Ok(next)=>self.walk(next,path,events),
                 Err(e)=>events.push(json!({"kind":"external","chain":path,"evidence":"unknown","reason":e.to_string()}))
             }
-            } else if let Some(kind) = graph::model(expr) {
+            } else if let Some(kind) =
+                languages::for_path(self.modules, &file.path.to_string_lossy())
+                    .and_then(|m| m.package.effects.models.get(expr).map(String::as_str))
+                    .or_else(|| graph::model(expr))
+            {
                 events.push(json!({"kind":kind,"chain":path,"evidence":"inferred","reason":"built-in call spelling"}))
             } else {
                 events.push(json!({"kind":"dispatch","chain":path,"evidence":"unknown","reason":"unresolved library call"}))
@@ -366,4 +375,14 @@ impl<'a> Libraries<'a> {
         result["library_calls"] = json!(self.edges);
         Ok(())
     }
+}
+
+pub(crate) fn configure_server(root: &Path, cmd: &Path, options: &mut Value) -> Result<()> {
+    options["tsserver"] = json!({"useSyntaxServer":"never"});
+    let local = root.join("node_modules/typescript/lib/tsserver.js");
+    let bundled = cmd.parent().unwrap().join("../typescript/lib/tsserver.js");
+    if !local.exists() && bundled.is_file() {
+        options["tsserver"]["path"] = json!(bundled.canonicalize()?);
+    }
+    Ok(())
 }

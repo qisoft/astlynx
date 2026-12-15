@@ -1,0 +1,7 @@
+{
+  "name": "@example/astlynx-language-go",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "files": ["*.toml", "*.wasm", "queries/*.scm", "LICENSE"]
+}

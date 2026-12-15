@@ -20,7 +20,7 @@ SQLite cache is capped at about 8 MiB per connection. Each root retains up to 25
 
 ## Syntax recovery
 
-Tree-sitter provides facts. For TypeScript and TSX files with an error or missing node, Oxc independently parses the source. When Oxc accepts the file, diagnostics return the recovery positions in partial_extraction with a separate coverage_truncated flag. The affected subtree can still lack facts. When both parsers report problems, the syntax candidates retain Tree-sitter locations. Depth-limit sites always indicate partial extraction. Parser fact version 4 invalidates older cached traces on the next scan.
+Tree-sitter provides facts. For TypeScript and TSX files with an error or missing node, Oxc independently parses the source. When Oxc accepts the file, diagnostics return the recovery positions in partial_extraction with a separate coverage_truncated flag. The affected subtree can still lack facts. When both parsers report problems, the syntax candidates retain Tree-sitter locations. Depth-limit sites always indicate partial extraction. Parser fact version 5 invalidates older cached traces on the next scan.
 
 ## Evidence
 
@@ -78,7 +78,9 @@ The trusted daemon directory can contain `providers.json` with an ordered list. 
 
 ## Language extensions
 
-A grammar module and a provider can be installed independently. This example registers an alternate Python dialect extension in a library client. The equivalent [integration test](../tests/e2e.rs) checks the line and a missing provider. For the packaged CLI register the same module in `parser::modules()`. Use a fresh module ID when changing extraction semantics.
+The CLI discovers bundled directories and explicitly installed [language packages](languages.md). A request holds one immutable snapshot. The loader reads manifests, shares the package across grammar variants and lazily initializes one parser per active variant. A mutex serializes parsing within a variant. Trees live only for extraction. Replacing a package changes scan and memo keys. Unchanged language blobs remain reusable. The embedded directories and installed packages share validation, queries, models and provider handling.
+
+Rust library clients can also attach an in-process dialect with a native callback. This legacy interface requires recompiling the client. Use a fresh module ID when changing native extraction semantics. The [integration test](../tests/e2e.rs) checks the line and a missing provider.
 
 ```rust
 use astlynx::{Ledger, parser::Module};

@@ -1,0 +1,7 @@
+[[providers]]
+command = "pyright-langserver"
+args = ["--stdio"]
+
+[[providers]]
+command = "basedpyright-langserver"
+args = ["--stdio"]

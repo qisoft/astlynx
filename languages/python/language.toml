@@ -1,0 +1,7 @@
+api = 1
+id = "python"
+version = "1.0.0"
+extensions = ["py", "pyi"]
+grammar = "python"
+config_files = ["pyproject.toml", "uv.lock", "requirements.txt", ".python-version", "pyrightconfig.json"]
+upstream = "tree-sitter-python@0.25.0"

@@ -820,3 +820,164 @@ fn legacy_facts_survive_upgrade_and_vacuum() {
     s.write("app.ts", "function app(){Date.now()}");
     assert_eq!(kinds(&s.get("effects", "app")), ["time"]);
 }
+
+fn manage(s: &Sandbox, args: &[&str]) -> Value {
+    let output = s.cmd().args(args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn language_packages_reload_without_a_daemon_restart() {
+    let s = Sandbox::new();
+    s.write(
+        "app.go",
+        "package app\nfunc Wrapper() { Clock() }\nfunc Clock() { time.Now() }",
+    );
+    s.write("a.py", "def python_fn(): pass");
+    let pid = s.get("doctor", "")["pid"].clone();
+    let initial = s.get("index", "");
+    assert_eq!(initial["parsed"], 1);
+    assert_eq!(initial["delta"], 0);
+    assert_eq!(s.get("definitions", "Clock")["items"], json!([]));
+    manage(&s, &["install", "examples/go"]);
+    assert_eq!(s.get("index", "")["parsed"], 1);
+    assert_eq!(kinds(&s.get("effects", "Wrapper")), ["time"]);
+    assert_eq!(s.get("effects", "Wrapper")["cached"], true);
+    s.write("go.mod", "module example");
+    assert_eq!(s.get("effects", "Wrapper")["cached"], false);
+    let pack = s.dir.path().join("pack");
+    fs::create_dir(&pack).unwrap();
+    for file in ["grammar.wasm", "language.toml", "syntax.toml"] {
+        fs::copy(Path::new("examples/go").join(file), pack.join(file)).unwrap();
+    }
+    fs::write(
+        pack.join("effects.toml"),
+        "[models]\n\"time.Now\" = \"custom\"",
+    )
+    .unwrap();
+    let dir = pack.to_str().unwrap();
+    manage(&s, &["install", dir]);
+    assert_eq!(kinds(&s.get("effects", "Wrapper")), ["custom"]);
+    fs::create_dir(pack.join("queries")).unwrap();
+    fs::write(pack.join("queries/test.scm"), "(invalid_go_node) @call").unwrap();
+    assert!(!s
+        .cmd()
+        .args(["install", dir])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(kinds(&s.get("effects", "Wrapper")), ["custom"]);
+    manage(&s, &["language", "remove", "python"]);
+    assert_eq!(s.get("definitions", "python_fn")["items"], json!([]));
+    manage(&s, &["install", "languages/python"]);
+    assert_eq!(s.get("definitions", "python_fn")["items"][0]["line"], 1);
+    manage(&s, &["language", "restore", "python"]);
+    assert_eq!(s.get("doctor", "")["pid"], pid);
+    s.stop();
+    assert_eq!(kinds(&s.get("effects", "Wrapper")), ["custom"]);
+    manage(&s, &["language", "remove", "go"]);
+    assert_eq!(s.get("definitions", "Clock")["items"], json!([]));
+}
+
+#[test]
+fn extension_query_and_wasm_analyzer_share_the_function_scope() {
+    let s = Sandbox::new();
+    let pack = s.dir.path().join("demo");
+    fs::create_dir_all(pack.join("queries")).unwrap();
+    fs::copy("examples/go/grammar.wasm", pack.join("grammar.wasm")).unwrap();
+    fs::write(
+        pack.join("language.toml"),
+        "api=1\nid='demo'\nversion='1'\ngrammar='go'\nextensions=['demo']",
+    )
+    .unwrap();
+    fs::write(
+        pack.join("queries/defs.scm"),
+        "(function_declaration name: (identifier) @definition) @scope",
+    )
+    .unwrap();
+    let source = "package app\nfunc Custom(){ sample() }";
+    s.write("app.demo", source);
+    let i = source.find("sample").unwrap();
+    let data = json!([{"kind":"model","name":"random","start":i,"end":i+6}]).to_string();
+    let encoded = data
+        .bytes()
+        .map(|b| format!("\\{b:02x}"))
+        .collect::<String>();
+    let wat = format!(
+        r#"(module (memory (export "memory") 1)
+        (data (i32.const 4096) "{encoded}")
+        (func (export "analyze") (param i32) (result i64) i64.const {}))"#,
+        (4096u64 << 32) | data.len() as u64
+    );
+    fs::write(pack.join("analyzer.wasm"), wat::parse_str(wat).unwrap()).unwrap();
+    let path = pack.to_str().unwrap();
+    manage(&s, &["install", path]);
+    let result = s.get("effects", "Custom");
+    assert_eq!(kinds(&result), ["random"]);
+    assert_eq!(result["effects"][0]["chain"][0]["line"], 2);
+    fs::write(
+        pack.join("analyzer.wasm"),
+        wat::parse_str(r#"(module (import "env" "host" (func)))"#).unwrap(),
+    )
+    .unwrap();
+    assert!(!s
+        .cmd()
+        .args(["install", path])
+        .output()
+        .unwrap()
+        .status
+        .success());
+}
+
+#[test]
+fn provider_only_package_needs_no_parser_or_compiled_language_id() {
+    let s = Sandbox::new();
+    let dir = s.dir.path().join("provider");
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("language.toml"),
+        "api=1\nid='toy'\nversion='1'\nextensions=['toy']",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("providers.toml"),
+        "[[providers]]\ncommand='missing-toy-lsp'",
+    )
+    .unwrap();
+    manage(&s, &["install", dir.to_str().unwrap()]);
+    s.write("test.toy", "hello");
+    assert_eq!(s.get("index", "")["parsed"], 0);
+    let response = manage(
+        &s,
+        &[
+            "lsp",
+            s.root.to_str().unwrap(),
+            "test.toy",
+            "1",
+            "1",
+            "hover",
+            "--json",
+        ],
+    );
+    assert_eq!(response["language"], "toy");
+    assert_eq!(response["unavailable"][0], "missing-toy-lsp missing");
+    fs::write(
+        dir.join("language.toml"),
+        "api=1\nid='other'\nversion='1'\nextensions=['rs']",
+    )
+    .unwrap();
+    assert!(!s
+        .cmd()
+        .arg("install")
+        .arg(dir)
+        .output()
+        .unwrap()
+        .status
+        .success());
+}

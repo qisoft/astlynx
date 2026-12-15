@@ -1,0 +1,8 @@
+api = 1
+id = "csharp"
+version = "1.0.0"
+extensions = ["cs"]
+grammar = "c_sharp"
+config_files = ["global.json", "packages.lock.json", "Directory.Build.props", "*.csproj", "*.sln"]
+upstream = "tree-sitter-c-sharp@0.24.0"
+wait_ms = 2000

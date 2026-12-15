@@ -97,34 +97,21 @@ fn invalidate(c: &Connection, r: &str, blob: &str) -> Result<()> {
     c.execute("DELETE FROM memo WHERE root=?1 AND name IN (SELECT name FROM deps WHERE root=?1 AND target IN (SELECT name FROM facts INDEXED BY by_owner WHERE blob=(SELECT seq FROM blobs WHERE id=?2) AND kind!='references' AND kind='definitions'))",params![r,blob])?;
     Ok(())
 }
-pub(crate) fn config_file(name: &str) -> bool {
-    matches!(
-        name,
-        "Cargo.lock"
-            | "Cargo.toml"
-            | "rust-toolchain.toml"
-            | "rust-toolchain"
-            | "package.json"
-            | "yarn.lock"
-            | "pnpm-lock.yaml"
-            | "package-lock.json"
-            | "pyproject.toml"
-            | "uv.lock"
-            | "requirements.txt"
-            | "global.json"
-            | "go.mod"
-            | "go.sum"
-            | "packages.lock.json"
-            | "Directory.Build.props"
-            | ".astlynx.json"
-            | ".semledger.json"
-            | ".python-version"
-            | ".nvmrc"
-            | "jsconfig.json"
-            | "pyrightconfig.json"
-    ) || name.ends_with(".csproj")
-        || name.starts_with("tsconfig")
-        || name.ends_with(".sln")
+pub(crate) fn config_file(name: &str, modules: &[languages::Language]) -> bool {
+    matches!(name, ".astlynx.json" | ".semledger.json")
+        || modules.iter().any(|module| {
+            module
+                .package
+                .meta
+                .config_files
+                .iter()
+                .any(|pattern| match pattern.split_once('*') {
+                    Some((prefix, suffix)) => name
+                        .strip_prefix(prefix)
+                        .is_some_and(|tail| tail.ends_with(suffix)),
+                    None => name == pattern,
+                })
+        })
 }
 pub(crate) const IGNORED: &[&str] = &[
     ".git",
@@ -143,7 +130,7 @@ fn baseline(
     root: &Path,
     base: &str,
     head: &str,
-    modules: &[parser::Module],
+    modules: &[languages::Language],
 ) -> Result<()> {
     if c.query_row(
         "SELECT EXISTS(SELECT 1 FROM baseline WHERE base=?)",
@@ -153,7 +140,7 @@ fn baseline(
         return Ok(());
     }
     if head.is_empty() {
-        c.execute("INSERT INTO baseline SELECT ?1,f.path,b.oid FROM files f JOIN blobs b ON b.id=f.blob WHERE f.root=?1",[base])?;
+        c.execute("INSERT INTO baseline SELECT ?1,f.path,b.oid FROM files f JOIN blobs b ON b.id=f.blob WHERE f.root=?2",params![base,root.to_str().context("non UTF-8 root")?])?;
         return Ok(());
     }
     let tree = std::process::Command::new("git")
@@ -174,7 +161,7 @@ fn baseline(
             .extension()
             .and_then(|x| x.to_str())
             .unwrap_or("");
-        if modules.iter().any(|m| m.extensions.contains(&ext)) {
+        if languages::find(modules, ext).is_some_and(|m| m.parses()) {
             let oid = meta.split_whitespace().last().context("missing oid")?;
             insert.execute(params![base, path, oid])?;
         }
@@ -185,7 +172,7 @@ pub fn refresh(
     cache: &scan::Cache,
     c: &Connection,
     root: &Path,
-    modules: &[parser::Module],
+    modules: &[languages::Language],
     op: &str,
 ) -> Result<Value> {
     let force = matches!(op, "apply" | "rename" | "verify");
@@ -197,6 +184,10 @@ pub fn refresh(
     } else {
         revision.replace('\n', "/")
     };
+    let registry = hash(&serde_json::to_vec(
+        &modules.iter().map(|m| &m.key).collect::<Vec<_>>(),
+    )?);
+    let baseline_key = format!("{base}:{registry}");
     let has_memo: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM memo WHERE root=?)",
         [r],
@@ -219,7 +210,7 @@ pub fn refresh(
     let mut skipped = vec![];
     let mut seen = HashSet::new();
     let mut added_path = false;
-    for (path, meta) in cache.entries(root, head, modules, force)? {
+    for (path, meta) in cache.entries(root, &baseline_key, modules, force)? {
         if std::time::Instant::now() >= next_check {
             ensure!(lsp::rss() < budget(), "process tree exceeded memory budget");
             next_check = std::time::Instant::now() + std::time::Duration::from_millis(400);
@@ -228,11 +219,11 @@ pub fn refresh(
             .strip_prefix(root)?
             .to_str()
             .context("non UTF-8 filename")?;
-        if config_file(&path.file_name().unwrap().to_string_lossy()) {
+        if config_file(&path.file_name().unwrap().to_string_lossy(), modules) {
             context.insert(rel.to_owned(), hash(&fs::read(&path)?));
         }
         let ext = path.extension().and_then(|v| v.to_str()).unwrap_or("");
-        let Some(module) = modules.iter().find(|m| m.extensions.contains(&ext)) else {
+        let Some(module) = languages::find(modules, ext).filter(|m| m.parses()) else {
             continue;
         };
 
@@ -242,7 +233,7 @@ pub fn refresh(
         }
         let stamp = format!(
             "5:{}:{}:{}:{}:{}:{}:{}",
-            module.id,
+            module.key,
             meta.ino(),
             meta.len(),
             meta.ctime(),
@@ -261,7 +252,7 @@ pub fn refresh(
             }
         }
         let bytes = fs::read(&path)?;
-        let id = format!("5:{}:{}", module.id, hash(&bytes));
+        let id = format!("5:{}:{}", module.key, hash(&bytes));
         let summary = if let Some(s) = c
             .query_row("SELECT summary FROM blobs WHERE id=?", [&id], |row| {
                 row.get::<_, String>(0)
@@ -278,7 +269,9 @@ pub fn refresh(
                 }
                 continue;
             };
-            let facts = parser::parse(module, source)?;
+            let facts = module
+                .parse(source)
+                .with_context(|| format!("parsing {rel}"))?;
             let mut h = blake3::Hasher::new();
             c.execute("INSERT INTO blobs(id) VALUES(?)", [&id])?;
             let seq = c.last_insert_rowid();
@@ -351,8 +344,8 @@ pub fn refresh(
     }
     skipped.sort();
     let config = hash(&serde_json::to_vec(&(
-        5,
-        &base,
+        6,
+        &baseline_key,
         context,
         &skipped,
         std::env::var("RUSTUP_TOOLCHAIN").ok(),
@@ -366,9 +359,9 @@ pub fn refresh(
         c.execute("DELETE FROM memo WHERE root=?", [r])?;
         c.execute(
             "INSERT OR REPLACE INTO roots VALUES(?,?,?)",
-            params![r, base, config],
+            params![r, baseline_key, config],
         )?;
-        baseline(c, root, &base, head, modules)?;
+        baseline(c, root, &baseline_key, head, modules)?;
     }
     if !force && !matches!(op, "index" | "status") {
         return Ok(json!({"skipped":skipped}));
@@ -399,7 +392,7 @@ pub fn refresh(
                 && Path::new(path)
                     .extension()
                     .and_then(|e| e.to_str())
-                    .is_some_and(|e| modules.iter().any(|m| m.extensions.contains(&e)))
+                    .is_some_and(|e| languages::find(modules, e).is_some_and(|m| m.parses()))
             {
                 changed.insert(path.to_owned());
             }
@@ -407,7 +400,7 @@ pub fn refresh(
         let mut added = c.prepare(
             "SELECT path FROM files WHERE root=?1 EXCEPT SELECT path FROM baseline WHERE base=?2",
         )?;
-        for entry in added.query_map(params![r, base], |r| r.get::<_, String>(0))? {
+        for entry in added.query_map(params![r, baseline_key], |r| r.get::<_, String>(0))? {
             changed.insert(entry?);
         }
         changed.len() as i64
@@ -418,7 +411,7 @@ pub fn refresh(
           AND NOT EXISTS(SELECT 1 FROM baseline b WHERE b.base=?2 AND b.path=f.path AND b.oid=t.oid))
          + (SELECT count(*) FROM baseline b WHERE base=?2
           AND NOT EXISTS(SELECT 1 FROM files f WHERE root=?1 AND f.path=b.path))",
-         params![r,base],|row|row.get::<_,i64>(0))?
+         params![r,baseline_key],|row|row.get::<_,i64>(0))?
     };
     let count: i64 = c.query_row("SELECT count(*) FROM blobs", [], |row| row.get(0))?;
     Ok(

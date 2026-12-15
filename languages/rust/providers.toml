@@ -1,0 +1,4 @@
+[[providers]]
+command = "rust-analyzer"
+args = []
+options = { cargo = { offline = true, buildScripts = { enable = false } }, procMacro = { enable = false }, checkOnSave = false }

@@ -1,0 +1,7 @@
+api = 1
+id = "go"
+version = "1.0.0"
+extensions = ["go"]
+grammar = "go"
+config_files = ["go.mod", "go.sum"]
+upstream = "tree-sitter-go@0.25.0"

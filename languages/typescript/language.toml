@@ -1,0 +1,18 @@
+api = 1
+id = "typescript"
+version = "1.0.0"
+extensions = ["ts", "mts", "cts"]
+grammar = "typescript"
+config_files = ["package.json", "yarn.lock", "pnpm-lock.yaml", "package-lock.json", ".nvmrc", "jsconfig.json", "tsconfig*"]
+upstream = "tree-sitter-typescript@0.23.2"
+family = "ecmascript"
+resolver = "node"
+validator = "ts"
+value_nodes = ["variable_declarator"]
+function_values = ["arrow_function", "function_expression", "generator_function"]
+
+[[variants]]
+grammar = "tsx"
+extensions = ["tsx"]
+language_id = "typescriptreact"
+validator = "tsx"

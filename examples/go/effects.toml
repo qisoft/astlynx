@@ -1,0 +1,8 @@
+[models]
+"http.Get" = "network"
+"http.Post" = "network"
+"os.ReadFile" = "fs.read"
+"os.WriteFile" = "fs.write"
+"time.Now" = "time"
+"rand.Int" = "random"
+"rand.Intn" = "random"

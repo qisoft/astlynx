@@ -18,7 +18,7 @@ use std::{
     thread,
     time::Duration,
 };
-const OPS:&str="index status verify clean compact doctor symbols definitions references types implementations imports callers callees impact diagnostics effects purity determinism idempotence transactions invariants dependency lsp rename apply";
+const OPS:&str="languages index status verify clean compact doctor symbols definitions references types implementations imports callers callees impact diagnostics effects purity determinism idempotence transactions invariants dependency lsp rename apply";
 fn home() -> Result<PathBuf> {
     let p =
         if let Some(path) = env::var_os("ASTLYNX_HOME").or_else(|| env::var_os("SEMLEDGER_HOME")) {
@@ -115,6 +115,20 @@ fn call(home: &Path, q: Value) -> Result<Value> {
             if q["op"] == "stop" {
                 return Ok(json!({"stopped":false}));
             }
+            // A launcher may pass extra open pipes. Keeping one in the
+            // long-lived daemon prevents other clients from observing EOF.
+            // This CLI is single threaded before spawning the daemon.
+            for entry in fs::read_dir("/dev/fd")? {
+                if let Ok(fd) = entry?.file_name().to_string_lossy().parse::<i32>() {
+                    if fd > 2 {
+                        // Only affect inheritance across exec. The parent
+                        // retains ownership of every open descriptor.
+                        unsafe {
+                            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                        }
+                    }
+                }
+            }
             Command::new(env::current_exe()?)
                 .arg("serve")
                 .current_dir(home)
@@ -190,10 +204,20 @@ fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let op = args.next().unwrap_or_default();
     if matches!(op.as_str(), "" | "--help" | "help" | "-h") {
-        println!("astlynx OP ROOT [NAME] [--json] [--limit N]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nService: serve | stop | mcp");
+        println!("astlynx OP ROOT [NAME] [--json] [--limit N]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nService: serve | stop | mcp");
         return Ok(());
     }
     let dir = home()?;
+    if op == "install" || op == "language" {
+        let action = if op == "install" {
+            "install".into()
+        } else {
+            args.next().unwrap_or_else(|| "list".into())
+        };
+        let spec = args.next().unwrap_or_default();
+        println!("{}", astlynx::languages::manage(&dir, &action, &spec)?);
+        return Ok(());
+    }
     match op.as_str() {
         "serve" => return serve(dir),
         "mcp" => return mcp(&dir),

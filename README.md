@@ -6,7 +6,7 @@ TypeScript, TSX, JavaScript, JSX, Rust, C# and Python work without a language se
 
 ## Install from source
 
-Install Git, [rustup](https://rustup.rs/) and a C toolchain (Xcode Command Line Tools on macOS, build-essential on Debian/Ubuntu). SQLite is bundled.
+Install Git, [rustup](https://rustup.rs/), CMake and a C/C++ toolchain (Xcode Command Line Tools on macOS, build-essential on Debian/Ubuntu). SQLite is bundled.
 
 ```sh
 git clone https://github.com/qisoft/astlynx.git
@@ -17,6 +17,20 @@ astlynx --help
 ```
 
 For development use `cargo build --release --locked` and `target/release/astlynx`. After changing the binary, server PATH or environment, run `astlynx stop` once. The next query starts a fresh daemon.
+
+## Add a language
+
+All five default languages are [packages](languages) loaded through the same interface as third-party extensions. The [Go example](examples/go) ships as source outside the default set. From this checkout run the following commands.
+
+```sh
+astlynx language check ./examples/go
+astlynx install ./examples/go
+astlynx language list
+astlynx definitions /absolute/path/to/go/project Clock
+astlynx language remove go
+```
+
+Install trusted packages directly by name with `astlynx install npm:@scope/package@1.2.3` or `astlynx install crate:package@1.2.3` (illustrative names). Astlynx has no package catalog. The package supplies its language ID, extensions, grammar, rules and optional server settings. Local directories, npm tarballs and Cargo archives also work offline. The daemon picks up changes on the next request. Read [the package guide](docs/languages.md) before installing or authoring a module.
 
 ## Upgrade from Semledger
 
@@ -110,7 +124,7 @@ astlynx rename "$root" orders.ts 1 11 store --json
 # astlynx apply "$root" TOKEN_FROM_PREVIEW
 ```
 
-Inputs use 1-based line and UTF-16 column. Raw LSP ranges are zero-based UTF-16. Methods include definition, references, implementation, typeDefinition, hover, documentSymbol and diagnostics. Pass `--provider COMMAND` to select an installed registry entry. Server availability and capabilities vary. A structured `unavailable` response is distinct from an empty result.
+Inputs use 1-based line and UTF-16 column. Raw LSP ranges are zero-based UTF-16. Methods include definition, references, implementation, typeDefinition, hover, documentSymbol and diagnostics. Pass `--provider COMMAND` to select a configured provider. Server availability and capabilities vary. A structured `unavailable` response is distinct from an empty result.
 
 Rename checks prepareRename when advertised, limits edits to ordinary indexed files and checks hashes again at apply time. Use a recoverable working tree. Each replacement is atomic per file. A crash or competing writer can leave a partial multi-file change. Review diffs and run project checks. No parser-based write fallback is provided.
 

@@ -1,0 +1,3 @@
+definitions = ["function_item", "function_signature_item", "struct_item", "trait_item", "enum_item", "type_item", "mod_item", "const_item"]
+calls = ["call_expression", "macro_invocation"]
+references = ["identifier", "type_identifier", "field_identifier"]

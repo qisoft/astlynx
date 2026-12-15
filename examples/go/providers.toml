@@ -1,0 +1,4 @@
+[[providers]]
+command = "gopls"
+args = []
+version_pointer = "/Main/Version"

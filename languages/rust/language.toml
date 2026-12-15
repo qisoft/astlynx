@@ -1,0 +1,8 @@
+api = 1
+id = "rust"
+version = "1.0.0"
+extensions = ["rs"]
+grammar = "rust"
+config_files = ["Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "rust-toolchain"]
+upstream = "tree-sitter-rust@0.24.0"
+wait_ms = 1500

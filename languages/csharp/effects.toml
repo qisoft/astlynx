@@ -1,0 +1,6 @@
+[models]
+"client.GetAsync" = "network"
+"File.ReadAllText" = "fs.read"
+"File.WriteAllText" = "fs.write"
+"random.Next" = "random"
+"BeginTransaction" = "transaction"

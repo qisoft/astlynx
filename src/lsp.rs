@@ -10,29 +10,26 @@ use url::Url;
 static SLOT: Mutex<()> = Mutex::new(());
 #[derive(serde::Deserialize, serde::Serialize, Clone)]
 pub struct Provider {
+    #[serde(default)]
     pub language: String,
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    #[serde(default)]
+    pub options: Value,
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
     pub version: String,
+    #[serde(default)]
+    pub version_pointer: String,
+    #[serde(default)]
+    pub tsserver: bool,
 }
-fn registry(home: &Path) -> Result<Vec<Provider>> {
+fn registry(home: &Path, modules: &[languages::Language]) -> Result<Vec<Provider>> {
     let mut list: Vec<Provider> = read_json(&home.join("providers.json"), vec![])?;
-    for (language, cmd, args) in [
-        ("typescript", "typescript-language-server", vec!["--stdio"]),
-        ("javascript", "typescript-language-server", vec!["--stdio"]),
-        ("python", "pyright-langserver", vec!["--stdio"]),
-        ("python", "basedpyright-langserver", vec!["--stdio"]),
-        ("rust", "rust-analyzer", vec![]),
-        ("csharp", "csharp-ls", vec![]),
-    ] {
-        list.push(Provider {
-            language: language.into(),
-            command: cmd.into(),
-            args: args.into_iter().map(String::from).collect(),
-            version: String::new(),
-        });
+    for m in modules.iter().filter(|m| m.package.meta.id == m.id) {
+        list.extend(m.package.providers.clone());
     }
     Ok(list)
 }
@@ -42,8 +39,8 @@ fn located(p: &Provider) -> Option<PathBuf> {
         .map(|d| d.join(&p.command))
         .find(|x| x.is_file())
 }
-pub fn doctor(home: &Path) -> Result<Value> {
-    Ok(json!(registry(home)?
+pub fn doctor(home: &Path, modules: &[languages::Language]) -> Result<Value> {
+    Ok(json!(registry(home, modules)?
         .iter()
         .map(|p| json!({"provider":p,"path":located(p)}))
         .collect::<Vec<_>>()))
@@ -173,28 +170,43 @@ impl Client {
         Ok(())
     }
 }
-pub fn run(home: &Path, root: &Path, q: &Value, modules: &[parser::Module]) -> Result<Value> {
+pub fn run(home: &Path, root: &Path, q: &Value, modules: &[languages::Language]) -> Result<Value> {
     let _guard = SLOT
         .lock()
         .map_err(|_| anyhow::anyhow!("worker unavailable"))?;
     let path = root.join(strv(q, "file")).canonicalize()?;
     ensure!(path.starts_with(root) && path.is_file(), "invalid document");
     let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("");
-    let lang = modules
-        .iter()
-        .find(|m| m.extensions.contains(&ext))
-        .context("unsupported file")?
-        .id;
+    let providers = registry(home, modules)?;
+    let module = languages::find(modules, ext);
+    let lang = module
+        .map(|m| m.package.meta.id.as_str())
+        .or_else(|| {
+            providers
+                .iter()
+                .find(|p| p.extensions.iter().any(|v| v == ext))
+                .map(|p| p.language.as_str())
+        })
+        .context("unsupported file")?;
+    let document_id = module
+        .map(|m| {
+            m.package
+                .meta
+                .language_ids
+                .get(ext)
+                .map(String::as_str)
+                .unwrap_or(&m.id)
+        })
+        .unwrap_or(lang);
     let mut errors = vec![];
-    for p in registry(home)?.iter().filter(|p| {
-        p.language == lang.trim_end_matches("react")
-            && (strv(q, "provider").is_empty() || q["provider"] == p.command)
+    for p in providers.iter().filter(|p| {
+        p.language == lang && (strv(q, "provider").is_empty() || q["provider"] == p.command)
     }) {
         let Some(cmd) = located(p) else {
             errors.push(format!("{} missing", p.command));
             continue;
         };
-        match session(root, &path, lang, q, p, cmd) {
+        match session(root, &path, document_id, q, p, cmd, module) {
             Ok(v) => return Ok(v),
             Err(e) => errors.push(format!("{}: {e:#}", p.command)),
         }
@@ -213,19 +225,18 @@ fn session(
     q: &Value,
     p: &Provider,
     cmd: PathBuf,
+    module: Option<&languages::Language>,
 ) -> Result<Value> {
     let uri = Url::from_file_path(path).unwrap().to_string();
     let base = Url::from_directory_path(root).unwrap().to_string();
-    let mut options = json!({"cargo":{"offline":true,"buildScripts":{"enable":false}},"procMacro":{"enable":false},"checkOnSave":false});
-    if matches!(lang, "typescript" | "typescriptreact" | "javascript") {
-        // A syntax-only worker can return a plausible import location while
-        // the semantic project is still loading. Wait for the real server.
-        options["tsserver"] = json!({"useSyntaxServer":"never"});
-        let local = root.join("node_modules/typescript/lib/tsserver.js");
-        let bundled = cmd.parent().unwrap().join("../typescript/lib/tsserver.js");
-        if !local.exists() && bundled.is_file() {
-            options["tsserver"]["path"] = json!(bundled.canonicalize()?);
-        }
+    let mut options = if p.options.is_null() {
+        json!({})
+    } else {
+        p.options.clone()
+    };
+    if p.tsserver {
+        ensure!(options.is_object(), "expected an options object");
+        crate::packages::configure_server(root, &cmd, &mut options)?;
     }
     let package_version = cmd.canonicalize().ok().and_then(|path| {
         path.ancestors().skip(1).take(2).find_map(|dir| {
@@ -269,7 +280,7 @@ fn session(
     );
     c.send(json!({"jsonrpc":"2.0","method":"initialized","params":{}}))?;
     let source = fs::read_to_string(path)?;
-    c.send(json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":if path.extension().is_some_and(|x|x=="jsx"){"javascriptreact"}else{lang},"version":1,"text":source}}}))?;
+    c.send(json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":lang,"version":1,"text":source}}}))?;
     let op = strv(q, "op");
     let method = match op {
         "rename" => "rename",
@@ -291,11 +302,13 @@ fn session(
     if method == "references" {
         params["context"] = json!({"includeDeclaration":true})
     }
-    c.pause(match lang {
-        "rust" => 1500,
-        "csharp" => 2000,
-        _ => 150,
-    })?;
+    c.pause(
+        module
+            .map(|m| m.package.meta.wait_ms)
+            .filter(|ms| *ms > 0)
+            .unwrap_or(150)
+            .min(10000),
+    )?;
     let result = if method == "diagnostics" && cap.is_null() {
         c.pause(1800)?;
         c.diagnostics.clone().context("no diagnostics published")?
@@ -334,7 +347,20 @@ fn session(
             c.pause(1200)?;
         }
     };
-    Ok(
-        json!({"server":p.command,"version":init["serverInfo"]["version"].as_str().or(package_version.as_deref()).or_else(||(!p.version.is_empty()).then_some(p.version.as_str())),"language":lang,"capability":cap,"method":method,"result":result,"tree_peak_mib":c.peak,"evidence":"inferred","basis":"language server; zero-based UTF-16 ranges"}),
-    )
+    let reported = init["serverInfo"]["version"].as_str();
+    let nested = reported
+        .filter(|_| !p.version_pointer.is_empty())
+        .and_then(|v| serde_json::from_str::<Value>(v).ok());
+    let version = nested
+        .as_ref()
+        .and_then(|v| v.pointer(&p.version_pointer)?.as_str())
+        .or(reported)
+        .or(package_version.as_deref())
+        .or_else(|| (!p.version.is_empty()).then_some(p.version.as_str()));
+    Ok(json!({
+        "server":p.command, "version":version, "language":lang,
+        "capability":cap, "method":method, "result":result,
+        "tree_peak_mib":c.peak, "evidence":"inferred",
+        "basis":"language server; zero-based UTF-16 ranges"
+    }))
 }

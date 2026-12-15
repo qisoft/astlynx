@@ -1,0 +1,11 @@
+[models]
+"std::fs::read" = "fs.read"
+"std::fs::read_to_string" = "fs.read"
+"std::fs::write" = "fs.write"
+"SystemTime::now" = "time"
+"Instant::now" = "time"
+"rand::random" = "random"
+"panic" = "error"
+"bail" = "error"
+"unwrap" = "error"
+"expect" = "error"

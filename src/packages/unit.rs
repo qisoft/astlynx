@@ -39,17 +39,14 @@ fn binding(node: Node, s: &str) -> Option<(String, String)> {
     Some((text(name, s).into(), text(alias, s).into()))
 }
 impl Unit {
-    pub fn parse(module: &parser::Module, s: &str) -> Result<Self> {
-        let mut parser = tree_sitter::Parser::new();
-        parser.set_language(&(module.grammar)())?;
-        let tree = parser.parse(s, None).context("library parse aborted")?;
+    pub fn parse(module: &languages::Language, s: &str) -> Result<Self> {
+        let tree = module.tree(s)?;
         let root = tree.root_node();
         let mut unit = Self {
             partial: root.has_error(),
             ..Self::default()
         };
-        let mut facts = vec![];
-        parser::visit(root, s, module, "<module>", &mut facts, 0);
+        let mut facts = parser::extract(root, s, module, "<module>")?;
         let mut owners = BTreeMap::new();
         for f in &facts {
             if f.kind == "definitions" && f.owner == "<module>" {
@@ -174,7 +171,7 @@ impl Unit {
         &mut self,
         n: Node,
         s: &str,
-        m: &parser::Module,
+        m: &languages::Language,
         owners: &mut BTreeMap<String, String>,
         facts: &mut Vec<parser::Fact>,
     ) {
@@ -224,7 +221,7 @@ impl Unit {
         name: &str,
         right: Node,
         s: &str,
-        m: &parser::Module,
+        m: &languages::Language,
         owners: &mut BTreeMap<String, String>,
         facts: &mut Vec<parser::Fact>,
     ) {
@@ -245,7 +242,10 @@ impl Unit {
             );
             self.exports
                 .insert(name.into(), (String::new(), name.into()));
-            parser::visit(right, s, m, &owner, facts, 0);
+            match parser::extract(right, s, m, &owner) {
+                Ok(extra) => facts.extend(extra),
+                Err(_) => self.partial = true,
+            }
         }
     }
 }

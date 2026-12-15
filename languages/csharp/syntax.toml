@@ -1,0 +1,3 @@
+definitions = ["class_declaration", "interface_declaration", "method_declaration", "constructor_declaration", "struct_declaration", "record_declaration", "property_declaration", "local_function_statement"]
+calls = ["invocation_expression", "object_creation_expression"]
+references = ["identifier"]

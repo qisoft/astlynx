@@ -3,12 +3,17 @@ use rusqlite::{params, Connection};
 use std::collections::{BTreeSet, VecDeque};
 
 pub struct Graph<'a> {
+    pub modules: &'a [languages::Language],
     pub c: &'a Connection,
     pub root: &'a str,
     pub config: Value,
     pub paths: bindings::Paths,
 }
 impl Graph<'_> {
+    fn family(&self, path: &str) -> Option<&str> {
+        languages::for_path(self.modules, path).map(|m| m.family())
+    }
+
     fn rows(
         &self,
         kind: &str,
@@ -77,6 +82,34 @@ impl Graph<'_> {
 
     fn local_import(&self, site: &Value, module: &str) -> Result<Option<String>> {
         let name = strv(site, "name");
+        let Some(language) = languages::for_path(self.modules, strv(site, "path")) else {
+            return Ok(None);
+        };
+        if language.package.meta.resolver != "node" {
+            let Some(base) = bindings::relative(strv(site, "path"), module) else {
+                return Ok(None);
+            };
+            let mut candidates = BTreeSet::new();
+            for ext in &language.extensions {
+                let path = if base.ends_with(&format!(".{ext}")) {
+                    base.clone()
+                } else {
+                    format!("{base}.{ext}")
+                };
+                if self
+                    .rows("definitions", name, Some((&path, "<module>")), 2)?
+                    .len()
+                    == 1
+                {
+                    candidates.insert(path);
+                }
+            }
+            return Ok(if candidates.len() == 1 {
+                candidates.pop_first()
+            } else {
+                None
+            });
+        }
         let mut targets = BTreeSet::new();
         for candidate in self.paths.candidates(strv(site, "path"), module) {
             let Some(file) = self.indexed_module(&candidate)? else {
@@ -225,6 +258,7 @@ impl Graph<'_> {
     }
     fn effects(&self, name: &str, request: Option<&Value>, file: Option<String>) -> Result<Value> {
         let mut libraries = packages::Libraries::new(
+            self.modules,
             self.c,
             self.root,
             &self.config,
@@ -275,7 +309,7 @@ impl Graph<'_> {
                 continue;
             }
             if let Some(caller) = chain.last() {
-                if family(strv(caller, "path")) != family(strv(d, "path")) {
+                if self.family(strv(caller, "path")) != self.family(strv(d, "path")) {
                     events.push(json!({"chain":chain,"kind":"unresolved","evidence":"unknown","reason":"cross-language spelling","target":symbol}));
                     continue;
                 }
@@ -327,6 +361,12 @@ impl Graph<'_> {
                         destination = self.local_import(&site, &module)?;
                         if destination.is_none() {
                             let file = strv(d, "path");
+                            if languages::for_path(self.modules, file)
+                                .is_none_or(|m| m.package.meta.resolver != "node")
+                            {
+                                events.push(json!({"kind":"unresolved","chain":path,"evidence":"unknown","reason":"unresolved language import"}));
+                                continue;
+                            }
                             let default = !self
                                 .rows("default_import", expr, Some((file, "<module>")), 1)?
                                 .is_empty();
@@ -359,33 +399,28 @@ impl Graph<'_> {
                         }
                         continue;
                     }
-                    if expr == "open" {
-                        events.push(json!({"kind":"fs.access","chain":path,"evidence":"inferred","reason":"open mode not resolved"}));
-                        continue;
-                    }
                     if expr == "db.increment" {
                         events.push(json!({"kind":"mutation.increment","chain":path,"evidence":"inferred","reason":"increment API spelling"}));
                     }
-                    let python_random = family(strv(d, "path")) == "python"
-                        && matches!(
-                            expr,
-                            "secrets.choice"
-                                | "secrets.randbelow"
-                                | "secrets.randbits"
-                                | "secrets.token_bytes"
-                                | "secrets.token_hex"
-                                | "secrets.token_urlsafe"
-                        )
-                        && self
-                            .rows("imports", "", Some((strv(d, "path"), "<module>")), 256)?
-                            .iter()
-                            .any(|i| strv(i, "detail").trim() == "import secrets");
-                    if let Some(model) = if python_random {
-                        Some("random")
-                    } else {
-                        model(expr)
-                    } {
-                        events.push(json!({"kind":model,"chain":path,"evidence":"inferred","reason":"built-in call spelling"}));
+                    let mut inferred = model(expr);
+                    if let Some(language) = languages::for_path(self.modules, strv(d, "path")) {
+                        let rules = &language.package.effects;
+                        if let Some(value) = rules.models.get(expr) {
+                            inferred = Some(value.as_str())
+                        }
+                        for rule in &rules.conditional {
+                            if rule.calls.iter().any(|e| e == expr)
+                                && self
+                                    .rows("imports", "", Some((strv(d, "path"), "<module>")), 256)?
+                                    .iter()
+                                    .any(|i| strv(i, "detail").trim() == rule.requires)
+                            {
+                                inferred = Some(&rule.kind);
+                            }
+                        }
+                    }
+                    if let Some(model) = inferred {
+                        events.push(json!({"kind":model,"chain":path,"evidence":"inferred","reason":"call spelling model"}));
                     } else if dynamic {
                         events.push(json!({"kind":"dispatch","chain":path,"evidence":"unknown","reason":"qualified, dynamic or external call"}))
                     } else {
@@ -508,13 +543,6 @@ impl Graph<'_> {
         Ok(result)
     }
 }
-fn family(path: &str) -> &str {
-    match path.rsplit('.').next().unwrap_or("") {
-        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" => "ecmascript",
-        "py" | "pyi" => "python",
-        other => other,
-    }
-}
 fn key(d: &Value) -> String {
     format!("{}@{}:{}", strv(d, "name"), d["line"], d["column"])
 }
@@ -524,28 +552,8 @@ pub(crate) fn model(expr: &str) -> Option<&'static str> {
         "db.save" | "db.insert" | "db.update" | "db.delete" | "db.write" | "db.increment" => {
             "db.write"
         }
-        "db.transaction" | "db.begin" | "BeginTransaction" => "transaction",
-        "fetch" | "axios.get" | "axios.post" | "requests.get" | "requests.post" | "http.get"
-        | "http.post" | "client.GetAsync" => "network",
-        "fs.readFile"
-        | "fs.readFileSync"
-        | "std::fs::read"
-        | "std::fs::read_to_string"
-        | "File.ReadAllText"
-        | "Path.read_text" => "fs.read",
-        "fs.writeFile" | "fs.writeFileSync" | "std::fs::write" | "File.WriteAllText"
-        | "file.write" => "fs.write",
+        "db.transaction" | "db.begin" => "transaction",
         "emit" | "bus.emit" | "events.emit" | "publish" | "bus.publish" => "event",
-        "Date.now" | "time.time" | "datetime.now" | "SystemTime::now" | "Instant::now" => "time",
-        "crypto.getRandomValues"
-        | "globalThis.crypto.getRandomValues"
-        | "window.crypto.getRandomValues"
-        | "self.crypto.getRandomValues"
-        | "Math.random"
-        | "random.random"
-        | "rand::random"
-        | "random.Next" => "random",
-        "panic" | "bail" | "unwrap" | "expect" => "error",
         _ => return None,
     })
 }

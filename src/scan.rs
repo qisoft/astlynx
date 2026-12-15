@@ -69,7 +69,7 @@ impl Cache {
         &self,
         root: &Path,
         head: &str,
-        modules: &[parser::Module],
+        modules: &[languages::Language],
         force: bool,
     ) -> Result<Entries> {
         if !force {
@@ -87,10 +87,13 @@ impl Cache {
         let mut guards = BTreeMap::new();
         let mut files = BTreeMap::new();
         let relevant = |p: &Path| {
-            config_file(p.file_name().and_then(|v| v.to_str()).unwrap_or_default())
-                || p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| modules.iter().any(|m| m.extensions.contains(&e)))
+            config_file(
+                p.file_name().and_then(|v| v.to_str()).unwrap_or_default(),
+                modules,
+            ) || p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| languages::find(modules, e).is_some_and(|m| m.parses()))
         };
         for name in ["index", "info/exclude"] {
             let rel = git(root, &["rev-parse", "--git-path", name]);
@@ -127,7 +130,7 @@ impl Cache {
         }
         // Git ignore patterns do not untrack files. Include tracked sources
         // even in ignored directories, without following directory symlinks.
-        if !head.is_empty() {
+        if root.join(".git").exists() || !git(root, &["rev-parse", "--git-dir"]).is_empty() {
             let tracked = std::process::Command::new("git")
                 .arg("-C")
                 .arg(root)

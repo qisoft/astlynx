@@ -1,0 +1,4 @@
+[[providers]]
+command = "typescript-language-server"
+args = ["--stdio"]
+tsserver = true

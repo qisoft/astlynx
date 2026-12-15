@@ -9,6 +9,7 @@ use std::{
 mod bindings;
 mod graph;
 mod index;
+pub mod languages;
 mod lsp;
 mod packages;
 pub mod parser;
@@ -36,6 +37,7 @@ pub fn budget() -> u64 {
 }
 pub struct Ledger {
     scans: scan::Cache,
+    languages: languages::Cache,
     pub home: PathBuf,
     pub modules: Vec<parser::Module>,
 }
@@ -44,7 +46,8 @@ impl Ledger {
         Self {
             scans: Default::default(),
             home,
-            modules: parser::modules(),
+            modules: vec![],
+            languages: Default::default(),
         }
     }
     pub fn query(&self, q: &Value) -> Result<Value> {
@@ -76,13 +79,17 @@ impl Ledger {
         );
         let root = root.canonicalize()?;
         let r = root.to_str().context("invalid path")?;
+        let modules = self.languages.snapshot(&self.home, &self.modules)?;
+        if op == "languages" {
+            return languages::manage(&self.home, "list", "");
+        }
         if op == "doctor" {
             return Ok(
-                json!({"providers":lsp::doctor(&self.home)?,"budget_mib":budget(),"pid":std::process::id()}),
+                json!({"providers":lsp::doctor(&self.home,&modules)?,"budget_mib":budget(),"pid":std::process::id()}),
             );
         }
         if op == "lsp" {
-            return lsp::run(&self.home, &root, q, &self.modules);
+            return lsp::run(&self.home, &root, q, &modules);
         }
         let mut c = index::open(&self.home)?;
         if op == "compact" {
@@ -101,18 +108,18 @@ impl Ledger {
         let status = if op == "dependency" {
             json!({"skipped":[]})
         } else {
-            index::refresh(&self.scans, &tx, &root, &self.modules, op)?
+            index::refresh(&self.scans, &tx, &root, &modules, op)?
         };
         let result = match op {
             "status" | "index" | "verify" => status.clone(),
             "apply" => rename::apply(&self.home, &root, &status["generation"], strv(q, "token"))?,
             "rename" => {
                 tx.commit()?;
-                let mut v = lsp::run(&self.home, &root, q, &self.modules)?;
+                let mut v = lsp::run(&self.home, &root, q, &modules)?;
                 if v.get("result").is_some() {
                     let tx =
                         c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                    let fresh = index::refresh(&self.scans, &tx, &root, &self.modules, "verify")?;
+                    let fresh = index::refresh(&self.scans, &tx, &root, &modules, "verify")?;
                     ensure!(
                         fresh["generation"] == status["generation"],
                         "workspace changed during preview"
@@ -139,6 +146,7 @@ impl Ledger {
                     "name required"
                 );
                 let graph = graph::Graph {
+                    modules: &modules,
                     paths: bindings::Paths::load(r),
                     c: &tx,
                     root: r,
