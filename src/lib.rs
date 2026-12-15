@@ -10,6 +10,7 @@ mod bindings;
 mod graph;
 mod index;
 mod lsp;
+mod packages;
 pub mod parser;
 mod rename;
 fn hash(data: &[u8]) -> String {
@@ -90,7 +91,11 @@ impl Ledger {
             tx.commit()?;
             return Ok(json!({"cleaned":r}));
         }
-        let status = index::refresh(&tx, &root, &self.modules, op)?;
+        let status = if op == "dependency" {
+            json!({"skipped":[]})
+        } else {
+            index::refresh(&tx, &root, &self.modules, op)?
+        };
         let result = match op {
             "status" | "index" | "verify" => status.clone(),
             "apply" => rename::apply(&self.home, &root, &status["generation"], strv(q, "token"))?,
@@ -132,11 +137,15 @@ impl Ledger {
                     root: r,
                     config: read_json(&root.join(".semledger.json"), json!({}))?,
                 };
-                graph.query(
-                    op,
-                    name,
-                    q["limit"].as_u64().unwrap_or(40).clamp(1, 500) as usize,
-                )?
+                if op == "dependency" {
+                    graph.dependency(q)?
+                } else {
+                    graph.query(
+                        op,
+                        name,
+                        q["limit"].as_u64().unwrap_or(40).clamp(1, 500) as usize,
+                    )?
+                }
             }
         };
         tx.commit()?;

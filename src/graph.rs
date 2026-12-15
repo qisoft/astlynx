@@ -144,7 +144,7 @@ impl Graph<'_> {
                 }
             }
             "effects" | "purity" | "determinism" | "idempotence" | "transactions"
-            | "invariants" => return self.effects(name),
+            | "invariants" => return self.effects(name, None),
             _ => bail!("unsupported operation {op}"),
         }
         let truncated = rows.len() > limit;
@@ -158,24 +158,49 @@ impl Graph<'_> {
         }
         Ok(response)
     }
-    fn effects(&self, name: &str) -> Result<Value> {
+    pub fn dependency(&self, q: &Value) -> Result<Value> {
+        ensure!(
+            !strv(q, "module").is_empty() && !strv(q, "name").is_empty(),
+            "module and export name required"
+        );
+        self.effects(strv(q, "name"), Some(q))
+    }
+    fn effects(&self, name: &str, request: Option<&Value>) -> Result<Value> {
+        let mut libraries = packages::Libraries::new(
+            self.c,
+            self.root,
+            &self.config,
+            request.is_some_and(|q| q["require"] == true),
+        );
         let p = params![self.root, name];
-        if let Some(data) = self
-            .c
-            .query_row("SELECT result FROM memo WHERE root=? AND name=?", p, |r| {
-                r.get::<_, String>(0)
-            })
-            .optional()?
-        {
-            let mut result: Value = serde_json::from_str(&data)?;
-            result["cached"] = json!(true);
-            return Ok(result);
+        if request.is_none() {
+            if let Some(data) = self
+                .c
+                .query_row("SELECT result FROM memo WHERE root=? AND name=?", p, |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?
+            {
+                let mut result: Value = serde_json::from_str(&data)?;
+                result["cached"] = json!(true);
+                return Ok(result);
+            }
         }
         let mut deps = BTreeSet::new();
         let mut queue = VecDeque::from([(name.to_owned(), Vec::<Value>::new())]);
         let mut events = vec![];
         let mut expanded = BTreeSet::new();
         let mut truncated = false;
+        if let Some(q) = request {
+            queue.clear();
+            libraries.follow(
+                strv(q, "file"),
+                strv(q, "module"),
+                name,
+                vec![],
+                &mut events,
+            );
+        }
         while let Some((symbol, chain)) = queue.pop_front() {
             if expanded.len() >= 256 || events.len() >= 256 || chain.len() > 32 {
                 truncated = true;
@@ -240,7 +265,17 @@ impl Graph<'_> {
                     if kind == "imported" {
                         let module = self.module(&site)?;
                         if !self.local_import(&site, &module)? {
-                            events.push(json!({"kind":"external","module":module,"chain":path,"evidence":"unknown","reason":"import outside resolved local definitions"}));
+                            let file = strv(d, "path");
+                            let default = !self
+                                .rows("default_import", expr, Some((file, "<module>")), 1)?
+                                .is_empty();
+                            libraries.follow(
+                                file,
+                                &module,
+                                if default { "default" } else { target },
+                                path,
+                                &mut events,
+                            );
                             continue;
                         }
                     }
@@ -270,6 +305,7 @@ impl Graph<'_> {
                 }
             }
         }
+        truncated |= libraries.truncated;
         if truncated {
             events.push(json!({"kind":"incomplete","chain":[],"evidence":"unknown","reason":"graph traversal limit"}));
         }
@@ -282,7 +318,11 @@ impl Graph<'_> {
             });
         }
         let has = |names: &[&str]| events.iter().any(|e| names.contains(&strv(e, "kind")));
-        let contract = &self.config["contracts"][name];
+        let contract = if request.is_some() {
+            &Value::Null
+        } else {
+            &self.config["contracts"][name]
+        };
         let mut conflicts = vec![];
         let mut properties = json!({});
         for (property, reason) in [
@@ -349,7 +389,13 @@ impl Graph<'_> {
             }
             properties[property] = json!({"evidence":if !claim.is_null(){"declared"}else if reason.is_some(){"inferred"}else{"unknown"},"declared":claim,"risk":reason,"possible_conflict":conflict});
         }
-        let result = json!({"name":name,"effects":events,"properties":properties,"possible_conflicts":conflicts,"truncated":truncated,"cached":false,"scope":"Syntax only. Chains inferred by unique spelling. No proof of reachability, purity, atomicity or repeat safety."});
+        let mut result = json!({"name":name,"effects":events,"properties":properties,"possible_conflicts":conflicts,"truncated":truncated,"cached":false,"scope":"Syntax only. Chains inferred by unique spelling. No proof of reachability, purity, atomicity or repeat safety."});
+        // A lockfile alone cannot detect an in-place package edit or a pnpm
+        // symlink change. Re-resolve on demand and share immutable units only.
+        if libraries.attempted {
+            libraries.attach(&mut result)?;
+            return Ok(result);
+        }
         self.c
             .execute("DELETE FROM deps WHERE root=? AND name=?", p)?;
         for dep in deps {
@@ -380,7 +426,7 @@ fn family(path: &str) -> &str {
 fn key(d: &Value) -> String {
     format!("{}@{}:{}", strv(d, "name"), d["line"], d["column"])
 }
-fn model(expr: &str) -> Option<&'static str> {
+pub(crate) fn model(expr: &str) -> Option<&'static str> {
     Some(match expr {
         "db.query" | "db.select" | "db.find" | "db.read" | "db.get" => "db.read",
         "db.save" | "db.insert" | "db.update" | "db.delete" | "db.write" | "db.increment" => {

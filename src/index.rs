@@ -8,6 +8,8 @@ pub fn open(home: &Path) -> Result<Connection> {
     let c = Connection::open(home.join("ledger-v1.sqlite"))?;
     c.busy_timeout(std::time::Duration::from_secs(90))?;
     c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA cache_size=-8192; PRAGMA temp_store=FILE;
+ CREATE TABLE IF NOT EXISTS library_units(id TEXT PRIMARY KEY,data BLOB);
+ CREATE TABLE IF NOT EXISTS library_refs(root TEXT,id TEXT,PRIMARY KEY(root,id));
  CREATE TABLE IF NOT EXISTS blobs(id TEXT PRIMARY KEY,summary TEXT,oid TEXT);
  CREATE TABLE IF NOT EXISTS facts(blob TEXT,kind TEXT,name TEXT,owner TEXT,line INT,col INT,detail TEXT);
  CREATE INDEX IF NOT EXISTS by_name ON facts(kind,name,blob);
@@ -32,11 +34,12 @@ fn git(root: &Path, args: &[&str]) -> String {
         .unwrap_or_default()
 }
 pub fn clean(c: &Connection, r: &str) -> Result<()> {
-    for table in ["files", "roots", "memo", "deps"] {
+    for table in ["files", "roots", "memo", "deps", "library_refs"] {
         c.execute(&format!("DELETE FROM {table} WHERE root=?"), [r])?;
     }
     c.execute_batch(
-        "DELETE FROM baseline WHERE base NOT IN (SELECT base FROM roots);
+        "DELETE FROM library_units WHERE id NOT IN (SELECT id FROM library_refs);
+ DELETE FROM baseline WHERE base NOT IN (SELECT base FROM roots);
  DELETE FROM blobs WHERE id NOT IN (SELECT blob FROM files);
  DELETE FROM facts WHERE blob NOT IN (SELECT id FROM blobs);",
     )?;
@@ -198,7 +201,7 @@ pub fn refresh(c: &Connection, root: &Path, modules: &[parser::Module], op: &str
             continue;
         }
         let stamp = format!(
-            "4:{}:{}:{}:{}:{}:{}:{}",
+            "5:{}:{}:{}:{}:{}:{}:{}",
             module.id,
             meta.ino(),
             meta.len(),
@@ -218,7 +221,7 @@ pub fn refresh(c: &Connection, root: &Path, modules: &[parser::Module], op: &str
             }
         }
         let bytes = fs::read(path)?;
-        let id = format!("4:{}:{}", module.id, hash(&bytes));
+        let id = format!("5:{}:{}", module.id, hash(&bytes));
         let summary = if let Some(s) = c
             .query_row("SELECT summary FROM blobs WHERE id=?", [&id], |row| {
                 row.get::<_, String>(0)
@@ -250,6 +253,7 @@ pub fn refresh(c: &Connection, root: &Path, modules: &[parser::Module], op: &str
                         | "imported"
                         | "reexport"
                         | "package"
+                        | "default_import"
                         | "coverage"
                 ) {
                     h.update(format!("{f:?}").as_bytes());
@@ -296,7 +300,7 @@ pub fn refresh(c: &Connection, root: &Path, modules: &[parser::Module], op: &str
     }
     skipped.sort();
     let config = hash(&serde_json::to_vec(&(
-        4,
+        5,
         &base,
         context,
         &skipped,

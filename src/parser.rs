@@ -110,7 +110,7 @@ fn raw<'a>(n: Node, s: &'a str) -> &'a str {
 fn last(expr: &str) -> &str {
     expr.rsplit(['.', ':', '?']).next().unwrap_or("").trim()
 }
-fn visit(n: Node, s: &str, m: &Module, scope: &str, out: &mut Vec<Fact>, depth: usize) {
+pub(crate) fn visit(n: Node, s: &str, m: &Module, scope: &str, out: &mut Vec<Fact>, depth: usize) {
     let k = n.kind();
     let mut owner = scope.to_owned();
     let mut add = |kind, name: &str, node: Node, detail: &str| {
@@ -214,7 +214,10 @@ fn visit(n: Node, s: &str, m: &Module, scope: &str, out: &mut Vec<Fact>, depth: 
                 let mut children = clause.walk();
                 for child in clause.named_children(&mut children) {
                     match child.kind() {
-                        "identifier" => add("package", raw(child, s), child, spec),
+                        "identifier" => {
+                            add("package", raw(child, s), child, spec);
+                            add("default_import", raw(child, s), child, spec);
+                        }
                         "named_imports" => {
                             let mut imports = child.walk();
                             for item in child.named_children(&mut imports) {

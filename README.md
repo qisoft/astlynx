@@ -41,6 +41,7 @@ The trace links handle on line 3 to submit on line 2 and persist on line 1. The 
 | `imports ROOT`, `types ROOT [NAME]`, `implementations ROOT [NAME]` | Import statements, explicit annotations and inheritance candidates |
 | `callers ROOT NAME`, `callees ROOT NAME`, `impact ROOT NAME` | Incoming, outgoing and transitive incoming call sites |
 | `diagnostics ROOT` | Syntax diagnostics and separate partial-extraction locations |
+| `dependency ROOT MODULE NAME [--from FILE] [--require]` | Trace an installed JS/TS export and its calls without scanning the project |
 | `effects ROOT NAME` | Direct and reachable sites with evidence and bounds |
 | `purity`, `determinism`, `idempotence`, `transactions`, `invariants` followed by ROOT NAME | Focused text report. JSON includes all property assessments |
 | `index ROOT`, `status ROOT`, `verify ROOT` | Reconcile files, show reuse and delta. Verify also rehashes unchanged files |
@@ -50,6 +51,26 @@ The trace links handle on line 3 to submit on line 2 and persist on line 1. The 
 For TypeScript and TSX, Semledger checks Tree-sitter recovery sites with Oxc. When Oxc accepts the file, the sites appear under `partial_extraction` in the diagnostics response. They indicate potentially missing graph facts. Use LSP diagnostics to check types.
 
 Use `--json` for machine output and `--limit N` for row queries (default 40, maximum 500). Parser coordinates are 1-based lines and **byte** columns. Names are exact and case sensitive. Homonyms, overloads, shadowing and dynamic dispatch require semantic checking.
+
+## Inspect installed packages
+
+Run these in a checkout with the package already installed. Use the actual importing file in a monorepo to select the right package version.
+
+```sh
+semledger dependency "$PWD" @tanstack/react-query useQuery
+semledger dependency "$PWD" @tanstack/react-query useQuery --from src/client.ts --json
+semledger effects "$PWD" loadOrders --json
+```
+
+The same MCP tool accepts these arguments in a `tools/call` request.
+
+```json
+{"op":"dependency","root":"/absolute/path/to/checkout","module":"@tanstack/react-query","name":"useQuery","file":"src/client.ts"}
+```
+
+Use `default` for a default export and `--require` (MCP `"require":true`) for CommonJS resolution. The result includes `libraries` with package versions, installed definitions, short excerpts and optional original source locations, `library_calls` with call sites, `effects` with representative chains, and `library_cache` counters. Text output defaults to eight rows per library and effect section. Use `--limit` to adjust the display or `--json` for all collected evidence.
+
+Effect and property queries follow static named and default imports automatically. Ordinary project symbol searches skip `node_modules`. Semledger never installs or executes packages for these queries. Missing packages, unsupported exports and dynamic calls can leave effects unknown. See [resolution rules and limits](docs/architecture.md#installed-packages).
 
 ## Optional semantic queries
 

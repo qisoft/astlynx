@@ -472,3 +472,170 @@ fn workspace_paths_and_barrel_exports() {
     s.write("tsconfig.base.json", "{}");
     assert_eq!(kinds(&s.get("effects", "direct")), ["external"]);
 }
+
+fn package(root: &Path, version: &str, body: &str) {
+    let dir = root.join("node_modules/@demo/util");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("package.json"),json!({"name":"@demo/util","version":version,"exports":{".":{"types":"./index.d.ts","import":"./index.js","require":"./legacy.cjs"},"./private":null,"./tools/*":"./*.js"}}).to_string()).unwrap();
+    fs::write(
+        dir.join("index.js"),
+        "export { run as work } from './impl.js';",
+    )
+    .unwrap();
+    fs::write(dir.join("impl.js"), body).unwrap();
+    fs::write(
+        dir.join("legacy.cjs"),
+        "exports.work = function(){Date.now()}",
+    )
+    .unwrap();
+    fs::write(dir.join("private.js"), "export function work(){db.write()}").unwrap();
+    fs::write(dir.join("unused.js"), "garbage").unwrap();
+}
+#[test]
+fn lazy_imports_are_versioned_shared_and_fresh() {
+    let s = Sandbox::new();
+    let source = "import { work as task } from '@demo/util'; export function app(){task()}";
+    s.write("app.ts", source);
+    let js = "export function run(){helper()} function helper(){fetch('/api')}";
+    package(&s.root, "1.0.0", js);
+    assert_eq!(s.get("index", "")["files"], 1);
+    assert!(s.get("definitions", "helper")["items"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let v = s.get("effects", "app");
+    assert_eq!(kinds(&v), ["network"], "{v}");
+    assert_eq!(v["library_cache"]["parsed"], 2);
+    assert_eq!(v["libraries"][0]["version"], "1.0.0");
+    assert_eq!(v["effects"][0]["chain"].as_array().unwrap().len(), 3);
+    let other = s.dir.path().join("other");
+    package(&other, "1.0.0", js);
+    fs::write(other.join("app.ts"), source).unwrap();
+    s.stop();
+    assert_eq!(s.at(&other, "effects", "app")["library_cache"]["reused"], 2);
+    package(&other, "1.0.0", "export function run(){Date.now()}");
+    assert_eq!(kinds(&s.at(&other, "effects", "app")), ["time"]);
+    assert_eq!(kinds(&s.get("effects", "app")), ["network"]);
+    package(&other, "2.0.0", "export function run(){Math.random()}");
+    let v = s.at(&other, "effects", "app");
+    assert_eq!(v["libraries"][0]["version"], "2.0.0");
+    assert_eq!(kinds(&v), ["random"]);
+}
+
+#[test]
+fn dependency_cli_and_mcp_respect_exports_and_maps() {
+    let s = Sandbox::new();
+    package(&s.root, "1", "export function run(){fetch('/api')}");
+    let query = |module: &str, name: &str, args: &[&str]| -> Value {
+        let o = s
+            .cmd()
+            .arg("dependency")
+            .arg(&s.root)
+            .args([module, name, "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        serde_json::from_slice(&o.stdout).unwrap()
+    };
+    assert_eq!(
+        kinds(&query("@demo/util/private", "work", &[])),
+        ["external"]
+    );
+    assert_eq!(
+        kinds(&query("@demo/util/tools/impl", "run", &[])),
+        ["network"]
+    );
+    assert_eq!(
+        kinds(&query("@demo/util", "work", &["--require"])),
+        ["time"]
+    );
+    let sub = s.root.join("sub");
+    package(&sub, "2", "export function run(){db.read()}");
+    s.write(
+        "sub/app.ts",
+        "import task from '@demo/util'; export function app(){task()}",
+    );
+    s.write(
+        "sub/node_modules/@demo/util/index.js",
+        "export default () => Math.random();\n//# sourceMappingURL=out.map",
+    );
+    s.write("sub/node_modules/@demo/util/out.map",r#"{"version":3,"sources":["src.ts"],"sourcesContent":["const random = () => Math.random()"],"names":[],"mappings":"AAAA"}"#);
+    let v = s.get("effects", "app");
+    assert_eq!(kinds(&v), ["random"], "{v}");
+    assert_eq!(v["libraries"][0]["original"]["line"], 1);
+    assert_eq!(v["libraries"][0]["original"]["source"], "src.ts");
+    let mut child = s
+        .cmd()
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(),"{}",json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"semledger","arguments":{"root":s.root,"op":"dependency","file":"sub/app.ts","module":"@demo/util","name":"default"}}})).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let response: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let result: Value =
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(result["libraries"][0]["version"], "2");
+    assert_eq!(kinds(&result), ["random"]);
+}
+
+#[test]
+fn dependency_cross_package_cycle_and_late_install() {
+    let s = Sandbox::new();
+    s.write(
+        "app.js",
+        "import {work} from '@demo/util'; function app(){work()}",
+    );
+    assert_eq!(kinds(&s.get("effects", "app")), ["external"]);
+    package(
+        &s.root,
+        "1",
+        "import {send} from 'transport'; export function run(){send()}",
+    );
+    fs::create_dir_all(s.root.join("node_modules/transport")).unwrap();
+    s.write(
+        "node_modules/transport/package.json",
+        r#"{"name":"transport","version":"3","main":"index.js"}"#,
+    );
+    s.write(
+        "node_modules/transport/index.js",
+        "export * from './transport.js'",
+    );
+    s.write(
+        "node_modules/transport/transport.js",
+        "import {work} from '@demo/util'; export function send(){fetch('/');work()}",
+    );
+    let v = s.get("effects", "app");
+    assert_eq!(kinds(&v), ["network", "cycle"], "{v}");
+    assert_eq!(v["libraries"][1]["package"], "transport");
+    fs::remove_dir_all(s.root.join("node_modules/transport")).unwrap();
+    assert_eq!(kinds(&s.get("effects", "app")), ["external"]);
+}
+
+#[test]
+fn concurrent_dependency_cache_writers() {
+    let s = Sandbox::new();
+    s.get("index", "");
+    let barrier = std::sync::Barrier::new(6);
+    std::thread::scope(|scope| {
+        for i in 0..6 {
+            let root = s.dir.path().join(format!("repo-{i}"));
+            package(&root, "1", "export function run(){fetch('/api')}");
+            let (s, barrier) = (&s, &barrier);
+            scope.spawn(move || {
+                barrier.wait();
+                let result = s
+                    .cmd()
+                    .arg("dependency")
+                    .arg(root)
+                    .args(["@demo/util", "work", "--json"])
+                    .output()
+                    .unwrap();
+                let v: Value = serde_json::from_slice(&result.stdout).unwrap();
+                assert_eq!(kinds(&v), ["network"], "{v}");
+            });
+        }
+    });
+}

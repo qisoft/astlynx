@@ -18,7 +18,7 @@ use std::{
     thread,
     time::Duration,
 };
-const OPS:&str="index status verify clean doctor symbols definitions references types implementations imports callers callees impact diagnostics effects purity determinism idempotence transactions invariants lsp rename apply";
+const OPS:&str="index status verify clean doctor symbols definitions references types implementations imports callers callees impact diagnostics effects purity determinism idempotence transactions invariants dependency lsp rename apply";
 fn home() -> Result<PathBuf> {
     let p = env::var_os("SEMLEDGER_HOME")
         .map(PathBuf::from)
@@ -146,7 +146,7 @@ fn mcp(home: &Path) -> Result<()> {
             }
             "ping" => json!({}),
             "tools/list" => {
-                json!({"tools":[{"name":"semledger","description":"Local code queries. Always supply absolute root. Use name for symbol queries. LSP: file, method, 1-based line and UTF-16 column. Rename returns preview only. Apply writes files using approved token.","inputSchema":{"type":"object","required":["root","op"],"properties":{"root":{"type":"string"},"op":{"type":"string","enum":OPS.split_whitespace().collect::<Vec<_>>()},"file":{"type":"string"},"method":{"type":"string"},"provider":{"type":"string"},"name":{"type":"string"},"new_name":{"type":"string"},"token":{"type":"string"},"line":{"type":"integer"},"column":{"type":"integer"},"limit":{"type":"integer"}}}}]})
+                json!({"tools":[{"name":"semledger","description":"Local code queries. Always supply absolute root. Use name for symbol queries. Dependency: module, exported name, optional importer file and require flag. LSP: file, method, 1-based line and UTF-16 column. Rename returns preview only. Apply writes files using approved token.","inputSchema":{"type":"object","required":["root","op"],"properties":{"root":{"type":"string"},"op":{"type":"string","enum":OPS.split_whitespace().collect::<Vec<_>>()},"file":{"type":"string"},"module":{"type":"string"},"require":{"type":"boolean"},"method":{"type":"string"},"provider":{"type":"string"},"name":{"type":"string"},"new_name":{"type":"string"},"token":{"type":"string"},"line":{"type":"integer"},"column":{"type":"integer"},"limit":{"type":"integer"}}}}]})
             }
             "tools/call" if req["params"]["name"] == "semledger" => {
                 let args = &req["params"]["arguments"];
@@ -174,7 +174,7 @@ fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let op = args.next().unwrap_or_default();
     if matches!(op.as_str(), "" | "--help" | "help" | "-h") {
-        println!("semledger OP ROOT [NAME] [--json] [--limit N]\nsemledger lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nsemledger rename ROOT FILE LINE COLUMN NEW_NAME\nsemledger apply ROOT TOKEN\n{OPS}\nService: serve | stop | mcp");
+        println!("semledger OP ROOT [NAME] [--json] [--limit N]\nsemledger dependency ROOT MODULE NAME [--from FILE] [--require]\nsemledger lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nsemledger rename ROOT FILE LINE COLUMN NEW_NAME\nsemledger apply ROOT TOKEN\n{OPS}\nService: serve | stop | mcp");
         return Ok(());
     }
     let dir = home()?;
@@ -194,12 +194,19 @@ fn main() -> Result<()> {
     while let Some(a) = args.next() {
         match a.as_str() {
             "--json" => as_json = true,
+            "--from" => q["file"] = json!(args.next().context("importer path")?),
+            "--require" => q["require"] = json!(true),
             "--limit" => q["limit"] = json!(args.next().context("limit")?.parse::<u64>()?),
             "--provider" => q["provider"] = json!(args.next().context("command")?),
             _ => values.push(a),
         }
     }
     match op.as_str() {
+        "dependency" => {
+            ensure!(values.len() == 2, "expected MODULE NAME");
+            q["module"] = json!(values[0]);
+            q["name"] = json!(values[1]);
+        }
         "lsp" | "rename" => {
             ensure!(
                 values.len() == 4,
@@ -213,6 +220,7 @@ fn main() -> Result<()> {
         "apply" => q["token"] = json!(values.first().context("token")?),
         _ => q["name"] = json!(values.first().cloned().unwrap_or_default()),
     }
+    let display_limit = q["limit"].as_u64().unwrap_or(8) as usize;
     let v = call(&dir, q)?;
     if !as_json {
         if let Some(rows) = v["items"].as_array() {
@@ -242,8 +250,39 @@ fn main() -> Result<()> {
             }
             return Ok(());
         }
+        if let Some(nodes) = v["libraries"].as_array() {
+            for n in nodes.iter().take(display_limit) {
+                println!(
+                    "{}@{} {} {}:{}",
+                    n["package"].as_str().unwrap(),
+                    n["version"].as_str().unwrap(),
+                    n["name"].as_str().unwrap(),
+                    n["path"].as_str().unwrap(),
+                    n["line"]
+                );
+                if let Some(src) = n["original"]["source"].as_str() {
+                    println!(
+                        "  source {}:{}",
+                        n["original"]["path"].as_str().unwrap_or(src),
+                        n["original"]["line"]
+                    )
+                }
+            }
+        }
         if let Some(rows) = v["effects"].as_array() {
-            for e in rows {
+            let limit = if v["libraries"].is_array() {
+                display_limit
+            } else {
+                rows.len()
+            };
+            if rows.len() > limit
+                || v["libraries"]
+                    .as_array()
+                    .is_some_and(|nodes| nodes.len() > limit)
+            {
+                println!("Showing up to {limit} entries per section. Use --json for all collected evidence.");
+            }
+            for e in rows.iter().take(limit) {
                 print!(
                     "{} {} {}",
                     if e["direct"] == true {
@@ -272,7 +311,7 @@ fn main() -> Result<()> {
                 println!(" ({})", e["reason"].as_str().unwrap_or(""))
             }
             for (key, value) in v["properties"].as_object().unwrap() {
-                if op != "effects" && op != *key {
+                if op != "effects" && op != "dependency" && op != *key {
                     continue;
                 }
                 print!("{} {}", key, value["evidence"].as_str().unwrap());

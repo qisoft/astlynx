@@ -7,6 +7,7 @@
 | Five languages | [Live smoke test](../scripts/live.py) includes TSX and JSX, definitions, references and rename plus cold cross-file TypeScript lookups | Server checks run on macOS |
 | Extension | add_language_and_missing_provider exercises a dialect, postprocessor and degraded provider | Built-in CLI grammar registration is compile time |
 | Evidence | Tests cover assignment, increment, event repetition, unknown calls, cycles, aliases, package boundaries, path mappings, re-exports, Web Crypto, syntax recovery, limits, contracts, assertions and ambiguity | Static syntax cannot prove general behavioral properties |
+| Installed JS/TS libraries | CLI and MCP tests cover exports, require mode, source maps, nested versions, cache sharing, concurrent writers, late installation, patches, removal and cross-package cycles | Static subset, root-local dependencies only |
 | Worktrees | Dirty first scan, untracked files, removal, move, branch switch, three-hop update, unchanged memo and restart | Root path metadata is materialized in full |
 | Resource behavior | [Measurements](benchmarks.md), [raw JSONL](results.jsonl), separate low-budget rejection | Soft RSS sampling, generated workloads |
-| Packaging | MIT, README, lockfile, CI workflow, local fmt, Clippy with warnings denied and thirteen passing integration tests on macOS and Linux arm64 | GitHub Actions has not run. No remote or registry publication |
+| Packaging | MIT, README, lockfile, CI workflow, local fmt, Clippy with warnings denied and seventeen passing integration tests on macOS and Linux arm64 | GitHub Actions has not run. No remote or registry publication |
