@@ -685,3 +685,138 @@ fn upgrade_reuses_state_and_prefers_astlynx_config() {
         false
     );
 }
+
+#[test]
+fn scoped_definitions_imported_calls_and_memo_isolation() {
+    let s = Sandbox::new();
+    s.write("lib.ts", "export function chance(){return Math.random()}");
+    s.write("other.ts", "export function chance(){return Date.now()}");
+    s.write(
+        "client.ts",
+        "import { chance } from './lib.js'; function run(){return chance()}",
+    );
+    assert_eq!(kinds(&s.get("effects", "chance")), ["unresolved"]);
+    assert_eq!(kinds(&s.get("effects", "run")), ["random"]);
+    assert_eq!(s.get("callers", "chance")["items"][0]["path"], "client.ts");
+    assert_eq!(s.get("impact", "chance")["items"][0]["path"], "client.ts");
+    let scoped = |op: &str, path: &str| {
+        let out = s
+            .cmd()
+            .arg(op)
+            .arg(&s.root)
+            .args(["chance", "--from", path, "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    assert_eq!(kinds(&scoped("effects", "other.ts")), ["time"]);
+    assert_eq!(
+        scoped("definitions", "lib.ts")["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(kinds(&s.get("effects", "chance")), ["unresolved"]);
+    s.write("lib.ts", "export function chance(){fetch('/api')}");
+    assert_eq!(kinds(&s.get("effects", "run")), ["network"]);
+    s.write("lib.js", "export const unrelated = 1;");
+    assert_eq!(kinds(&s.get("effects", "run")), ["external"]);
+}
+
+#[test]
+fn secrets_randomness_requires_python_import() {
+    let s = Sandbox::new();
+    s.write(
+        "one.py",
+        "import secrets\ndef token(): return secrets.choice('abc')",
+    );
+    s.write(
+        "two.py",
+        "def unrelated(secrets): return secrets.choice('abc')",
+    );
+    s.write("other.js", "function js(){secrets.choice('abc')}");
+    assert_eq!(kinds(&s.get("effects", "token")), ["random"]);
+    for other in ["unrelated", "js"] {
+        assert_eq!(kinds(&s.get("effects", other)), ["dispatch"]);
+    }
+}
+
+#[test]
+fn git_delta_and_scan_cache_follow_checkout_rules() {
+    let s = Sandbox::new();
+    let git = |args: &[&str]| {
+        assert!(Command::new("git")
+            .current_dir(&s.root)
+            .args([
+                "-c",
+                "user.name=A",
+                "-c",
+                "user.email=a@example.org",
+                "-c",
+                "commit.gpgsign=false"
+            ])
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    };
+    git(&["init", "-q"]);
+    s.write(".gitattributes", "*.js text eol=crlf\n");
+    s.write(".gitignore", "hidden/\n");
+    fs::create_dir(s.root.join("hidden")).unwrap();
+    s.write("hidden/code.js", "function tracked(){}\r\n");
+    s.write("big.ts", &" ".repeat(2 * 1024 * 1024 + 1));
+    git(&["add", "-f", "."]);
+    git(&["commit", "-qm", "fixture"]);
+    let v = s.get("index", "");
+    assert_eq!(v["skipped"], json!(["big.ts"]));
+    assert_eq!(v["delta"], 0);
+    assert_eq!(
+        s.get("definitions", "tracked")["items"][0]["path"],
+        "hidden/code.js"
+    );
+    s.write("hidden/code.js", "function changed(){}\r\n");
+    assert_eq!(s.get("status", "")["delta"], 1);
+    s.write("hidden/extra.js", "function extra(){}");
+    assert_eq!(s.get("definitions", "extra")["items"], json!([]));
+    s.write(".gitignore", "other/\n");
+    assert_eq!(
+        s.get("definitions", "extra")["items"][0]["path"],
+        "hidden/extra.js"
+    );
+    fs::rename(s.root.join("hidden/extra.js"), s.root.join("moved.js")).unwrap();
+    assert_eq!(
+        s.get("definitions", "extra")["items"][0]["path"],
+        "moved.js"
+    );
+    fs::remove_file(s.root.join("moved.js")).unwrap();
+    assert_eq!(s.get("definitions", "extra")["items"], json!([]));
+}
+
+#[test]
+fn legacy_facts_survive_upgrade_and_vacuum() {
+    let s = Sandbox::new();
+    s.write("app.ts", "function app(){fetch('/api')}");
+    s.get("index", "");
+    s.stop();
+    let db = s.dir.path().join("state/ledger-v1.sqlite");
+    let c = rusqlite::Connection::open(&db).unwrap();
+    c.execute_batch("BEGIN;
+        CREATE TABLE legacy_facts AS SELECT b.id AS blob,t.kind,t.name,t.owner,t.line,t.col,t.detail FROM facts t JOIN blobs b ON b.seq=t.blob;
+        DROP TABLE facts;
+        ALTER TABLE legacy_facts RENAME TO facts;
+        CREATE TABLE legacy_blobs AS SELECT id,summary,oid FROM blobs;
+        DROP TABLE blobs;
+        ALTER TABLE legacy_blobs RENAME TO blobs;
+        PRAGMA user_version=0;
+        COMMIT;").unwrap();
+    drop(c);
+    assert_eq!(s.get("status", "")["parsed"], 0);
+    assert_eq!(s.get("compact", "")["checkpoint_busy"], false);
+    assert_eq!(kinds(&s.get("effects", "app")), ["network"]);
+    s.write("app.ts", "function app(){Date.now()}");
+    assert_eq!(kinds(&s.get("effects", "app")), ["time"]);
+}

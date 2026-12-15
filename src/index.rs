@@ -5,24 +5,70 @@ use std::collections::{BTreeMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 
 pub fn open(home: &Path) -> Result<Connection> {
-    let c = Connection::open(home.join("ledger-v1.sqlite"))?;
+    let mut c = Connection::open(home.join("ledger-v1.sqlite"))?;
     c.busy_timeout(std::time::Duration::from_secs(90))?;
-    c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA cache_size=-8192; PRAGMA temp_store=FILE;
+    c.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA cache_size=-8192; PRAGMA temp_store=FILE;
  CREATE TABLE IF NOT EXISTS library_units(id TEXT PRIMARY KEY,data BLOB);
  CREATE TABLE IF NOT EXISTS library_refs(root TEXT,id TEXT,PRIMARY KEY(root,id));
- CREATE TABLE IF NOT EXISTS blobs(id TEXT PRIMARY KEY,summary TEXT,oid TEXT);
- CREATE TABLE IF NOT EXISTS facts(blob TEXT,kind TEXT,name TEXT,owner TEXT,line INT,col INT,detail TEXT);
- CREATE INDEX IF NOT EXISTS by_name ON facts(kind,name,blob);
- CREATE INDEX IF NOT EXISTS by_owner ON facts(blob,owner,kind);
  CREATE TABLE IF NOT EXISTS files(root TEXT,path TEXT,stamp TEXT,blob TEXT,PRIMARY KEY(root,path));
  CREATE INDEX IF NOT EXISTS by_blob ON files(root,blob);
  CREATE TABLE IF NOT EXISTS baseline(base TEXT,path TEXT,oid TEXT,PRIMARY KEY(base,path));
  CREATE TABLE IF NOT EXISTS roots(root TEXT PRIMARY KEY,base TEXT,config TEXT);
  CREATE TABLE IF NOT EXISTS memo(root TEXT,name TEXT,result TEXT,PRIMARY KEY(root,name));
- CREATE TABLE IF NOT EXISTS deps(root TEXT,name TEXT,target TEXT,PRIMARY KEY(root,target,name));")?;
+ CREATE TABLE IF NOT EXISTS deps(root TEXT,name TEXT,target TEXT,PRIMARY KEY(root,target,name));",
+    )?;
+    if c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == 0 {
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == 0 {
+            // Use an explicit INTEGER PRIMARY KEY so VACUUM cannot renumber facts.
+            // Keep the content digest for sharing and file generations.
+            let legacy = tx.table_exists(None, "blobs")?;
+            if legacy {
+                tx.execute_batch(
+                    "ALTER TABLE blobs RENAME TO old_blobs;
+                ALTER TABLE facts RENAME TO old_facts;
+                DROP INDEX IF EXISTS by_name; DROP INDEX IF EXISTS by_owner;",
+                )?;
+            }
+            tx.execute_batch("CREATE TABLE blobs(seq INTEGER PRIMARY KEY,id TEXT UNIQUE,summary TEXT,oid TEXT);
+                CREATE TABLE facts(blob INTEGER,kind TEXT,name TEXT,owner TEXT,line INT,col INT,detail TEXT);")?;
+            if legacy {
+                tx.execute_batch("INSERT INTO blobs(id,summary,oid) SELECT id,summary,oid FROM old_blobs;
+                    INSERT INTO facts SELECT b.seq,t.kind,t.name,t.owner,t.line,t.col,t.detail FROM old_facts t JOIN blobs b ON b.id=t.blob;
+                    DROP TABLE old_facts; DROP TABLE old_blobs;
+                    DELETE FROM memo; DELETE FROM deps;")?;
+            }
+            tx.execute_batch(
+                "CREATE INDEX by_name ON facts(kind,name,blob);
+                CREATE INDEX by_owner ON facts(blob,owner,kind) WHERE kind!='references';
+                PRAGMA user_version=1;",
+            )?;
+        }
+        tx.commit()?;
+    }
     Ok(c)
 }
-fn git(root: &Path, args: &[&str]) -> String {
+pub fn compact(c: &Connection) -> Result<Value> {
+    let bytes = || {
+        c.query_row(
+            "SELECT page_count*page_size FROM pragma_page_count(),pragma_page_size()",
+            [],
+            |row| row.get::<_, u64>(0),
+        )
+    };
+    let before = bytes()?;
+    c.execute_batch("VACUUM")?;
+    let after = bytes()?;
+    let busy = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        r.get::<_, bool>(0)
+    })?;
+    Ok(
+        json!({"scope":"shared database","before_bytes":before,"after_bytes":after,"checkpoint_busy":busy}),
+    )
+}
+
+pub(crate) fn git(root: &Path, args: &[&str]) -> String {
     std::process::Command::new("git")
         .arg("-C")
         .arg(root)
@@ -41,17 +87,17 @@ pub fn clean(c: &Connection, r: &str) -> Result<()> {
         "DELETE FROM library_units WHERE id NOT IN (SELECT id FROM library_refs);
  DELETE FROM baseline WHERE base NOT IN (SELECT base FROM roots);
  DELETE FROM blobs WHERE id NOT IN (SELECT blob FROM files);
- DELETE FROM facts WHERE blob NOT IN (SELECT id FROM blobs);",
+ DELETE FROM facts WHERE blob NOT IN (SELECT seq FROM blobs);",
     )?;
     Ok(())
 }
 fn invalidate(c: &Connection, r: &str, blob: &str) -> Result<()> {
     // A changed star export may affect any imported name.
-    c.execute("DELETE FROM memo WHERE root=?1 AND EXISTS(SELECT 1 FROM facts WHERE blob=?2 AND kind='reexport')",params![r,blob])?;
-    c.execute("DELETE FROM memo WHERE root=?1 AND name IN (SELECT name FROM deps WHERE root=?1 AND target IN (SELECT name FROM facts INDEXED BY by_owner WHERE blob=?2 AND kind='definitions'))",params![r,blob])?;
+    c.execute("DELETE FROM memo WHERE root=?1 AND EXISTS(SELECT 1 FROM facts WHERE blob=(SELECT seq FROM blobs WHERE id=?2) AND kind!='references' AND kind='reexport')",params![r,blob])?;
+    c.execute("DELETE FROM memo WHERE root=?1 AND name IN (SELECT name FROM deps WHERE root=?1 AND target IN (SELECT name FROM facts INDEXED BY by_owner WHERE blob=(SELECT seq FROM blobs WHERE id=?2) AND kind!='references' AND kind='definitions'))",params![r,blob])?;
     Ok(())
 }
-fn config_file(name: &str) -> bool {
+pub(crate) fn config_file(name: &str) -> bool {
     matches!(
         name,
         "Cargo.lock"
@@ -80,7 +126,7 @@ fn config_file(name: &str) -> bool {
         || name.starts_with("tsconfig")
         || name.ends_with(".sln")
 }
-const IGNORED: &[&str] = &[
+pub(crate) const IGNORED: &[&str] = &[
     ".git",
     "target",
     "node_modules",
@@ -135,7 +181,13 @@ fn baseline(
     }
     Ok(())
 }
-pub fn refresh(c: &Connection, root: &Path, modules: &[parser::Module], op: &str) -> Result<Value> {
+pub fn refresh(
+    cache: &scan::Cache,
+    c: &Connection,
+    root: &Path,
+    modules: &[parser::Module],
+    op: &str,
+) -> Result<Value> {
     let force = matches!(op, "apply" | "rename" | "verify");
     let r = root.to_str().context("non UTF-8 root")?;
     let revision = git(root, &["rev-parse", "--show-prefix", "HEAD"]);
@@ -166,37 +218,24 @@ pub fn refresh(c: &Connection, root: &Path, modules: &[parser::Module], op: &str
     let mut reused = 0;
     let mut skipped = vec![];
     let mut seen = HashSet::new();
-    let walk = ignore::WalkBuilder::new(root)
-        .hidden(false)
-        .follow_links(false)
-        .require_git(false)
-        .git_global(false)
-        .filter_entry(|e| {
-            e.depth() == 0 || !e.file_name().to_str().is_some_and(|p| IGNORED.contains(&p))
-        })
-        .build();
-    for entry in walk {
+    let mut added_path = false;
+    for (path, meta) in cache.entries(root, head, modules, force)? {
         if std::time::Instant::now() >= next_check {
             ensure!(lsp::rss() < budget(), "process tree exceeded memory budget");
             next_check = std::time::Instant::now() + std::time::Duration::from_millis(400);
         }
-        let e = entry?;
-        if !e.file_type().is_some_and(|t| t.is_file()) {
-            continue;
-        }
-        let path = e.path();
         let rel = path
             .strip_prefix(root)?
             .to_str()
             .context("non UTF-8 filename")?;
-        if config_file(&e.file_name().to_string_lossy()) {
-            context.insert(rel.to_owned(), hash(&fs::read(path)?));
+        if config_file(&path.file_name().unwrap().to_string_lossy()) {
+            context.insert(rel.to_owned(), hash(&fs::read(&path)?));
         }
         let ext = path.extension().and_then(|v| v.to_str()).unwrap_or("");
         let Some(module) = modules.iter().find(|m| m.extensions.contains(&ext)) else {
             continue;
         };
-        let meta = path.metadata()?;
+
         if meta.len() > 2 * 1024 * 1024 {
             skipped.push(rel.to_owned());
             continue;
@@ -221,7 +260,7 @@ pub fn refresh(c: &Connection, root: &Path, modules: &[parser::Module], op: &str
                 }
             }
         }
-        let bytes = fs::read(path)?;
+        let bytes = fs::read(&path)?;
         let id = format!("5:{}:{}", module.id, hash(&bytes));
         let summary = if let Some(s) = c
             .query_row("SELECT summary FROM blobs WHERE id=?", [&id], |row| {
@@ -241,6 +280,8 @@ pub fn refresh(c: &Connection, root: &Path, modules: &[parser::Module], op: &str
             };
             let facts = parser::parse(module, source)?;
             let mut h = blake3::Hasher::new();
+            c.execute("INSERT INTO blobs(id) VALUES(?)", [&id])?;
+            let seq = c.last_insert_rowid();
             let mut insert = c.prepare_cached("INSERT INTO facts VALUES(?,?,?,?,?,?,?)")?;
             for f in facts {
                 if matches!(
@@ -260,7 +301,7 @@ pub fn refresh(c: &Connection, root: &Path, modules: &[parser::Module], op: &str
                     h.update(format!("{f:?}").as_bytes());
                 }
                 insert.execute(params![
-                    id, f.kind, f.name, f.owner, f.line, f.col, f.detail
+                    seq, f.kind, f.name, f.owner, f.line, f.col, f.detail
                 ])?;
             }
             let sum = h.finalize().to_hex().to_string();
@@ -268,10 +309,14 @@ pub fn refresh(c: &Connection, root: &Path, modules: &[parser::Module], op: &str
             sha.update(format!("blob {}\0", bytes.len()));
             sha.update(&bytes);
             let oid = format!("{:x}", sha.finalize());
-            c.execute("INSERT INTO blobs VALUES(?,?,?)", params![id, sum, oid])?;
+            c.execute(
+                "UPDATE blobs SET summary=?,oid=? WHERE seq=?",
+                params![sum, oid, seq],
+            )?;
             parsed += 1;
             sum
         };
+        added_path |= prior.is_none();
         let old = prior.map(|x| x.1).unwrap_or_default();
         if has_memo
             && !c.query_row(
@@ -291,6 +336,11 @@ pub fn refresh(c: &Connection, root: &Path, modules: &[parser::Module], op: &str
             params![r, rel, stamp, id],
         )?;
         snapshot.insert(rel.to_owned(), id);
+    }
+    if has_memo && (added_path || !previous.is_empty()) {
+        // A newly competing file can change resolution without declaring
+        // the symbol itself (e.g. lib.js beside lib.ts).
+        c.execute("DELETE FROM memo WHERE root=?1 AND name IN (SELECT name FROM deps WHERE root=?1 AND target='<module-paths>')",[r])?;
     }
     for (path, (_, id)) in &previous {
         invalidate(c, r, id)?;
@@ -323,13 +373,53 @@ pub fn refresh(c: &Connection, root: &Path, modules: &[parser::Module], op: &str
     if !force && !matches!(op, "index" | "status") {
         return Ok(json!({"skipped":skipped}));
     }
-    let delta:i64=c.query_row(
+    let delta = if !head.is_empty() {
+        // Git accounts for checkout-specific EOL rules. Never invoke diff
+        // drivers or text conversion. Count working tree paths once.
+        let diff = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args([
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--relative",
+                "--name-only",
+                "-z",
+                head,
+                "--",
+                ".",
+            ])
+            .output()?;
+        ensure!(diff.status.success(), "cannot compare sources with HEAD");
+        let mut changed = HashSet::new();
+        for path in std::str::from_utf8(&diff.stdout)?.split_terminator('\0') {
+            if !path.split('/').any(|p| IGNORED.contains(&p))
+                && Path::new(path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| modules.iter().any(|m| m.extensions.contains(&e)))
+            {
+                changed.insert(path.to_owned());
+            }
+        }
+        let mut added = c.prepare(
+            "SELECT path FROM files WHERE root=?1 EXCEPT SELECT path FROM baseline WHERE base=?2",
+        )?;
+        for entry in added.query_map(params![r, base], |r| r.get::<_, String>(0))? {
+            changed.insert(entry?);
+        }
+        changed.len() as i64
+    } else {
+        c.query_row(
         "SELECT
          (SELECT count(*) FROM files f JOIN blobs t ON t.id=f.blob WHERE root=?1
           AND NOT EXISTS(SELECT 1 FROM baseline b WHERE b.base=?2 AND b.path=f.path AND b.oid=t.oid))
          + (SELECT count(*) FROM baseline b WHERE base=?2
           AND NOT EXISTS(SELECT 1 FROM files f WHERE root=?1 AND f.path=b.path))",
-         params![r,base],|row|row.get(0))?;
+         params![r,base],|row|row.get::<_,i64>(0))?
+    };
     let count: i64 = c.query_row("SELECT count(*) FROM blobs", [], |row| row.get(0))?;
     Ok(
         json!({"files":snapshot.len(),"parsed":parsed,"reused":reused,"removed":previous.len(),"skipped":skipped,"base":base,"delta":delta,"blobs_global":count,"generation":hash(&serde_json::to_vec(&(config,snapshot))?)}),

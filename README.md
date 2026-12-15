@@ -20,7 +20,7 @@ For development use `cargo build --release --locked` and `target/release/astlynx
 
 Stop the previous daemon with `semledger stop` before switching binaries. Update MCP clients to run `astlynx mcp` and call the `astlynx` tool. No data migration is required.
 
-Astlynx uses the first available location in this order: `ASTLYNX_HOME`, `SEMLEDGER_HOME`, an existing `~/.astlynx`, then an existing `~/.semledger`. New installations create `~/.astlynx`. Existing indexes, provider settings and previews stay in place. If both directories exist, select the desired one with `ASTLYNX_HOME`. Directories are never merged.
+Astlynx uses the first available location in this order: `ASTLYNX_HOME`, `SEMLEDGER_HOME`, an existing `~/.astlynx`, then an existing `~/.semledger`. New installations create `~/.astlynx`. Existing indexes, provider settings and previews stay in place. The first indexed query upgrades old fact tables in a transaction and clears cached effect answers. Allow temporary disk space for the rewrite. Use a separate data directory for older binaries after upgrading. If both directories exist, select the desired one with `ASTLYNX_HOME`. Directories are never merged.
 
 Project configuration in `.astlynx.json` takes precedence over `.semledger.json`. The previous `SEMLEDGER_MIB` and `SEMLEDGER_WORKERS` settings still work when their `ASTLYNX_*` equivalents are unset.
 
@@ -50,15 +50,29 @@ The trace links handle on line 3 to submit on line 2 and persist on line 1. The 
 | `callers ROOT NAME`, `callees ROOT NAME`, `impact ROOT NAME` | Incoming, outgoing and transitive incoming call sites |
 | `diagnostics ROOT` | Syntax diagnostics and separate partial-extraction locations |
 | `dependency ROOT MODULE NAME [--from FILE] [--require]` | Trace an installed JS/TS export and its calls without scanning the project |
-| `effects ROOT NAME` | Direct and reachable sites with evidence and bounds |
+| `effects ROOT NAME [--from FILE]` | Direct and reachable sites with evidence and bounds |
 | `purity`, `determinism`, `idempotence`, `transactions`, `invariants` followed by ROOT NAME | Focused text report. JSON includes all property assessments |
 | `index ROOT`, `status ROOT`, `verify ROOT` | Reconcile files, show reuse and delta. Verify also rehashes unchanged files |
 | `doctor ROOT`, `clean ROOT` | Show provider paths and budget, or remove that root's index and collect unreferenced blobs |
+| `compact ROOT` | Reclaim free pages in the shared SQLite database for all roots |
 | `serve`, `stop`, `mcp` | Foreground daemon, graceful shutdown, stdio bridge |
 
 For TypeScript and TSX, Astlynx checks Tree-sitter recovery sites with Oxc. When Oxc accepts the file, the sites appear under `partial_extraction` in the diagnostics response. They indicate potentially missing graph facts. Use LSP diagnostics to check types.
 
 Use `--json` for machine output and `--limit N` for row queries (default 40, maximum 500). Parser coordinates are 1-based lines and **byte** columns. Names are exact and case sensitive. Homonyms, overloads, shadowing and dynamic dispatch require semantic checking.
+
+## Disambiguate a symbol
+
+When a name has multiple definitions, use the path from the results to select a source file. The same option works for property queries. MCP accepts the `file` argument. For a dependency query this argument names the importer.
+
+```sh
+astlynx definitions "$root" randomChance
+astlynx effects "$root" randomChance --from src/vs/base/common/numbers.ts --json
+```
+
+Local JS/TS imports can resolve a runtime `.js` specifier to a TypeScript file. Competing source files or multiple declarations in the selected file can still leave an unknown result. A file scope selects the starting definition. It does not confine transitive calls to that file.
+
+Run `astlynx compact "$root"` during a quiet period to reclaim space after migration or cleanup. It rewrites the **entire shared database**, can block other writers and needs temporary disk space. The reported byte counts cover SQLite pages. A busy checkpoint can leave WAL space allocated. Normal use reuses free pages automatically.
 
 ## Inspect installed packages
 
@@ -134,4 +148,4 @@ python3 scripts/live.py
 FILES=5000 python3 scripts/bench.py
 ```
 
-See [design and extensions](docs/architecture.md), [source survey](docs/research.md), [measurements](docs/benchmarks.md) and [acceptance evidence](docs/acceptance.md). The project is distributed under [MIT](LICENSE). Third-party crates retain their own licenses. External language servers are installed separately.
+See [design and extensions](docs/architecture.md), [source survey](docs/research.md), [measurements](docs/benchmarks.md), [five-repository validation](docs/oss-validation.md) and [acceptance evidence](docs/acceptance.md). The project is distributed under [MIT](LICENSE). Third-party crates retain their own licenses. External language servers are installed separately.

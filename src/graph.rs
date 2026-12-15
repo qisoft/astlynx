@@ -16,14 +16,16 @@ impl Graph<'_> {
         scope: Option<(&str, &str)>,
         limit: usize,
     ) -> Result<Vec<Value>> {
-        let mut sql=String::from("SELECT path,line,col,name,owner,detail FROM facts t JOIN files f ON f.blob=t.blob WHERE f.root=?1 AND kind=?2");
+        let mut sql=String::from("SELECT path,line,col,name,owner,detail FROM facts t JOIN blobs b ON b.seq=t.blob JOIN files f ON f.blob=b.id WHERE f.root=?1 AND kind=?2");
         if !name.is_empty() {
             sql.push_str(" AND name=?3")
         } else {
             sql.push_str(" AND ?3=''")
         }
-        if scope.is_some() {
-            sql.push_str(" AND path=?4 AND owner=?5")
+        if scope.is_some_and(|(_, owner)| owner.is_empty()) {
+            sql.push_str(" AND path=?4 AND ?5=''")
+        } else if scope.is_some() {
+            sql.push_str(" AND path=?4 AND owner=?5 AND kind!='references'")
         } else {
             sql.push_str(" AND ?4='' AND ?5=''")
         }
@@ -57,46 +59,102 @@ impl Graph<'_> {
             .unwrap_or_default())
     }
 
-    // Only traverse an unambiguous definition inside the mapped module
-    // or a directly re-exported module. Unknown packages stay boundaries.
-    fn local_import(&self, site: &Value, module: &str) -> Result<bool> {
-        let candidates = self.paths.candidates(strv(site, "path"), module);
-        if candidates.is_empty() {
-            return Ok(false);
-        }
-        let definitions = self.rows("definitions", strv(site, "name"), None, 2)?;
-        let [definition] = definitions.as_slice() else {
-            return Ok(false);
-        };
-        let path = strv(definition, "path");
-        for candidate in candidates {
-            if bindings::matches(&candidate, path) {
-                return Ok(true);
+    fn indexed_module(&self, candidate: &str) -> Result<Option<String>> {
+        let mut stmt = self
+            .c
+            .prepare_cached("SELECT 1 FROM files WHERE root=? AND path=?")?;
+        let mut found = None;
+        for path in bindings::files(candidate) {
+            if stmt.exists(params![self.root, path])? {
+                if found.is_some() {
+                    return Ok(None);
+                }
+                found = Some(path);
             }
-            for row in self.rows("reexport", "*", Some((&candidate, "<module>")), 64)? {
+        }
+        Ok(found)
+    }
+
+    fn local_import(&self, site: &Value, module: &str) -> Result<Option<String>> {
+        let name = strv(site, "name");
+        let mut targets = BTreeSet::new();
+        for candidate in self.paths.candidates(strv(site, "path"), module) {
+            let Some(file) = self.indexed_module(&candidate)? else {
+                continue;
+            };
+            let mut paths = vec![file.clone()];
+            let stars = self.rows("reexport", "*", Some((&file, "<module>")), 65)?;
+            if stars.len() > 64 {
+                return Ok(None);
+            }
+            for row in stars {
                 let spec = strv(&row, "detail");
-                if spec.starts_with('.')
-                    && bindings::relative(&candidate, spec)
-                        .is_some_and(|t| bindings::matches(&t, path))
+                if spec.starts_with('.') {
+                    if let Some(base) = bindings::relative(&file, spec) {
+                        if let Some(path) = self.indexed_module(&base)? {
+                            paths.push(path);
+                        }
+                    }
+                }
+            }
+            for path in paths {
+                match self
+                    .rows("definitions", name, Some((&path, "<module>")), 2)?
+                    .len()
                 {
-                    return Ok(true);
+                    1 => {
+                        targets.insert(path);
+                    }
+                    0 => {}
+                    _ => return Ok(None),
                 }
             }
         }
-        Ok(false)
+        Ok(if targets.len() == 1 {
+            targets.pop_first()
+        } else {
+            None
+        })
     }
 
     fn callers(&self, name: &str, limit: usize) -> Result<Vec<Value>> {
         let mut rows = self.rows("calls", name, None, limit)?;
         for site in self.rows("imported", name, None, limit)? {
-            if self.local_import(&site, &self.module(&site)?)? {
+            if self.local_import(&site, &self.module(&site)?)?.is_some() {
                 rows.push(site);
             }
         }
         Ok(rows)
     }
 
-    pub fn query(&self, op: &str, name: &str, limit: usize) -> Result<Value> {
+    pub fn query(&self, op: &str, name: &str, limit: usize, file: &str) -> Result<Value> {
+        let file = if file.is_empty() {
+            None
+        } else {
+            ensure!(
+                matches!(
+                    op,
+                    "definitions"
+                        | "effects"
+                        | "purity"
+                        | "determinism"
+                        | "idempotence"
+                        | "transactions"
+                        | "invariants"
+                ),
+                "file scope unsupported for this operation"
+            );
+            let root = Path::new(self.root);
+            let path = root.join(file).canonicalize()?;
+            ensure!(path.is_file(), "source file required");
+            Some(
+                path.strip_prefix(root)
+                    .context("file outside project")?
+                    .to_str()
+                    .context("invalid filename")?
+                    .to_owned(),
+            )
+        };
         let mut rows = vec![];
         match op {
             "symbols" | "definitions" | "references" | "imports" | "types" | "implementations"
@@ -107,7 +165,7 @@ impl Graph<'_> {
                         _ => op,
                     },
                     name,
-                    None,
+                    file.as_deref().map(|p| (p, "")),
                     limit + 1,
                 )?;
             }
@@ -144,7 +202,7 @@ impl Graph<'_> {
                 }
             }
             "effects" | "purity" | "determinism" | "idempotence" | "transactions"
-            | "invariants" => return self.effects(name, None),
+            | "invariants" => return self.effects(name, None, file),
             _ => bail!("unsupported operation {op}"),
         }
         let truncated = rows.len() > limit;
@@ -163,9 +221,9 @@ impl Graph<'_> {
             !strv(q, "module").is_empty() && !strv(q, "name").is_empty(),
             "module and export name required"
         );
-        self.effects(strv(q, "name"), Some(q))
+        self.effects(strv(q, "name"), Some(q), None)
     }
-    fn effects(&self, name: &str, request: Option<&Value>) -> Result<Value> {
+    fn effects(&self, name: &str, request: Option<&Value>, file: Option<String>) -> Result<Value> {
         let mut libraries = packages::Libraries::new(
             self.c,
             self.root,
@@ -173,7 +231,7 @@ impl Graph<'_> {
             request.is_some_and(|q| q["require"] == true),
         );
         let p = params![self.root, name];
-        if request.is_none() {
+        if request.is_none() && file.is_none() {
             if let Some(data) = self
                 .c
                 .query_row("SELECT result FROM memo WHERE root=? AND name=?", p, |r| {
@@ -187,7 +245,7 @@ impl Graph<'_> {
             }
         }
         let mut deps = BTreeSet::new();
-        let mut queue = VecDeque::from([(name.to_owned(), Vec::<Value>::new())]);
+        let mut queue = VecDeque::from([(name.to_owned(), Vec::<Value>::new(), file.clone())]);
         let mut events = vec![];
         let mut expanded = BTreeSet::new();
         let mut truncated = false;
@@ -201,21 +259,21 @@ impl Graph<'_> {
                 &mut events,
             );
         }
-        while let Some((symbol, chain)) = queue.pop_front() {
+        while let Some((symbol, chain, bound)) = queue.pop_front() {
             if expanded.len() >= 256 || events.len() >= 256 || chain.len() > 32 {
                 truncated = true;
                 break;
             }
             deps.insert(symbol.clone());
-            if !expanded.insert(symbol.clone()) {
-                continue;
-            }
-            let defs = self.rows("definitions", &symbol, None, 2)?;
+            let defs = self.rows("definitions", &symbol, bound.as_deref().map(|p| (p, "")), 2)?;
             if defs.len() != 1 {
                 events.push(json!({"chain":chain,"kind":"unresolved","evidence":"unknown","reason":if defs.is_empty(){"missing definition or external dependency"}else{"ambiguous definitions"},"target":symbol}));
                 continue;
             }
             let d = &defs[0];
+            if !expanded.insert((symbol.clone(), strv(d, "path").to_owned())) {
+                continue;
+            }
             if let Some(caller) = chain.last() {
                 if family(strv(caller, "path")) != family(strv(d, "path")) {
                     events.push(json!({"chain":chain,"kind":"unresolved","evidence":"unknown","reason":"cross-language spelling","target":symbol}));
@@ -262,9 +320,12 @@ impl Graph<'_> {
                         }
                         continue;
                     }
+                    let mut destination = None;
                     if kind == "imported" {
+                        deps.insert("<module-paths>".into());
                         let module = self.module(&site)?;
-                        if !self.local_import(&site, &module)? {
+                        destination = self.local_import(&site, &module)?;
+                        if destination.is_none() {
                             let file = strv(d, "path");
                             let default = !self
                                 .rows("default_import", expr, Some((file, "<module>")), 1)?
@@ -281,10 +342,20 @@ impl Graph<'_> {
                     }
                     let dynamic = expr.contains(['.', '[', '(', '?', ':']);
                     if !dynamic && !self.rows("definitions", target, None, 1)?.is_empty() {
-                        if path.iter().any(|e| e["from"] == target) {
+                        if destination.is_none()
+                            && !self
+                                .rows("definitions", target, Some((strv(d, "path"), "")), 1)?
+                                .is_empty()
+                        {
+                            destination = Some(strv(d, "path").to_owned());
+                        }
+                        if path.iter().any(|e| {
+                            e["from"] == target
+                                && destination.as_ref().is_none_or(|p| e["path"] == *p)
+                        }) {
                             events.push(json!({"kind":"cycle","chain":path,"evidence":"inferred","reason":"recursive spelling"}))
                         } else {
-                            queue.push_back((target.to_owned(), path))
+                            queue.push_back((target.to_owned(), path, destination))
                         }
                         continue;
                     }
@@ -295,12 +366,30 @@ impl Graph<'_> {
                     if expr == "db.increment" {
                         events.push(json!({"kind":"mutation.increment","chain":path,"evidence":"inferred","reason":"increment API spelling"}));
                     }
-                    if let Some(model) = model(expr) {
+                    let python_random = family(strv(d, "path")) == "python"
+                        && matches!(
+                            expr,
+                            "secrets.choice"
+                                | "secrets.randbelow"
+                                | "secrets.randbits"
+                                | "secrets.token_bytes"
+                                | "secrets.token_hex"
+                                | "secrets.token_urlsafe"
+                        )
+                        && self
+                            .rows("imports", "", Some((strv(d, "path"), "<module>")), 256)?
+                            .iter()
+                            .any(|i| strv(i, "detail").trim() == "import secrets");
+                    if let Some(model) = if python_random {
+                        Some("random")
+                    } else {
+                        model(expr)
+                    } {
                         events.push(json!({"kind":model,"chain":path,"evidence":"inferred","reason":"built-in call spelling"}));
                     } else if dynamic {
                         events.push(json!({"kind":"dispatch","chain":path,"evidence":"unknown","reason":"qualified, dynamic or external call"}))
                     } else {
-                        queue.push_back((target.to_owned(), path))
+                        queue.push_back((target.to_owned(), path, destination))
                     }
                 }
             }
@@ -389,11 +478,14 @@ impl Graph<'_> {
             }
             properties[property] = json!({"evidence":if !claim.is_null(){"declared"}else if reason.is_some(){"inferred"}else{"unknown"},"declared":claim,"risk":reason,"possible_conflict":conflict});
         }
-        let mut result = json!({"name":name,"effects":events,"properties":properties,"possible_conflicts":conflicts,"truncated":truncated,"cached":false,"scope":"Syntax only. Chains inferred by unique spelling. No proof of reachability, purity, atomicity or repeat safety."});
+        let mut result = json!({"name":name,"effects":events,"properties":properties,"possible_conflicts":conflicts,"truncated":truncated,"cached":false,"scope":"Syntax only. Chains inferred from paths and spelling. No proof of reachability, purity, atomicity or repeat safety."});
         // A lockfile alone cannot detect an in-place package edit or a pnpm
         // symlink change. Re-resolve on demand and share immutable units only.
         if libraries.attempted {
             libraries.attach(&mut result)?;
+            return Ok(result);
+        }
+        if file.is_some() {
             return Ok(result);
         }
         self.c

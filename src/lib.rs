@@ -13,6 +13,7 @@ mod lsp;
 mod packages;
 pub mod parser;
 mod rename;
+mod scan;
 fn hash(data: &[u8]) -> String {
     blake3::hash(data).to_hex().to_string()
 }
@@ -34,12 +35,14 @@ pub fn budget() -> u64 {
         .unwrap_or(2048)
 }
 pub struct Ledger {
+    scans: scan::Cache,
     pub home: PathBuf,
     pub modules: Vec<parser::Module>,
 }
 impl Ledger {
     pub fn new(home: PathBuf) -> Self {
         Self {
+            scans: Default::default(),
             home,
             modules: parser::modules(),
         }
@@ -47,7 +50,7 @@ impl Ledger {
     pub fn query(&self, q: &Value) -> Result<Value> {
         let exclusive = matches!(
             strv(q, "op"),
-            "clean" | "apply" | "rename" | "index" | "verify"
+            "compact" | "clean" | "apply" | "rename" | "index" | "verify"
         );
         // WAL readers can share a snapshot. A competing writer can invalidate a
         // deferred transaction before promotion. Retry once with a writer lock.
@@ -82,6 +85,9 @@ impl Ledger {
             return lsp::run(&self.home, &root, q, &self.modules);
         }
         let mut c = index::open(&self.home)?;
+        if op == "compact" {
+            return index::compact(&c);
+        }
         let tx = if exclusive {
             c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?
         } else {
@@ -95,7 +101,7 @@ impl Ledger {
         let status = if op == "dependency" {
             json!({"skipped":[]})
         } else {
-            index::refresh(&tx, &root, &self.modules, op)?
+            index::refresh(&self.scans, &tx, &root, &self.modules, op)?
         };
         let result = match op {
             "status" | "index" | "verify" => status.clone(),
@@ -106,7 +112,7 @@ impl Ledger {
                 if v.get("result").is_some() {
                     let tx =
                         c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                    let fresh = index::refresh(&tx, &root, &self.modules, "verify")?;
+                    let fresh = index::refresh(&self.scans, &tx, &root, &self.modules, "verify")?;
                     ensure!(
                         fresh["generation"] == status["generation"],
                         "workspace changed during preview"
@@ -153,6 +159,7 @@ impl Ledger {
                         op,
                         name,
                         q["limit"].as_u64().unwrap_or(40).clamp(1, 500) as usize,
+                        strv(q, "file"),
                     )?
                 }
             }

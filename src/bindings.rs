@@ -79,12 +79,22 @@ pub fn relative(importer: &str, spec: &str) -> Option<String> {
     normalize(&Path::new(importer).parent()?.join(spec))
 }
 
-pub fn matches(candidate: &str, path: &str) -> bool {
-    path == candidate
-        || path.strip_prefix(candidate).is_some_and(|tail| {
-            matches!(
-                tail.strip_prefix("/index").unwrap_or(tail),
-                ".ts" | ".tsx" | ".js" | ".jsx" | ".mjs" | ".mts" | ".cjs" | ".cts"
-            )
-        })
+/// Candidate source files for a runtime specifier. Do not select by
+/// spelling across the entire repository when the import provides a path.
+pub fn files(candidate: &str) -> Vec<String> {
+    let mut paths = vec![candidate.to_owned()];
+    match candidate.rsplit_once('.') {
+        Some((base, "js")) => paths.extend([format!("{base}.ts"), format!("{base}.tsx")]),
+        Some((base, "jsx")) => paths.push(format!("{base}.tsx")),
+        Some((base, "mjs")) => paths.push(format!("{base}.mts")),
+        Some((base, "cjs")) => paths.push(format!("{base}.cts")),
+        _ => {
+            for stem in [candidate.to_owned(), format!("{candidate}/index")] {
+                for ext in ["ts", "tsx", "js", "jsx", "mjs", "mts", "cjs", "cts"] {
+                    paths.push(format!("{stem}.{ext}"));
+                }
+            }
+        }
+    }
+    paths
 }
