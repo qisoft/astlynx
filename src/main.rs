@@ -228,6 +228,12 @@ fn main() -> Result<()> {
                     r["detail"].as_str().unwrap()
                 )
             }
+            if let Some(partial) = v["partial_extraction"].as_array().filter(|v| !v.is_empty()) {
+                println!(
+                    "Partial extraction at {} sites in this page. See --json for locations.",
+                    partial.len()
+                );
+            }
             if v["truncated"] == true {
                 println!("... truncated")
             }
@@ -248,6 +254,9 @@ fn main() -> Result<()> {
                     e["evidence"].as_str().unwrap_or("unknown"),
                     e["kind"].as_str().unwrap_or("unknown")
                 );
+                if let Some(module) = e["module"].as_str() {
+                    print!(" {module}");
+                }
                 if let Some(site) = e.get("site") {
                     print!(" {}:{}", site["path"].as_str().unwrap_or("?"), site["line"])
                 }

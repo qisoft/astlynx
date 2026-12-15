@@ -106,6 +106,25 @@ with tempfile.TemporaryDirectory() as temp:
     os.environ["SEMLEDGER_HOME"] = str(tmp / "db")
     failed = []
     try:
+        if not os.getenv("ONLY") or os.getenv("ONLY") == "main.ts":
+            project = tmp / "imports"
+            project.mkdir()
+            (project / "tsconfig.json").write_text(
+                '{"compilerOptions":{"moduleResolution":"node"}}'
+            )
+            (project / "impl.ts").write_text("export function act() {}")
+            (project / "main.ts").write_text("import { act } from './impl'\nact()")
+            # Force a cold configured project. A syntax-only worker returns
+            # main.ts at the import site, even though the result is nonempty.
+            for i in range(250):
+                (project / f"extra{i}.ts").write_text(
+                    f"export interface Item{i} {{ value: string }}"
+                )
+            resolved = cli("lsp", project, "main.ts", 2, 1, "definition")
+            assert resolved["result"][0]["uri"].endswith("/impl.ts"), resolved
+            refs = cli("lsp", project, "main.ts", 2, 1, "references")
+            assert any(loc["uri"].endswith("/impl.ts") for loc in refs["result"]), refs
+            print("cross-file definition and references OK", flush=True)
         for i, (file, source) in enumerate(samples.items()):
             if os.getenv("ONLY") and os.getenv("ONLY") not in file:
                 continue

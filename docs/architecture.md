@@ -14,9 +14,15 @@ SQLite cache is capped at about 8 MiB per connection. Each root retains up to 25
 
 `SEMLEDGER_WORKERS` controls concurrent request slots (default 6, range 1–32). One semantic worker runs at a time. It starts on demand and is unloaded immediately, including its process group. This avoids resident duplicate language servers and trades latency for isolation. `SEMLEDGER_MIB` defaults to 2048 per daemon. The sampled guard sums RSS of the daemon and its descendants via ps during long scans and LSP waits. It aborts on an observed excess. Sampling can miss peaks, ps may be unavailable, shared pages can be counted twice, external processes can detach, and individual allocations can exceed the threshold. This is a soft limit. The benchmark independently includes CLI processes.
 
+## Syntax recovery
+
+Tree-sitter provides facts. For TypeScript and TSX files with an error or missing node, Oxc independently parses the source. When Oxc accepts the file, diagnostics return the recovery positions in partial_extraction with a separate coverage_truncated flag. The affected subtree can still lack facts. When both parsers report problems, the syntax candidates retain Tree-sitter locations. Depth-limit sites always indicate partial extraction. Parser fact version 4 invalidates older cached traces on the next scan.
+
 ## Evidence
 
-An effect trace uses breadth-first traversal, at most 256 expanded symbols, depth 32, a bounded queue and a target of 256 sites. Limit hits are reported as incomplete. Each expanded symbol keeps one representative chain. Multiple paths and cycles through already visited nodes can collapse. Direct repeated event sites survive. Names are exact. Simple named import aliases are normalized for calls. Qualified targets without a model remain unknown. Cross-language matches, ambiguous definitions and missing dependencies are reported conservatively. Row queries show candidates, including qualified calls by terminal name. The engine does not model runtime dispatch, reflection, general import resolution, data flow, receiver types, macro expansion, execution order or path feasibility.
+An effect trace uses breadth-first traversal, at most 256 expanded symbols, depth 32, a bounded queue and a target of 256 sites. Limit hits are reported as incomplete. Each expanded symbol keeps one representative chain. Multiple paths and cycles through already visited nodes can collapse. Direct repeated event sites survive. Names are exact. JavaScript and TypeScript calls retain the source module of named and default imports. Local traversal requires a unique definition matching a relative path, a root path mapping or a direct relative star re-export from the mapped file. Unresolved imports are external boundaries with unknown effects. Callees still list these sites. Reverse queries exclude them from local callers. Star re-export changes invalidate root memos.
+
+Path mappings use strict JSON in root tsconfig.json, tsconfig.base.json or jsconfig.json, including baseUrl and single wildcards. Nested configuration inheritance, package exports, complex barrel chains and lexical shadowing require LSP verification. Qualified targets without a model remain unknown. Cross-language matches, ambiguous definitions and missing dependencies are reported conservatively. Row queries show candidates, including qualified calls by terminal name. The engine does not model runtime dispatch, reflection, general import resolution, data flow, receiver types, macro expansion, execution order or path feasibility.
 
 | Evidence | Meaning |
 |---|---|
@@ -25,7 +31,7 @@ An effect trace uses breadth-first traversal, at most 256 expanded symbols, dept
 | declared | A user model or contract made the claim. |
 | unknown | No applicable evidence, unresolved boundary or analysis limit. |
 
-Assignments can be local or repeat-safe. Compound updates, increments and repeated events warrant review. A database write alone leaves idempotence unknown. A transaction call does not establish coverage, isolation or rollback. Assertions indicate checks that might be disabled. No property query certifies purity or determinism. The possible-conflicts list reports declared positive guarantees with opposing risk evidence.
+Assignments can be local or repeat-safe. Compound updates, increments and repeated events warrant review. A database write alone leaves idempotence unknown. Web Crypto getRandomValues is inferred as randomness for crypto, window.crypto, self.crypto and globalThis.crypto. The receiver spelling is a heuristic. A transaction call does not establish coverage, isolation or rollback. Assertions indicate checks that might be disabled. No property query certifies purity or determinism. The possible-conflicts list reports declared positive guarantees with opposing risk evidence.
 
 Place a data-only `.semledger.json` in the queried root:
 
@@ -55,7 +61,7 @@ export PATH="$lab/node_modules/.bin:$lab/bin:$PATH"
 python3 scripts/live.py
 ```
 
-TypeScript 7.0.2 lacked the tsserver.js expected by this provider. A workspace TypeScript installation takes precedence over the sibling npm installation. The direct Rust worker needs a usable rust-analyzer proxy or executable in PATH. On startup the client requests UTF-16, checks static capabilities, handles configuration requests, push diagnostics and pull diagnostics, and retries transient content-modified errors with a deadline. Server versions come from initialization, a nearby npm manifest or a configured fallback. Missing information is null. Dynamic registration, interactive server requests and all provider-specific initialization settings are not fully supported.
+TypeScript 7.0.2 lacked the tsserver.js expected by this provider. A workspace TypeScript installation takes precedence over the sibling npm installation. The TypeScript provider sets tsserver.useSyntaxServer to never. This waits for semantic resolution on cold starts, including references and cross-file definitions. A syntax-only server can return a nonempty import location before the project loads. Expect higher startup cost and potentially higher RSS on large configured workspaces. The direct Rust worker needs a usable rust-analyzer proxy or executable in PATH. On startup the client requests UTF-16, checks static capabilities, handles configuration requests, push diagnostics and pull diagnostics, and retries transient content-modified errors with a deadline. Server versions come from initialization, a nearby npm manifest or a configured fallback. Missing information is null. Dynamic registration, interactive server requests and all provider-specific initialization settings are not fully supported.
 
 The trusted daemon directory can contain `providers.json` with an ordered list. No shell is involved. The first matching successful provider wins, followed by built-in candidates. Frontends cannot supply an arbitrary executable. Example:
 

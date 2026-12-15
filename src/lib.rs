@@ -6,6 +6,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+mod bindings;
 mod graph;
 mod index;
 mod lsp;
@@ -126,6 +127,7 @@ impl Ledger {
                     "name required"
                 );
                 let graph = graph::Graph {
+                    paths: bindings::Paths::load(r),
                     c: &tx,
                     root: r,
                     config: read_json(&root.join(".semledger.json"), json!({}))?,

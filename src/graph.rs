@@ -6,6 +6,7 @@ pub struct Graph<'a> {
     pub c: &'a Connection,
     pub root: &'a str,
     pub config: Value,
+    pub paths: bindings::Paths,
 }
 impl Graph<'_> {
     fn rows(
@@ -43,15 +44,66 @@ impl Graph<'_> {
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
+    fn module(&self, site: &Value) -> Result<String> {
+        let bindings = self.rows(
+            "package",
+            strv(site, "detail"),
+            Some((strv(site, "path"), "<module>")),
+            1,
+        )?;
+        Ok(bindings
+            .first()
+            .map(|b| strv(b, "detail").to_owned())
+            .unwrap_or_default())
+    }
+
+    // Only traverse an unambiguous definition inside the mapped module
+    // or a directly re-exported module. Unknown packages stay boundaries.
+    fn local_import(&self, site: &Value, module: &str) -> Result<bool> {
+        let candidates = self.paths.candidates(strv(site, "path"), module);
+        if candidates.is_empty() {
+            return Ok(false);
+        }
+        let definitions = self.rows("definitions", strv(site, "name"), None, 2)?;
+        let [definition] = definitions.as_slice() else {
+            return Ok(false);
+        };
+        let path = strv(definition, "path");
+        for candidate in candidates {
+            if bindings::matches(&candidate, path) {
+                return Ok(true);
+            }
+            for row in self.rows("reexport", "*", Some((&candidate, "<module>")), 64)? {
+                let spec = strv(&row, "detail");
+                if spec.starts_with('.')
+                    && bindings::relative(&candidate, spec)
+                        .is_some_and(|t| bindings::matches(&t, path))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn callers(&self, name: &str, limit: usize) -> Result<Vec<Value>> {
+        let mut rows = self.rows("calls", name, None, limit)?;
+        for site in self.rows("imported", name, None, limit)? {
+            if self.local_import(&site, &self.module(&site)?)? {
+                rows.push(site);
+            }
+        }
+        Ok(rows)
+    }
+
     pub fn query(&self, op: &str, name: &str, limit: usize) -> Result<Value> {
         let mut rows = vec![];
         match op {
             "symbols" | "definitions" | "references" | "imports" | "types" | "implementations"
-            | "diagnostics" | "callers" => {
+            | "diagnostics" => {
                 rows = self.rows(
                     match op {
                         "symbols" => "definitions",
-                        "callers" => "calls",
                         _ => op,
                     },
                     name,
@@ -59,14 +111,17 @@ impl Graph<'_> {
                     limit + 1,
                 )?;
             }
+            "callers" => rows = self.callers(name, limit + 1)?,
             "callees" => {
                 for d in self.rows("definitions", name, None, limit + 1)? {
-                    rows.extend(self.rows(
-                        "calls",
-                        "",
-                        Some((strv(&d, "path"), &key(&d))),
-                        limit + 1,
-                    )?);
+                    for kind in ["calls", "imported"] {
+                        rows.extend(self.rows(
+                            kind,
+                            "",
+                            Some((strv(&d, "path"), &key(&d))),
+                            limit + 1,
+                        )?);
+                    }
                     if rows.len() > limit {
                         break;
                     }
@@ -79,7 +134,7 @@ impl Graph<'_> {
                     if !seen.insert(n.clone()) {
                         continue;
                     }
-                    for row in self.rows("calls", &n, None, limit + 1)? {
+                    for row in self.callers(&n, limit + 1)? {
                         queue.push_back(strv(&row, "owner").split('@').next().unwrap().into());
                         rows.push(row);
                     }
@@ -94,9 +149,14 @@ impl Graph<'_> {
         }
         let truncated = rows.len() > limit;
         rows.truncate(limit);
-        Ok(
-            json!({"evidence":"inferred","basis":"syntax and spelling; no binding guarantee","items":rows,"truncated":truncated}),
-        )
+        let mut response = json!({"evidence":"inferred","basis":"syntax and spelling; no binding guarantee","items":rows,"truncated":truncated});
+        if op == "diagnostics" {
+            let mut coverage = self.rows("coverage", "", None, limit + 1)?;
+            response["coverage_truncated"] = json!(coverage.len() > limit);
+            coverage.truncate(limit);
+            response["partial_extraction"] = json!(coverage);
+        }
+        Ok(response)
     }
     fn effects(&self, name: &str) -> Result<Value> {
         let p = params![self.root, name];
@@ -145,7 +205,14 @@ impl Graph<'_> {
                     events.push(json!({"kind":e,"chain":chain,"site":d,"evidence":"declared","reason":"function contract"}))
                 }
             }
-            for kind in ["effect", "model", "diagnostics", "calls"] {
+            for kind in [
+                "effect",
+                "model",
+                "diagnostics",
+                "coverage",
+                "calls",
+                "imported",
+            ] {
                 let rows = self.rows(kind, "", scope, 257)?;
                 if rows.len() > 256 {
                     truncated = true
@@ -159,7 +226,7 @@ impl Graph<'_> {
                     let expr = strv(&site, "detail");
                     let mut path = chain.clone();
                     path.push(json!({"from":symbol,"via":expr,"path":site["path"],"line":site["line"],"column":site["column"]}));
-                    if kind != "calls" {
+                    if !matches!(kind, "calls" | "imported") {
                         events.push(json!({"kind":target,"chain":path,"evidence":match kind{"effect"=>"proven","model"=>"inferred",_=>"unknown"},"reason":"syntax at site only; execution and visibility unproven"}));
                         continue;
                     }
@@ -169,6 +236,13 @@ impl Graph<'_> {
                             events.push(json!({"kind":e,"chain":path,"evidence":"declared","reason":"configured library model"}))
                         }
                         continue;
+                    }
+                    if kind == "imported" {
+                        let module = self.module(&site)?;
+                        if !self.local_import(&site, &module)? {
+                            events.push(json!({"kind":"external","module":module,"chain":path,"evidence":"unknown","reason":"import outside resolved local definitions"}));
+                            continue;
+                        }
                     }
                     let dynamic = expr.contains(['.', '[', '(', '?', ':']);
                     if !dynamic && !self.rows("definitions", target, None, 1)?.is_empty() {
@@ -325,7 +399,14 @@ fn model(expr: &str) -> Option<&'static str> {
         | "file.write" => "fs.write",
         "emit" | "bus.emit" | "events.emit" | "publish" | "bus.publish" => "event",
         "Date.now" | "time.time" | "datetime.now" | "SystemTime::now" | "Instant::now" => "time",
-        "Math.random" | "random.random" | "rand::random" | "random.Next" => "random",
+        "crypto.getRandomValues"
+        | "globalThis.crypto.getRandomValues"
+        | "window.crypto.getRandomValues"
+        | "self.crypto.getRandomValues"
+        | "Math.random"
+        | "random.random"
+        | "rand::random"
+        | "random.Next" => "random",
         "panic" | "bail" | "unwrap" | "expect" => "error",
         _ => return None,
     })

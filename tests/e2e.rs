@@ -385,3 +385,90 @@ fn dirty_first_scan_uses_commit_as_base() {
     fs::remove_file(s.root.join("old.py")).unwrap();
     assert_eq!(s.get("index", "")["delta"], 3);
 }
+
+#[test]
+fn external_imports_do_not_call_unrelated_wrappers() {
+    let s = Sandbox::new();
+    s.write(
+        "wrapper.ts",
+        "import { useQuery as lib } from 'vendor'; export function useQuery(){lib(); db.write()}",
+    );
+    s.write(
+        "client.ts",
+        "import { useQuery } from 'vendor'; export function run(){useQuery()}",
+    );
+    let v = s.get("effects", "run");
+    assert_eq!(kinds(&v), ["external"], "{v}");
+    assert_eq!(v["effects"][0]["module"], "vendor");
+    assert!(!kinds(&s.get("effects", "useQuery")).contains(&"cycle"));
+    assert!(s.get("impact", "useQuery")["items"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(s.get("callees", "run")["items"][0]["name"], "useQuery");
+    s.write(
+        "client.ts",
+        "import { useQuery } from './wrapper'; export function run(){useQuery()}",
+    );
+    assert!(kinds(&s.get("effects", "run")).contains(&"db.write"));
+}
+
+#[test]
+fn web_crypto_randomness_is_qualified() {
+    let s = Sandbox::new();
+    s.write("key.ts","function key(){return crypto.getRandomValues(new Uint8Array(8))[0]} function other(){service.getRandomValues()}");
+    let v = s.get("determinism", "key");
+    assert!(kinds(&v).contains(&"random"));
+    assert!(v["properties"]["determinism"]["risk"].is_string());
+    assert!(!kinds(&s.get("effects", "other")).contains(&"random"));
+}
+
+#[test]
+fn valid_modern_typescript_and_invalid_syntax() {
+    let s = Sandbox::new();
+    s.write("types.ts", "export type * from './model'");
+    s.write(
+        "view.tsx",
+        "const Box = styled.div<{size:number}>``; const view = <p>One & two</p>",
+    );
+    s.write(
+        "load.ts",
+        "async function load(){return await original<typeof import('example')>()}",
+    );
+    let v = s.get("diagnostics", "");
+    assert_eq!(v["items"], json!([]));
+    assert!(!v["partial_extraction"].as_array().unwrap().is_empty());
+    s.write("bad.ts", "function bad( { return 1;");
+    assert_eq!(s.get("diagnostics", "")["items"][0]["path"], "bad.ts");
+}
+
+#[test]
+fn workspace_paths_and_barrel_exports() {
+    let s = Sandbox::new();
+    s.write(
+        "tsconfig.base.json",
+        r#"{"compilerOptions":{"paths":{"@shared/*":["./lib/*"],"@api":["./lib/index.ts"]}}}"#,
+    );
+    fs::create_dir(s.root.join("lib")).unwrap();
+    s.write("lib/db.ts", "export function save(){db.write()}");
+    s.write("lib/index.ts", "export * from './db'");
+    s.write(
+        "client.ts",
+        "import { save as store } from '@shared/db'; export function direct(){store()}",
+    );
+    s.write(
+        "client2.ts",
+        "import {save} from '@api'; export function barrel(){save()}",
+    );
+    assert_eq!(
+        s.get("callers", "save")["items"].as_array().unwrap().len(),
+        2
+    );
+    for name in ["direct", "barrel"] {
+        assert_eq!(kinds(&s.get("effects", name)), ["db.write"]);
+    }
+    s.write("lib/index.ts", "export * from './other'");
+    assert_eq!(kinds(&s.get("effects", "barrel")), ["external"]);
+    s.write("tsconfig.base.json", "{}");
+    assert_eq!(kinds(&s.get("effects", "direct")), ["external"]);
+}

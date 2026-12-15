@@ -40,12 +40,14 @@ The trace links handle on line 3 to submit on line 2 and persist on line 1. The 
 | `symbols ROOT [NAME]`, `definitions ROOT NAME`, `references ROOT NAME` | Declaration and identifier candidates |
 | `imports ROOT`, `types ROOT [NAME]`, `implementations ROOT [NAME]` | Import statements, explicit annotations and inheritance candidates |
 | `callers ROOT NAME`, `callees ROOT NAME`, `impact ROOT NAME` | Incoming, outgoing and transitive incoming call sites |
-| `diagnostics ROOT` | Parser errors and analysis depth limits |
+| `diagnostics ROOT` | Syntax diagnostics and separate partial-extraction locations |
 | `effects ROOT NAME` | Direct and reachable sites with evidence and bounds |
 | `purity`, `determinism`, `idempotence`, `transactions`, `invariants` followed by ROOT NAME | Focused text report. JSON includes all property assessments |
 | `index ROOT`, `status ROOT`, `verify ROOT` | Reconcile files, show reuse and delta. Verify also rehashes unchanged files |
 | `doctor ROOT`, `clean ROOT` | Show provider paths and budget, or remove that root's index and collect unreferenced blobs |
 | `serve`, `stop`, `mcp` | Foreground daemon, graceful shutdown, stdio bridge |
+
+For TypeScript and TSX, Semledger checks Tree-sitter recovery sites with Oxc. When Oxc accepts the file, the sites appear under `partial_extraction` in the diagnostics response. They indicate potentially missing graph facts. Use LSP diagnostics to check types.
 
 Use `--json` for machine output and `--limit N` for row queries (default 40, maximum 500). Parser coordinates are 1-based lines and **byte** columns. Names are exact and case sensitive. Homonyms, overloads, shadowing and dynamic dispatch require semantic checking.
 

@@ -43,7 +43,9 @@ pub fn clean(c: &Connection, r: &str) -> Result<()> {
     Ok(())
 }
 fn invalidate(c: &Connection, r: &str, blob: &str) -> Result<()> {
-    c.execute("DELETE FROM memo WHERE root=?1 AND name IN (SELECT name FROM deps WHERE root=?1 AND target IN (SELECT name FROM facts WHERE blob=?2 AND kind='definitions'))",params![r,blob])?;
+    // A changed star export may affect any imported name.
+    c.execute("DELETE FROM memo WHERE root=?1 AND EXISTS(SELECT 1 FROM facts WHERE blob=?2 AND kind='reexport')",params![r,blob])?;
+    c.execute("DELETE FROM memo WHERE root=?1 AND name IN (SELECT name FROM deps WHERE root=?1 AND target IN (SELECT name FROM facts INDEXED BY by_owner WHERE blob=?2 AND kind='definitions'))",params![r,blob])?;
     Ok(())
 }
 fn config_file(name: &str) -> bool {
@@ -196,7 +198,7 @@ pub fn refresh(c: &Connection, root: &Path, modules: &[parser::Module], op: &str
             continue;
         }
         let stamp = format!(
-            "2:{}:{}:{}:{}:{}:{}:{}",
+            "4:{}:{}:{}:{}:{}:{}:{}",
             module.id,
             meta.ino(),
             meta.len(),
@@ -216,7 +218,7 @@ pub fn refresh(c: &Connection, root: &Path, modules: &[parser::Module], op: &str
             }
         }
         let bytes = fs::read(path)?;
-        let id = format!("2:{}:{}", module.id, hash(&bytes));
+        let id = format!("4:{}:{}", module.id, hash(&bytes));
         let summary = if let Some(s) = c
             .query_row("SELECT summary FROM blobs WHERE id=?", [&id], |row| {
                 row.get::<_, String>(0)
@@ -239,7 +241,16 @@ pub fn refresh(c: &Connection, root: &Path, modules: &[parser::Module], op: &str
             for f in facts {
                 if matches!(
                     f.kind,
-                    "definitions" | "calls" | "effect" | "model" | "diagnostics" | "imports"
+                    "definitions"
+                        | "calls"
+                        | "effect"
+                        | "model"
+                        | "diagnostics"
+                        | "imports"
+                        | "imported"
+                        | "reexport"
+                        | "package"
+                        | "coverage"
                 ) {
                     h.update(format!("{f:?}").as_bytes());
                 }
@@ -285,6 +296,7 @@ pub fn refresh(c: &Connection, root: &Path, modules: &[parser::Module], op: &str
     }
     skipped.sort();
     let config = hash(&serde_json::to_vec(&(
+        4,
         &base,
         context,
         &skipped,

@@ -218,10 +218,13 @@ fn session(
     let base = Url::from_directory_path(root).unwrap().to_string();
     let mut options = json!({"cargo":{"offline":true,"buildScripts":{"enable":false}},"procMacro":{"enable":false},"checkOnSave":false});
     if matches!(lang, "typescript" | "typescriptreact" | "javascript") {
+        // A syntax-only worker can return a plausible import location while
+        // the semantic project is still loading. Wait for the real server.
+        options["tsserver"] = json!({"useSyntaxServer":"never"});
         let local = root.join("node_modules/typescript/lib/tsserver.js");
         let bundled = cmd.parent().unwrap().join("../typescript/lib/tsserver.js");
         if !local.exists() && bundled.is_file() {
-            options["tsserver"] = json!({"path":bundled.canonicalize()?});
+            options["tsserver"]["path"] = json!(bundled.canonicalize()?);
         }
     }
     let package_version = cmd.canonicalize().ok().and_then(|path| {

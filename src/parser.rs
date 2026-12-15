@@ -124,13 +124,12 @@ fn visit(n: Node, s: &str, m: &Module, scope: &str, out: &mut Vec<Fact>, depth: 
             detail: detail.chars().take(320).collect(),
         });
     };
-    if depth > 256 || n.is_error() || n.is_missing() {
-        add(
-            "diagnostics",
-            "incomplete",
-            n,
-            "syntax error or depth bound",
-        );
+    if depth > 256 {
+        add("coverage", "incomplete", n, "extraction depth bound");
+        return;
+    }
+    if n.is_error() || n.is_missing() {
+        add("diagnostics", "incomplete", n, "syntax error");
         return;
     }
     if matches!(
@@ -192,6 +191,45 @@ fn visit(n: Node, s: &str, m: &Module, scope: &str, out: &mut Vec<Fact>, depth: 
                 t,
                 raw(n, s).lines().next().unwrap_or(""),
             );
+        }
+    }
+    if k == "export_statement" && n.child(1).is_some_and(|token| token.kind() == "*") {
+        if let Some(source) = field("source") {
+            add(
+                "reexport",
+                "*",
+                source,
+                raw(source, s).trim_matches(['\'', '"']),
+            );
+        }
+    }
+    if k == "import_statement" && matches!(m.id, "typescript" | "typescriptreact" | "javascript") {
+        if let Some(source) = field("source") {
+            let spec = raw(source, s).trim_matches(['\'', '"']);
+            let mut cursor = n.walk();
+            for clause in n
+                .named_children(&mut cursor)
+                .filter(|v| v.kind() == "import_clause")
+            {
+                let mut children = clause.walk();
+                for child in clause.named_children(&mut children) {
+                    match child.kind() {
+                        "identifier" => add("package", raw(child, s), child, spec),
+                        "named_imports" => {
+                            let mut imports = child.walk();
+                            for item in child.named_children(&mut imports) {
+                                if let Some(local) = item
+                                    .child_by_field_name("alias")
+                                    .or_else(|| item.child_by_field_name("name"))
+                                {
+                                    add("package", raw(local, s), local, spec);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
     }
     if matches!(k, "import_specifier" | "aliased_import" | "use_as_clause") && scope == "<module>" {
@@ -274,14 +312,41 @@ pub fn parse(m: &Module, s: &str) -> Result<Vec<Fact>> {
         .ok_or_else(|| anyhow::anyhow!("parse aborted"))?;
     let mut facts = vec![];
     visit(tree.root_node(), s, m, "<module>", &mut facts, 0);
+    // Separate grammar recovery from actual syntax errors. Retain the
+    // locations of partial extraction even when the second parser accepts.
+    if facts.iter().any(|f| f.kind == "diagnostics") {
+        let ty = match m.id {
+            "typescript" => Some(oxc_span::SourceType::ts()),
+            "typescriptreact" => Some(oxc_span::SourceType::tsx()),
+            _ => None,
+        };
+        if let Some(ty) = ty {
+            let arena = oxc_allocator::Allocator::default();
+            let check = oxc_parser::Parser::new(&arena, s, ty).parse();
+            if !check.panicked && check.errors.is_empty() {
+                for f in facts.iter_mut().filter(|f| f.kind == "diagnostics") {
+                    f.kind = "coverage";
+                    f.detail = "Tree-sitter recovery; Oxc accepted syntax".into();
+                }
+            }
+        }
+    }
+    let packages: std::collections::BTreeSet<_> = facts
+        .iter()
+        .filter(|f| f.kind == "package")
+        .map(|f| f.name.clone())
+        .collect();
     let aliases: std::collections::BTreeMap<_, _> = facts
         .iter()
         .filter(|f| f.kind == "alias")
         .map(|f| (f.name.clone(), f.detail.clone()))
         .collect();
-    if !aliases.is_empty() {
+    if !aliases.is_empty() || !packages.is_empty() {
         for fact in &mut facts {
             if fact.kind == "calls" && fact.name == fact.detail {
+                if packages.contains(&fact.name) {
+                    fact.kind = "imported";
+                }
                 if let Some(target) = aliases.get(&fact.name) {
                     fact.name.clone_from(target);
                 }
