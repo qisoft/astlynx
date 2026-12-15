@@ -30,6 +30,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
+name = "astlynx"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "blake3",
+ "fs2",
+ "ignore",
+ "libc",
+ "oxc_allocator",
+ "oxc_parser",
+ "oxc_resolver",
+ "oxc_span",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sourcemap",
+ "tempfile",
+ "tree-sitter",
+ "tree-sitter-c-sharp",
+ "tree-sitter-javascript",
+ "tree-sitter-python",
+ "tree-sitter-rust",
+ "tree-sitter-typescript",
+ "url",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1193,35 +1222,6 @@ name = "self_cell"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ab42ca02749e120097e328d91d415325bdf43b1c72c4c8badf37375fe40a813"
-
-[[package]]
-name = "semledger"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64",
- "blake3",
- "fs2",
- "ignore",
- "libc",
- "oxc_allocator",
- "oxc_parser",
- "oxc_resolver",
- "oxc_span",
- "rusqlite",
- "serde",
- "serde_json",
- "sha1",
- "sourcemap",
- "tempfile",
- "tree-sitter",
- "tree-sitter-c-sharp",
- "tree-sitter-javascript",
- "tree-sitter-python",
- "tree-sitter-rust",
- "tree-sitter-typescript",
- "url",
-]
 
 [[package]]
 name = "seq-macro"

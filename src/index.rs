@@ -70,6 +70,7 @@ fn config_file(name: &str) -> bool {
             | "go.sum"
             | "packages.lock.json"
             | "Directory.Build.props"
+            | ".astlynx.json"
             | ".semledger.json"
             | ".python-version"
             | ".nvmrc"

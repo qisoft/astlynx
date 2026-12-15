@@ -4,8 +4,8 @@ Single run on Apple silicon, macOS Darwin 27 arm64, Rust 1.91.0 release, local A
 
 ```sh
 cargo build --release --locked
-SEMLEDGER_MIB=2048 FILES=5000 ROUNDS=20 python3 scripts/bench.py
-SEMLEDGER_MIB=2048 FILES=200 ROUNDS=20 SEMANTIC=1 python3 scripts/bench.py
+ASTLYNX_MIB=2048 FILES=5000 ROUNDS=20 python3 scripts/bench.py
+ASTLYNX_MIB=2048 FILES=200 ROUNDS=20 SEMANTIC=1 python3 scripts/bench.py
 python3 scripts/live.py
 ```
 

@@ -1,11 +1,11 @@
 use anyhow::{bail, ensure, Context, Result};
-use semledger::Ledger;
+use astlynx::Ledger;
 use serde_json::{json, Value};
 use std::{
     env, fs,
     io::{self, BufRead, BufReader, Read, Write},
     os::unix::{
-        fs::PermissionsExt,
+        fs::{DirBuilderExt, PermissionsExt},
         net::{UnixListener, UnixStream},
         process::CommandExt,
     },
@@ -20,15 +20,30 @@ use std::{
 };
 const OPS:&str="index status verify clean doctor symbols definitions references types implementations imports callers callees impact diagnostics effects purity determinism idempotence transactions invariants dependency lsp rename apply";
 fn home() -> Result<PathBuf> {
-    let p = env::var_os("SEMLEDGER_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").unwrap()).join(".semledger"));
-    ensure!(p.is_absolute(), "absolute SEMLEDGER_HOME required");
-    fs::create_dir_all(&p)?;
+    let p =
+        if let Some(path) = env::var_os("ASTLYNX_HOME").or_else(|| env::var_os("SEMLEDGER_HOME")) {
+            PathBuf::from(path)
+        } else {
+            let home = PathBuf::from(env::var_os("HOME").context("set HOME or ASTLYNX_HOME")?);
+            let current = home.join(".astlynx");
+            let legacy = home.join(".semledger");
+            if !current.try_exists()? && legacy.try_exists()? {
+                legacy
+            } else {
+                current
+            }
+        };
+    ensure!(p.is_absolute(), "absolute ASTLYNX_HOME required");
+    // Concurrent first clients must never observe a public directory
+    // between creation and chmod while another client starts the daemon.
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&p)?;
     ensure!(p.symlink_metadata()?.is_dir(), "unsafe data directory");
     if p.metadata()?.permissions().mode() & 0o077 != 0 {
         ensure!(
-            p.read_dir()?.next().is_none(),
+            p.read_dir()?.next().is_none() || p.metadata()?.permissions().mode() & 0o077 == 0,
             "use a private directory with mode 0700"
         );
         fs::set_permissions(&p, fs::Permissions::from_mode(0o700))?;
@@ -47,7 +62,8 @@ fn serve(dir: PathBuf) -> Result<()> {
     let listener = UnixListener::bind(&path)?;
     let ledger = Arc::new(Ledger::new(dir));
     let active = Arc::new(AtomicUsize::new(0));
-    let workers = env::var("SEMLEDGER_WORKERS")
+    let workers = env::var("ASTLYNX_WORKERS")
+        .or_else(|_| env::var("SEMLEDGER_WORKERS"))
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(6usize)
@@ -114,7 +130,7 @@ fn call(home: &Path, q: Value) -> Result<Value> {
                     break conn;
                 }
                 retries += 1;
-                ensure!(retries < 150, "cannot connect, try semledger serve")
+                ensure!(retries < 150, "cannot connect, try astlynx serve")
             }
         }
     };
@@ -142,13 +158,13 @@ fn mcp(home: &Path) -> Result<()> {
         let mut reply = json!({"jsonrpc":"2.0","id":req["id"]});
         reply["result"] = match req["method"].as_str().unwrap_or("") {
             "initialize" => {
-                json!({"protocolVersion":req["params"]["protocolVersion"].as_str().filter(|v|matches!(*v,"2024-11-05"|"2025-03-26"|"2025-06-18"|"2025-11-25")).unwrap_or("2025-06-18"),"capabilities":{"tools":{}},"serverInfo":{"name":"semledger","version":env!("CARGO_PKG_VERSION")}})
+                json!({"protocolVersion":req["params"]["protocolVersion"].as_str().filter(|v|matches!(*v,"2024-11-05"|"2025-03-26"|"2025-06-18"|"2025-11-25")).unwrap_or("2025-06-18"),"capabilities":{"tools":{}},"serverInfo":{"name":"astlynx","version":env!("CARGO_PKG_VERSION")}})
             }
             "ping" => json!({}),
             "tools/list" => {
-                json!({"tools":[{"name":"semledger","description":"Local code queries. Always supply absolute root. Use name for symbol queries. Dependency: module, exported name, optional importer file and require flag. LSP: file, method, 1-based line and UTF-16 column. Rename returns preview only. Apply writes files using approved token.","inputSchema":{"type":"object","required":["root","op"],"properties":{"root":{"type":"string"},"op":{"type":"string","enum":OPS.split_whitespace().collect::<Vec<_>>()},"file":{"type":"string"},"module":{"type":"string"},"require":{"type":"boolean"},"method":{"type":"string"},"provider":{"type":"string"},"name":{"type":"string"},"new_name":{"type":"string"},"token":{"type":"string"},"line":{"type":"integer"},"column":{"type":"integer"},"limit":{"type":"integer"}}}}]})
+                json!({"tools":[{"name":"astlynx","description":"Local code queries. Always supply absolute root. Use name for symbol queries. Dependency: module, exported name, optional importer file and require flag. LSP: file, method, 1-based line and UTF-16 column. Rename returns preview only. Apply writes files using approved token.","inputSchema":{"type":"object","required":["root","op"],"properties":{"root":{"type":"string"},"op":{"type":"string","enum":OPS.split_whitespace().collect::<Vec<_>>()},"file":{"type":"string"},"module":{"type":"string"},"require":{"type":"boolean"},"method":{"type":"string"},"provider":{"type":"string"},"name":{"type":"string"},"new_name":{"type":"string"},"token":{"type":"string"},"line":{"type":"integer"},"column":{"type":"integer"},"limit":{"type":"integer"}}}}]})
             }
-            "tools/call" if req["params"]["name"] == "semledger" => {
+            "tools/call" if req["params"]["name"] == "astlynx" => {
                 let args = &req["params"]["arguments"];
                 let (failed, msg) = if !OPS.split_whitespace().any(|op| args["op"] == op) {
                     (true, "invalid operation".into())
@@ -174,7 +190,7 @@ fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let op = args.next().unwrap_or_default();
     if matches!(op.as_str(), "" | "--help" | "help" | "-h") {
-        println!("semledger OP ROOT [NAME] [--json] [--limit N]\nsemledger dependency ROOT MODULE NAME [--from FILE] [--require]\nsemledger lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nsemledger rename ROOT FILE LINE COLUMN NEW_NAME\nsemledger apply ROOT TOKEN\n{OPS}\nService: serve | stop | mcp");
+        println!("astlynx OP ROOT [NAME] [--json] [--limit N]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nService: serve | stop | mcp");
         return Ok(());
     }
     let dir = home()?;

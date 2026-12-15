@@ -4,7 +4,7 @@ import concurrent.futures as cf
 import json, math, os, subprocess as sp, tempfile, threading, time
 from pathlib import Path
 
-BIN = Path(os.getenv("BIN", "target/release/semledger")).resolve()
+BIN = Path(os.getenv("BIN", "target/release/astlynx")).resolve()
 N = int(os.getenv("FILES", "1000"))
 ROUNDS = int(os.getenv("ROUNDS", "20"))
 
@@ -63,7 +63,7 @@ def sample(pids, done, peaks):
 def run(label, roots, separate):
     with tempfile.TemporaryDirectory() as state:
         homes = [Path(state) / str(i if separate else 0) for i in range(len(roots))]
-        envs = [dict(os.environ, SEMLEDGER_HOME=str(h)) for h in homes]
+        envs = [dict(os.environ, ASTLYNX_HOME=str(h)) for h in homes]
         servers = [
             sp.Popen([BIN, "serve"], env=envs[i]) for i in range(len(set(homes)))
         ]

@@ -1,4 +1,4 @@
-use semledger::{parser::Module, Ledger};
+use astlynx::{parser::Module, Ledger};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -22,8 +22,8 @@ impl Sandbox {
         fs::write(self.root.join(file), s).unwrap()
     }
     fn cmd(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_semledger"));
-        cmd.env("SEMLEDGER_HOME", self.dir.path().join("state"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_astlynx"));
+        cmd.env("ASTLYNX_HOME", self.dir.path().join("state"));
         cmd
     }
     fn at(&self, root: &Path, op: &str, name: &str) -> Value {
@@ -124,7 +124,7 @@ fn evidence_and_boundaries() {
         .as_array()
         .unwrap()
         .is_empty());
-    s.write(".semledger.json",r#"{"models":{"plugin.run":["network"]},"contracts":{"inc":{"purity":true,"idempotence":true,"invariants":["x > 0"]}}}"#);
+    s.write(".astlynx.json",r#"{"models":{"plugin.run":["network"]},"contracts":{"inc":{"purity":true,"idempotence":true,"invariants":["x > 0"]}}}"#);
     let b = s.get("invariants", "inc");
     assert_eq!(b["possible_conflicts"], json!(["purity", "idempotence"]));
     assert_eq!(b["properties"]["invariants"]["evidence"], "declared");
@@ -221,7 +221,7 @@ fn concurrent_roots_and_mcp() {
         .into_iter()
         .enumerate()
     {
-        writeln!(input,"{}",json!({"jsonrpc":"2.0","id":i,"method":"tools/call","params":{"name":"semledger","arguments":{"root":root,"op":"effects","name":"work"}}})).unwrap();
+        writeln!(input,"{}",json!({"jsonrpc":"2.0","id":i,"method":"tools/call","params":{"name":"astlynx","arguments":{"root":root,"op":"effects","name":"work"}}})).unwrap();
     }
     drop(input);
     let out = child.wait_with_output().unwrap();
@@ -572,7 +572,7 @@ fn dependency_cli_and_mcp_respect_exports_and_maps() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    writeln!(child.stdin.take().unwrap(),"{}",json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"semledger","arguments":{"root":s.root,"op":"dependency","file":"sub/app.ts","module":"@demo/util","name":"default"}}})).unwrap();
+    writeln!(child.stdin.take().unwrap(),"{}",json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"astlynx","arguments":{"root":s.root,"op":"dependency","file":"sub/app.ts","module":"@demo/util","name":"default"}}})).unwrap();
     let out = child.wait_with_output().unwrap();
     let response: Value = serde_json::from_slice(&out.stdout).unwrap();
     let result: Value =
@@ -638,4 +638,50 @@ fn concurrent_dependency_cache_writers() {
             });
         }
     });
+}
+
+#[test]
+fn upgrade_reuses_state_and_prefers_astlynx_config() {
+    let s = Sandbox::new();
+    let home = s.dir.path();
+    let legacy = home.join(".semledger");
+    s.write("app.js", "function app(){plugin.run()}");
+    s.write(
+        ".semledger.json",
+        r#"{"models":{"plugin.run":["network"]}}"#,
+    );
+    let command = || {
+        let mut cmd = s.cmd();
+        cmd.env("HOME", home)
+            .env_remove("ASTLYNX_HOME")
+            .env_remove("SEMLEDGER_HOME");
+        cmd
+    };
+    let effects = |cmd: &mut Command| {
+        let out = cmd
+            .arg("effects")
+            .arg(&s.root)
+            .args(["app", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let first = effects(command().env("SEMLEDGER_HOME", &legacy));
+    assert!(command().arg("stop").output().unwrap().status.success());
+    assert_eq!(kinds(&first), ["network"]);
+    let cached = effects(&mut command());
+    assert_eq!(cached["cached"], true);
+    assert!(!home.join(".astlynx").exists());
+    s.write(".astlynx.json", r#"{"models":{"plugin.run":["time"]}}"#);
+    assert_eq!(kinds(&effects(&mut command())), ["time"]);
+    assert!(command().arg("stop").output().unwrap().status.success());
+    assert_eq!(
+        effects(s.cmd().env("SEMLEDGER_HOME", &legacy))["cached"],
+        false
+    );
 }

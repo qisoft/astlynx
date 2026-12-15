@@ -2,7 +2,7 @@
 
 ## Request and snapshot
 
-The CLI and newline-delimited MCP bridge connect to a private Unix socket in `~/.semledger`. Set `SEMLEDGER_HOME` to an absolute, private, short directory outside all source trees for another namespace. The daemon holds an exclusive lock for its lifetime. A disconnected client reconnects on the next query. A stale socket is replaced only by the lock holder. A daemon serves one local account. Do not share its data directory with other users. Index rows contain excerpts of source and previews contain edit text.
+The CLI and newline-delimited MCP bridge connect to a private Unix socket in `~/.astlynx` by default. [Upgraded installations](../README.md#upgrade-from-semledger) can keep their existing directory. Set `ASTLYNX_HOME` to an absolute, private, short directory outside all source trees for another namespace. The daemon holds an exclusive lock for its lifetime. A disconnected client reconnects on the next query. A stale socket is replaced only by the lock holder. A daemon serves one local account. Do not share its data directory with other users. Index rows contain excerpts of source and previews contain edit text.
 
 1. Canonicalize the required root. No active project is stored on the server. A library client can construct `Ledger::new(private_existing_directory)` and pass a JSON request to `query`.
 2. Read Git prefix and HEAD. A shared baseline maps this revision and prefix to tracked paths and Git blob IDs. Unborn or non-Git roots use the first observed snapshot. SHA-1 is used only for comparing ordinary Git objects. SHA-256 repositories, checkout filters, ignored tracked files and line-ending transformations can inflate the delta. A rename counts as removal plus addition.
@@ -10,9 +10,9 @@ The CLI and newline-delimited MCP bridge connect to a private Unix socket in `~/
 4. Compare graph summaries. Invalidate memoized traces that read affected definitions, including previously missing targets. File deletion invalidates readers of the old blob. A change to HEAD, observed configs, lockfiles, skipped paths, RUSTUP_TOOLCHAIN or VIRTUAL_ENV resets root memos. The config list is in [index.rs](../src/index.rs). Arbitrary installed dependency changes and compiler binaries are outside the parser fingerprint. LSP answers are never reused across sessions. Restart after changing daemon environment. Run verify if filesystem stamps are unreliable.
 5. Readers share WAL snapshots. A deferred transaction losing a write race retries with an immediate writer transaction. Concurrent external writes can race a scan. The next request reconciles again. A rename preview compares full content generations on both sides of the LSP call. Apply rehashes the workspace and every affected document, validates non-overlapping identifier ranges, stages replacements beside originals and checks again before persistence. Avoid external writes during apply. Tokens are local content hashes. There is no global filesystem transaction, rollback, collision proof or guarantee the server found every reference.
 
-SQLite cache is capped at about 8 MiB per connection. Each root retains up to 256 effect memos. Old blobs are collected by clean. SQLite may retain free pages. Unused previews remain in the private directory until removed. Use a separate data directory for sensitive runs and retire it after stopping its daemon. No source or project is uploaded by Semledger.
+SQLite cache is capped at about 8 MiB per connection. Each root retains up to 256 effect memos. Old blobs are collected by clean. SQLite may retain free pages. Unused previews remain in the private directory until removed. Use a separate data directory for sensitive runs and retire it after stopping its daemon. No source or project is uploaded by Astlynx.
 
-`SEMLEDGER_WORKERS` controls concurrent request slots (default 6, range 1–32). One semantic worker runs at a time. It starts on demand and is unloaded immediately, including its process group. This avoids resident duplicate language servers and trades latency for isolation. `SEMLEDGER_MIB` defaults to 2048 per daemon. The sampled guard sums RSS of the daemon and its descendants via ps during long scans and LSP waits. It aborts on an observed excess. Sampling can miss peaks, ps may be unavailable, shared pages can be counted twice, external processes can detach, and individual allocations can exceed the threshold. This is a soft limit. The benchmark independently includes CLI processes.
+`ASTLYNX_WORKERS` controls concurrent request slots (default 6, range 1–32). One semantic worker runs at a time. It starts on demand and is unloaded immediately, including its process group. This avoids resident duplicate language servers and trades latency for isolation. `ASTLYNX_MIB` defaults to 2048 per daemon. The sampled guard sums RSS of the daemon and its descendants via ps during long scans and LSP waits. It aborts on an observed excess. Sampling can miss peaks, ps may be unavailable, shared pages can be counted twice, external processes can detach, and individual allocations can exceed the threshold. This is a soft limit. The benchmark independently includes CLI processes.
 
 ## Syntax recovery
 
@@ -33,7 +33,7 @@ Path mappings use strict JSON in root tsconfig.json, tsconfig.base.json or jscon
 
 Assignments can be local or repeat-safe. Compound updates, increments and repeated events warrant review. A database write alone leaves idempotence unknown. Web Crypto getRandomValues is inferred as randomness for crypto, window.crypto, self.crypto and globalThis.crypto. The receiver spelling is a heuristic. A transaction call does not establish coverage, isolation or rollback. Assertions indicate checks that might be disabled. No property query certifies purity or determinism. The possible-conflicts list reports declared positive guarantees with opposing risk evidence.
 
-Place a data-only `.semledger.json` in the queried root:
+Place a data-only `.astlynx.json` in the queried root:
 
 ```json
 {
@@ -77,7 +77,7 @@ The trusted daemon directory can contain `providers.json` with an ordered list. 
 A grammar module and a provider can be installed independently. This example registers an alternate Python dialect extension in a library client. The equivalent [integration test](../tests/e2e.rs) checks the line and a missing provider. For the packaged CLI register the same module in `parser::modules()`. Use a fresh module ID when changing extraction semantics.
 
 ```rust
-use semledger::{Ledger, parser::Module};
+use astlynx::{Ledger, parser::Module};
 let mut ledger = Ledger::new(private_directory);
 ledger.modules.push(Module {
     id: "demo",

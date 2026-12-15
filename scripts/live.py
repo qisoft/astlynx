@@ -3,7 +3,7 @@
 import json, os, subprocess, tempfile, time
 from pathlib import Path
 
-binary = Path(os.environ.get("BIN", "target/release/semledger")).resolve()
+binary = Path(os.environ.get("BIN", "target/release/astlynx")).resolve()
 samples = {
     "main.ts": "export function leaf(): number { return 7; }\nfunction topLevel() { return leaf(); }\n",
     "main.tsx": "function leaf() { return <div/>; }\nfunction App() { return leaf(); }\n",
@@ -56,7 +56,7 @@ def run(root, file, source):
         (
             "tools/call",
             {
-                "name": "semledger",
+                "name": "astlynx",
                 "arguments": {
                     "op": "lsp",
                     "root": str(root),
@@ -74,7 +74,8 @@ def run(root, file, source):
     )
     out = subprocess.check_output([binary, "mcp"], text=True, input=payload)
     replies = [json.loads(line)["result"] for line in out.splitlines()]
-    assert replies[1]["tools"][0]["name"] == "semledger"
+    assert replies[0]["serverInfo"]["name"] == "astlynx"
+    assert replies[1]["tools"][0]["name"] == "astlynx"
     ref = json.loads(replies[2]["content"][0]["text"])
     print("MCP references", file, ref, flush=True)
     assert ref.get("result") and '"line": 1' in json.dumps(ref["result"])
@@ -103,7 +104,7 @@ def run(root, file, source):
 
 with tempfile.TemporaryDirectory() as temp:
     tmp = Path(temp).resolve()
-    os.environ["SEMLEDGER_HOME"] = str(tmp / "db")
+    os.environ["ASTLYNX_HOME"] = str(tmp / "db")
     failed = []
     try:
         if not os.getenv("ONLY") or os.getenv("ONLY") == "main.ts":

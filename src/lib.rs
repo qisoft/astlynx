@@ -27,7 +27,8 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path, default: T) -> Result<
     }
 }
 pub fn budget() -> u64 {
-    std::env::var("SEMLEDGER_MIB")
+    std::env::var("ASTLYNX_MIB")
+        .or_else(|_| std::env::var("SEMLEDGER_MIB"))
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(2048)
@@ -135,7 +136,15 @@ impl Ledger {
                     paths: bindings::Paths::load(r),
                     c: &tx,
                     root: r,
-                    config: read_json(&root.join(".semledger.json"), json!({}))?,
+                    config: {
+                        let current = root.join(".astlynx.json");
+                        let path = if current.try_exists()? {
+                            current
+                        } else {
+                            root.join(".semledger.json")
+                        };
+                        read_json(&path, json!({}))?
+                    },
                 };
                 if op == "dependency" {
                     graph.dependency(q)?
