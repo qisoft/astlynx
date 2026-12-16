@@ -89,23 +89,12 @@ impl Graph<'_> {
             .unwrap_or_default())
     }
 
-    fn indexed_module(&self, candidate: &str) -> Result<Option<String>> {
-        let mut stmt = self
-            .c
-            .prepare_cached("SELECT 1 FROM files WHERE root=? AND path=?")?;
-        let mut found = None;
-        for path in bindings::files(candidate) {
-            if stmt.exists(params![self.root, path])? {
-                if found.is_some() {
-                    return Ok(None);
-                }
-                found = Some(path);
-            }
-        }
-        Ok(found)
-    }
-
-    fn local_import(&self, site: &Value, module: &str) -> Result<Option<String>> {
+    fn local_import(
+        &self,
+        site: &Value,
+        module: &str,
+        deps: &mut BTreeSet<String>,
+    ) -> Result<Option<(String, String)>> {
         let name = strv(site, "name");
         let Some(language) = languages::for_path(self.modules, strv(site, "path")) else {
             return Ok(None);
@@ -130,49 +119,12 @@ impl Graph<'_> {
                 }
             }
             return Ok(if candidates.len() == 1 {
-                candidates.pop_first()
+                candidates.pop_first().map(|path| (path, name.to_owned()))
             } else {
                 None
             });
         }
-        let mut targets = BTreeSet::new();
-        for candidate in self.paths.candidates(strv(site, "path"), module) {
-            let Some(file) = self.indexed_module(&candidate)? else {
-                continue;
-            };
-            let mut paths = vec![file.clone()];
-            let stars = self.rows("reexport", "*", Some((&file, "<module>")), 65)?;
-            if stars.len() > 64 {
-                return Ok(None);
-            }
-            for row in stars {
-                let spec = strv(&row, "detail");
-                if spec.starts_with('.') {
-                    if let Some(base) = bindings::relative(&file, spec) {
-                        if let Some(path) = self.indexed_module(&base)? {
-                            paths.push(path);
-                        }
-                    }
-                }
-            }
-            for path in paths {
-                match self
-                    .rows("definitions", name, Some((&path, "<module>")), 2)?
-                    .len()
-                {
-                    1 => {
-                        targets.insert(path);
-                    }
-                    0 => {}
-                    _ => return Ok(None),
-                }
-            }
-        }
-        Ok(if targets.len() == 1 {
-            targets.pop_first()
-        } else {
-            None
-        })
+        self.node_import(site, module, deps)
     }
 
     pub fn query(&self, q: &Value, limit: usize) -> Result<Value> {
@@ -349,7 +301,8 @@ impl Graph<'_> {
                         truncated = true;
                         break;
                     }
-                    let target = strv(&site, "name");
+                    let mut target = strv(&site, "name");
+                    let resolved;
                     let expr = strv(&site, "detail");
                     let mut path = chain.clone();
                     path.push(json!({"from":symbol,"via":expr,"path":site["path"],"line":site["line"],"column":site["column"]}));
@@ -368,8 +321,13 @@ impl Graph<'_> {
                     if kind == "imported" {
                         deps.insert("<module-paths>".into());
                         let module = self.module(&site)?;
-                        destination = self.local_import(&site, &module)?;
-                        if destination.is_none() {
+                        if let Some((file, original)) =
+                            self.local_import(&site, &module, &mut deps)?
+                        {
+                            destination = Some(file);
+                            resolved = original;
+                            target = &resolved;
+                        } else {
                             let file = strv(d, "path");
                             if project_only
                                 || languages::for_path(self.modules, file)

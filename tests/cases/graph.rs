@@ -182,3 +182,28 @@ fn diff_scopes_changed_declarations_and_keeps_weak_test_suggestions_separate() {
     assert_eq!(result["callers"].as_array().unwrap().len(), 1, "{result}");
     assert_eq!(result["callers"][0]["site"]["path"], "api.ts");
 }
+
+#[test]
+fn scoped_edges_follow_reexports_to_the_original_declaration() {
+    let s = Sandbox::new();
+    s.write("impl.ts", "export function persist(){db.insert(1)}");
+    s.write("barrel.ts", "export {persist as store} from './impl'");
+    s.write(
+        "client.ts",
+        "import {store as save} from './barrel'; function submit(){save()}",
+    );
+    s.write("other.ts", "export function store(){}");
+    s.write(
+        "other-client.ts",
+        "import {store} from './other'; function show(){store()}",
+    );
+    for op in ["impact", "callers"] {
+        let v = query(&s, op, "persist", &["--from", "impl.ts"]);
+        assert_eq!(v["items"].as_array().unwrap().len(), 1, "{v}");
+        assert_eq!(v["items"][0]["detail"], "save");
+        assert_eq!(v["items"][0]["target"]["path"], "impl.ts");
+    }
+    let v = s.get("callees", "submit");
+    assert_eq!(v["items"][0]["target"]["name"], "persist");
+    assert_eq!(v["items"][0]["match"], "import");
+}

@@ -68,6 +68,31 @@ fn kinds(v: &Value) -> Vec<&str> {
         .collect()
 }
 #[test]
+fn stop_acknowledges_after_releasing_the_daemon_lock() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+    let s = Sandbox::new();
+    s.write("app.ts", "function load(){db.insert(42)}");
+    s.get("index", "");
+    let home = s.dir.path().join("state");
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .open(home.join("lock"))
+        .unwrap();
+    let mut socket = UnixStream::connect(home.join("sock")).unwrap();
+    writeln!(socket, "{}", json!({"op":"stop"})).unwrap();
+    let mut reply = String::new();
+    BufReader::new(socket).read_line(&mut reply).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&reply).unwrap()["ok"]["stopped"],
+        true
+    );
+    fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+    drop(lock);
+    assert_eq!(s.get("status", "")["parsed"], 0);
+}
+
+#[test]
 fn changes_propagate_and_survive_restart() {
     let s = Sandbox::new();
     s.write(
@@ -1044,6 +1069,9 @@ fn provider_only_package_needs_no_parser_or_compiled_language_id() {
         .status
         .success());
 }
+
+#[path = "cases/monorepo.rs"]
+mod monorepo;
 
 fn path(s: &Sandbox, args: &[&str]) -> Value {
     let mut query = vec!["path", s.root.to_str().unwrap(), "--json"];

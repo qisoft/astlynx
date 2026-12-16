@@ -70,16 +70,16 @@ fn tree(root: &Path, modules: &[Language], commit: &str) -> Result<(Tree, Tree)>
         let mut fields = header.split_whitespace();
         let oid = fields.nth(2).context("missing Git object")?;
         let size: usize = fields.next().context("missing Git blob size")?.parse()?;
-        if matches!(
-            path,
-            ".astlynx.json"
-                | ".semledger.json"
-                | "tsconfig.json"
-                | "tsconfig.base.json"
-                | "jsconfig.json"
-        ) {
-            ensure!(size <= MAX_SIZE, "oversize Git configuration: {path}");
-            configs.insert(path.into(), oid.into());
+        // A relative extends may refer to a JSON file with an arbitrary name.
+        if path.ends_with(".json") || path == "pnpm-workspace.yaml" {
+            configs.insert(
+                path.into(),
+                if size <= MAX_SIZE {
+                    oid.into()
+                } else {
+                    String::new()
+                },
+            );
         }
         if languages::for_path(modules, path).is_some_and(Language::parses) {
             files.insert(
@@ -95,26 +95,13 @@ fn tree(root: &Path, modules: &[Language], commit: &str) -> Result<(Tree, Tree)>
     Ok((files, configs))
 }
 
-fn config(
-    mut read: impl FnMut(&str) -> Result<Option<Vec<u8>>>,
-) -> Result<(Value, bindings::Paths)> {
-    let mut settings = json!({});
+fn config(mut read: impl FnMut(&str) -> Result<Option<Vec<u8>>>) -> Result<Value> {
     for path in [".astlynx.json", ".semledger.json"] {
         if let Some(bytes) = read(path)? {
-            settings = serde_json::from_slice(&bytes)?;
-            break;
+            return Ok(serde_json::from_slice(&bytes)?);
         }
     }
-    let mut paths = BTreeMap::new();
-    for path in ["tsconfig.json", "tsconfig.base.json", "jsconfig.json"] {
-        if let Some(bytes) = read(path)? {
-            paths.insert(path, serde_json::from_slice(&bytes).unwrap_or_default());
-        }
-    }
-    Ok((
-        settings,
-        bindings::Paths::from_configs(|p| paths.remove(p).unwrap_or_default()),
-    ))
+    Ok(json!({}))
 }
 
 #[derive(Default)]
@@ -481,6 +468,7 @@ pub fn analyze(
     q: &Value,
     commit: &str,
     skipped: &Value,
+    paths: bindings::Paths,
 ) -> Result<Value> {
     let r = root.to_str().context("invalid root")?;
     let limit = q["limit"].as_u64().unwrap_or(40).clamp(1, 500) as usize;
@@ -490,15 +478,34 @@ pub fn analyze(
     };
     let (base, configs) = tree(root, modules, commit)?;
     let blob = |oid: &str| git(root, &["cat-file", "blob", oid]);
-    let (config, paths) = config(|p| configs.get(p).map(|id| blob(id)).transpose())?;
+    let read = |path: &str| -> Result<Option<Vec<u8>>> {
+        let Some(id) = configs.get(path) else {
+            return Ok(None);
+        };
+        ensure!(!id.is_empty(), "oversize Git configuration: {path}");
+        Ok(Some(blob(id)?))
+    };
+    let mut inputs = bindings::Inputs::default();
+    for path in configs.keys() {
+        let name = path.rsplit('/').next().unwrap();
+        if matches!(
+            name,
+            "package.json" | "tsconfig.json" | "tsconfig.base.json" | "jsconfig.json"
+        ) || path == "pnpm-workspace.yaml"
+        {
+            if let Some(bytes) = read(path)? {
+                inputs.observe(path, &bytes);
+            }
+        }
+    }
     let old = Graph {
         modules,
         c,
         root: BASE,
-        config,
-        paths,
+        config: config(read)?,
+        paths: inputs.resolve_with(read)?,
     };
-    let (config, paths) = self::config(|p| {
+    let config = config(|p| {
         let path = root.join(p);
         if path.symlink_metadata().is_ok_and(|m| m.is_file()) {
             Ok(Some(fs::read(path)?))

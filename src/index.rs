@@ -92,7 +92,7 @@ pub fn clean(c: &Connection, r: &str) -> Result<()> {
     Ok(())
 }
 fn invalidate(c: &Connection, r: &str, blob: &str) -> Result<()> {
-    // A changed star export may affect any imported name.
+    // A changed export may affect any imported name.
     c.execute("DELETE FROM memo WHERE root=?1 AND EXISTS(SELECT 1 FROM facts WHERE blob=(SELECT seq FROM blobs WHERE id=?2) AND kind!='references' AND kind='reexport')",params![r,blob])?;
     c.execute("DELETE FROM memo WHERE root=?1 AND name IN (SELECT name FROM deps WHERE root=?1 AND target IN (SELECT name FROM facts INDEXED BY by_owner WHERE blob=(SELECT seq FROM blobs WHERE id=?2) AND kind!='references' AND kind='definitions'))",params![r,blob])?;
     Ok(())
@@ -174,7 +174,7 @@ pub fn refresh(
     root: &Path,
     modules: &[languages::Language],
     op: &str,
-) -> Result<Value> {
+) -> Result<(Value, bindings::Paths)> {
     let force = matches!(op, "apply" | "rename" | "verify");
     let r = root.to_str().context("non UTF-8 root")?;
     let revision = git(root, &["rev-parse", "--show-prefix", "HEAD"]);
@@ -204,6 +204,7 @@ pub fn refresh(
         })?
         .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
     let mut context = BTreeMap::new();
+    let mut inputs = bindings::Inputs::default();
     let mut snapshot = BTreeMap::new();
     let mut parsed = 0;
     let mut reused = 0;
@@ -220,7 +221,9 @@ pub fn refresh(
             .to_str()
             .context("non UTF-8 filename")?;
         if config_file(&path.file_name().unwrap().to_string_lossy(), modules) {
-            context.insert(rel.to_owned(), hash(&fs::read(&path)?));
+            let bytes = fs::read(&path)?;
+            inputs.observe(rel, &bytes);
+            context.insert(rel.to_owned(), hash(&bytes));
         }
         let ext = path.extension().and_then(|v| v.to_str()).unwrap_or("");
         let Some(module) = languages::find(modules, ext).filter(|m| m.parses()) else {
@@ -310,6 +313,7 @@ pub fn refresh(
         )?;
     }
     skipped.sort();
+    let paths = inputs.resolve(root, &mut context)?;
     let config = hash(&serde_json::to_vec(&(
         6,
         &baseline_key,
@@ -331,7 +335,7 @@ pub fn refresh(
         baseline(c, root, &baseline_key, head, modules)?;
     }
     if !force && !matches!(op, "index" | "status") {
-        return Ok(json!({"skipped":skipped}));
+        return Ok((json!({"skipped":skipped}), paths));
     }
     let delta = if !head.is_empty() {
         // Git accounts for checkout-specific EOL rules. Never invoke diff
@@ -381,9 +385,10 @@ pub fn refresh(
          params![r,baseline_key],|row|row.get::<_,i64>(0))?
     };
     let count: i64 = c.query_row("SELECT count(*) FROM blobs", [], |row| row.get(0))?;
-    Ok(
+    Ok((
         json!({"files":snapshot.len(),"parsed":parsed,"reused":reused,"removed":previous.len(),"skipped":skipped,"base":base,"delta":delta,"blobs_global":count,"generation":hash(&serde_json::to_vec(&(config,snapshot))?)}),
-    )
+        paths,
+    ))
 }
 
 pub(crate) fn blob_id(module: &languages::Language, bytes: &[u8]) -> String {
@@ -411,6 +416,7 @@ pub(crate) fn store_blob(
                 | "imports"
                 | "imported"
                 | "reexport"
+                | "published"
                 | "package"
                 | "default_import"
                 | "coverage"

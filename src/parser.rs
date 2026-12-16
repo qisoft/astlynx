@@ -45,6 +45,11 @@ pub(crate) fn supported(name: &str) -> bool {
             | "original"
             | "alias"
             | "star"
+            | "export"
+            | "statement"
+            | "published"
+            | "callback"
+            | "injection"
             | "implementation"
             | "type"
             | "receiver"
@@ -123,6 +128,37 @@ pub(crate) fn extract(root: Node, s: &str, m: &Dialect, scope: &str) -> Result<V
                 }
                 "import" => emit("imports", "", text),
                 "reference" => emit("references", text, node.kind()),
+                "callback" => emit("callback", text, text),
+                "injection" => {
+                    let local = get("receiver")
+                        .map_or_else(|| text.into(), |obj| format!("{}.{text}", raw(obj, s)));
+                    emit(
+                        "injection",
+                        &local,
+                        get("original").map_or(text, |n| raw(n, s)),
+                    );
+                }
+                "published" => emit("published", text, ""),
+                "export" => {
+                    let Some(statement) = get("statement") else {
+                        continue;
+                    };
+                    if statement.child(1).is_some_and(|n| n.kind() == "type")
+                        || node
+                            .parent()
+                            .and_then(|n| n.child(0))
+                            .is_some_and(|n| n.kind() == "type")
+                    {
+                        continue;
+                    }
+                    let source = statement
+                        .child_by_field_name("source")
+                        .map(|n| raw(n, s).trim_matches(['\'', '"']))
+                        .unwrap_or("");
+                    let original = get("original").map_or(text, |n| raw(n, s));
+                    emit("export", text, original);
+                    emit("export_source", text, source);
+                }
                 "star" => emit("reexport", "*", text.trim_matches(['\'', '"'])),
                 "binding" | "default" | "alias" => {
                     if get("source").is_some() {
@@ -280,7 +316,7 @@ impl Visitor<'_> {
     }
 }
 
-pub(crate) fn bind(facts: &mut [Fact]) {
+pub(crate) fn bind(facts: &mut Vec<Fact>) {
     let packages: std::collections::BTreeSet<_> = facts
         .iter()
         .filter(|f| f.kind == "package")
@@ -291,6 +327,8 @@ pub(crate) fn bind(facts: &mut [Fact]) {
         .filter(|f| f.kind == "alias")
         .map(|f| (f.name.clone(), f.detail.clone()))
         .collect();
+    crate::bindings::bind_callbacks(facts);
+    crate::bindings::bind_exports(facts, &aliases);
     if !aliases.is_empty() || !packages.is_empty() {
         for fact in facts {
             if fact.kind == "calls" && fact.name == fact.detail {

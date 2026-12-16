@@ -99,6 +99,19 @@ impl<'g, 'db> Edges<'g, 'db> {
     /// unique best candidate. File scope filters the result *after* binding.
     fn resolve(&mut self, site: &mut Value, imported: bool) -> Result<()> {
         site["match"] = json!("name");
+        let destination = if imported {
+            let Some((dest, original)) =
+                self.graph
+                    .local_import(site, &self.graph.module(site)?, &mut BTreeSet::new())?
+            else {
+                site["match"] = json!("unresolved-import");
+                return Ok(());
+            };
+            site["name"] = json!(original);
+            Some(dest)
+        } else {
+            None
+        };
         let name = strv(site, "name");
         if name.is_empty() {
             return Ok(());
@@ -115,11 +128,7 @@ impl<'g, 'db> Edges<'g, 'db> {
             .filter(|d| self.graph.family(strv(d, "path")) == family)
             .collect();
         let expr = strv(site, "detail");
-        let reason = if imported {
-            let Some(dest) = self.graph.local_import(site, &self.graph.module(site)?)? else {
-                site["match"] = json!("unresolved-import");
-                return Ok(());
-            };
+        let reason = if let Some(dest) = destination {
             options.retain(|d| d["path"] == dest && d["owner"] == "<module>");
             "import"
         } else if let Some((prefix, _)) = expr.rsplit_once(['.', ':']) {
@@ -191,8 +200,14 @@ impl<'g, 'db> Edges<'g, 'db> {
             .map(|d| self.graph.family(strv(d, "path")))
             .collect();
         let mut rows = vec![];
-        for kind in ["imported", "calls"] {
-            for mut site in self.scan(kind, name, None)? {
+        let (names, limited) = self.graph.imported_names(name)?;
+        self.truncated |= limited;
+        let lookups = names
+            .iter()
+            .map(|n| ("imported", n.as_str()))
+            .chain([("calls", name)]);
+        for (kind, lookup) in lookups {
+            for mut site in self.scan(kind, lookup, None)? {
                 if !families.is_empty()
                     && !families.contains(&self.graph.family(strv(&site, "path")))
                 {
