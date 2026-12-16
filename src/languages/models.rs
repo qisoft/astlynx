@@ -205,7 +205,7 @@ impl Registry {
         &self,
         rows: &[Value],
         site: &Value,
-        paths: &bindings::Paths,
+        graph: &crate::graph::Graph,
         chain: &[Value],
         events: &mut Vec<Value>,
     ) -> Result<bool> {
@@ -222,11 +222,22 @@ impl Registry {
                 .iter()
                 .find(|p| p.manifest.id == row["name"])
                 .context("unknown effect model")?;
-            if !paths
-                .candidates(strv(site, "path"), &pack.manifest.module)
-                .is_empty()
-            {
+            let importer = strv(site, "path");
+            let spec = &pack.manifest.module;
+            if graph.paths.redirects_package(importer, spec) {
                 return Ok(false);
+            }
+            // baseUrl also suggests a path for external dependencies. Only
+            // suppress the model if that fallback matches an indexed file.
+            for candidate in graph.paths.candidates(importer, spec) {
+                let mut stmt = graph
+                    .c
+                    .prepare_cached("SELECT 1 FROM files WHERE root=? AND path=?")?;
+                for file in bindings::files(&candidate) {
+                    if stmt.exists(rusqlite::params![graph.root, file])? {
+                        return Ok(false);
+                    }
+                }
             }
             for kind in data["effects"]
                 .as_array()

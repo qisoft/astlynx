@@ -138,6 +138,21 @@ function unrelated(){ return user.findMany(); }
     )
     .unwrap();
     assert!(kinds(&query(&ledger, "ok")).is_empty());
+    fs::write(
+        root.join("tsconfig.json"),
+        r#"{"compilerOptions":{"baseUrl":"."}}"#,
+    )
+    .unwrap();
+    assert_eq!(kinds(&query(&ledger, "ok")), ["db.read"]);
+    fs::create_dir(root.join("@prisma")).unwrap();
+    fs::write(
+        root.join("@prisma/client.ts"),
+        "export class PrismaClient {}",
+    )
+    .unwrap();
+    assert!(kinds(&query(&ledger, "ok")).is_empty());
+    fs::remove_file(root.join("@prisma/client.ts")).unwrap();
+    assert_eq!(kinds(&query(&ledger, "ok")), ["db.read"]);
     fs::remove_file(root.join("tsconfig.json")).unwrap();
     fs::remove_file(root.join("db.js")).unwrap();
     for invalid in [
