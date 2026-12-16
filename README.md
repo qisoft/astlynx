@@ -4,6 +4,16 @@ Ask where a function is called, what it may change, and why. Astlynx is a local 
 
 TypeScript, TSX, JavaScript, JSX, Rust, C# and Python work without a language server. Optional LSP requests resolve a position using a real compiler or type checker. The parser is deliberately conservative about effects. No matching effects means **unknown**.
 
+## Registry installation
+
+For a published release, choose one installation method. The npm package includes native macOS and Linux (glibc) binaries for x64 and arm64. It requires Node.js 24+ and runs without an install script. Cargo builds from source using the prerequisites below.
+
+```sh
+npm install --global astlynx
+# or
+cargo install astlynx --locked
+```
+
 ## Install from source
 
 Install Git, [rustup](https://rustup.rs/), CMake and a C/C++ toolchain (Xcode Command Line Tools on macOS, build-essential on Debian/Ubuntu). SQLite is bundled.
@@ -20,7 +30,7 @@ For development use `cargo build --release --locked` and `target/release/astlynx
 
 ## Versioning
 
-Astlynx uses one stable SemVer number in Cargo.toml, Cargo.lock and the root package.json. Run `astlynx --version` to see the CLI version. MCP reports the same build version during initialization. The root npm manifest is private and holds release metadata. Language packages, including the Go example, have their own versions.
+Astlynx uses one stable SemVer number in Cargo.toml, Cargo.lock and the root package.json. Run `astlynx --version` to see the CLI version. MCP reports the same build version during initialization. Language packages, including the Go example, have their own versions.
 
 After the checks pass on a push to main, GitHub Actions commits the updated manifests together. Count one bump per first-parent commit in chronological order. A squash or merge counts once. For GitHub merge commits, use a Conventional Commit PR title.
 
@@ -32,7 +42,7 @@ After the checks pass on a push to main, GitHub Actions commits the updated mani
 
 Breaking changes also advance the major version before 1.0. Counting starts with the commit that introduces scripts/version.py. The latest successful main run catches up on pending commits. Older runs skip superseded heads. The bot uses a normal push with the repository token and requires permission to write main. A rejected push leaves main unchanged. Rerun the latest checks after fixing permissions. The bot's release commit marks the last processed change. Keep main history intact and pull before pushing more changes.
 
-Use Python 3.11+ and a full checkout. Run `python3 scripts/version.py check` to verify consistency, `python3 scripts/version.py plan` to preview the next version and `python3 scripts/test_version.py` to exercise the planner. Leave version edits to CI. The workflow never publishes packages or creates tags.
+Use Python 3.11+ and a full checkout. Run `python3 scripts/version.py check` to verify consistency, `python3 scripts/version.py plan` to preview the next version and `python3 scripts/test_version.py` to exercise the planner. Leave version edits to CI. After the version commit, [Publish Astlynx](.github/workflows/publish.yml) builds and publishes the matching CLI and crate. See [release setup and recovery](docs/releases.md).
 
 ## Add a language
 

@@ -39,15 +39,17 @@ jobs:
       - run: python3 scripts/test_version.py
   version:
     needs: [rust, providers, version-check]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'qisoft/astlynx'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: write
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Update Cargo and npm together on the tested main commit
+      - id: release
+        name: Update Cargo and npm together on the tested main commit
         shell: bash
         run: |
           set -euo pipefail
@@ -63,3 +65,10 @@ jobs:
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git commit -m "chore(release): v$version"
           git push origin HEAD:refs/heads/main
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Start publication on the version commit
+        if: steps.release.outputs.sha != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ steps.release.outputs.sha }}
+        run: gh workflow run publish.yml --ref main -f sha="$RELEASE_SHA"

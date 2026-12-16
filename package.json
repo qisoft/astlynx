@@ -1,10 +1,19 @@
 {
   "name": "astlynx",
   "version": "0.1.0",
-  "private": true,
+  "description": "Local multi-worktree code intelligence and effect traces",
   "license": "MIT",
-  "repository": "https://github.com/qisoft/astlynx.git",
+  "repository": "git+https://github.com/qisoft/astlynx.git",
+  "bin": {
+    "astlynx": "bin/astlynx.cjs"
+  },
+  "engines": { "node": ">=24" },
+  "os": ["darwin", "linux"],
+  "cpu": ["arm64", "x64"],
+  "files": ["bin/astlynx.cjs", "native/*/astlynx", "languages/*/LICENSE"],
+  "publishConfig": { "access": "public", "registry": "https://registry.npmjs.org/" },
   "scripts": {
+    "prepack": "node scripts/check-native.cjs",
     "check:version": "python3 scripts/version.py check"
   }
 }
