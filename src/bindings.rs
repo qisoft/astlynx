@@ -2,68 +2,8 @@
 //! Resolution never reads package code outside the current root.
 use crate::*;
 
-#[derive(Default)]
-pub(crate) struct Paths(Vec<(String, Vec<String>)>);
-
-impl Paths {
-    pub fn load(root: &str) -> Self {
-        Self::from_configs(|file| {
-            read_json(&Path::new(root).join(file), Value::Null).unwrap_or_default()
-        })
-    }
-
-    pub fn from_configs(mut read: impl FnMut(&str) -> Value) -> Self {
-        let mut paths = Self::default();
-        for file in ["tsconfig.json", "tsconfig.base.json", "jsconfig.json"] {
-            let config = read(file);
-            let opts = &config["compilerOptions"];
-            let Some(entries) = opts["paths"].as_object() else {
-                continue;
-            };
-            let base = Path::new(opts["baseUrl"].as_str().unwrap_or(""));
-            for (pattern, values) in entries {
-                let targets = values
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(|s| base.join(s).to_string_lossy().into_owned())
-                    .collect();
-                paths.0.push((pattern.clone(), targets));
-            }
-        }
-        paths
-            .0
-            .sort_by_key(|(p, _)| (p.contains('*'), std::cmp::Reverse(p.len())));
-        paths
-    }
-
-    pub fn candidates(&self, importer: &str, spec: &str) -> Vec<String> {
-        if spec.starts_with('.') {
-            return relative(importer, spec).into_iter().collect();
-        }
-        for (pattern, targets) in &self.0 {
-            let capture = if let Some((prefix, suffix)) = pattern.split_once('*') {
-                let Some(sub) = spec
-                    .strip_prefix(prefix)
-                    .and_then(|s| s.strip_suffix(suffix))
-                else {
-                    continue;
-                };
-                sub
-            } else if spec == pattern {
-                ""
-            } else {
-                continue;
-            };
-            return targets
-                .iter()
-                .filter_map(|s| normalize(Path::new(&s.replace('*', capture))))
-                .collect();
-        }
-        vec![]
-    }
-}
+mod config;
+pub(crate) use config::{Inputs, Paths};
 
 fn normalize(p: &Path) -> Option<String> {
     use std::path::Component;
@@ -101,4 +41,115 @@ pub fn files(candidate: &str) -> Vec<String> {
         }
     }
     paths
+}
+
+mod resolve;
+
+/// Keep path-independent, bidirectional name facts. Fold an import followed
+/// by a separate export clause into the equivalent direct re-export.
+pub(crate) fn bind_exports(
+    facts: &mut Vec<parser::Fact>,
+    aliases: &std::collections::BTreeMap<String, String>,
+) {
+    use std::collections::HashMap;
+    if !facts.iter().any(|f| f.kind == "export") {
+        return;
+    }
+    let imports: HashMap<_, _> = facts
+        .iter()
+        .filter(|f| f.kind == "package")
+        .map(|f| (f.name.clone(), f.detail.clone()))
+        .collect();
+    let sources: HashMap<_, _> = facts
+        .iter()
+        .filter(|f| f.kind == "export_source")
+        .map(|f| ((f.line, f.col), f.detail.clone()))
+        .collect();
+    let mut reverse = vec![];
+    facts.retain_mut(|f| {
+        if f.kind == "export_source" {
+            return false;
+        }
+        if f.kind == "export" {
+            let mut source = &sources[&(f.line, f.col)];
+            if source.is_empty() {
+                if let Some(module) = imports.get(&f.detail) {
+                    source = module;
+                    if let Some(original) = aliases.get(&f.detail) {
+                        f.detail.clone_from(original);
+                    }
+                }
+            }
+            if f.detail != f.name {
+                reverse.push(parser::Fact {
+                    kind: "export_alias",
+                    name: f.detail.clone(),
+                    detail: f.name.clone(),
+                    owner: f.owner.clone(),
+                    line: f.line,
+                    col: f.col,
+                });
+            }
+            f.kind = "reexport";
+            // Identifiers cannot contain a colon. Specifiers may contain one.
+            f.detail.push(':');
+            f.detail.push_str(source);
+        }
+        true
+    });
+    facts.extend(reverse);
+}
+
+/// Only infer callback and injection edges for identifiers with a visible
+/// declaration or import. Leave unknown receiver dispatch alone.
+pub(crate) fn bind_callbacks(facts: &mut Vec<parser::Fact>) {
+    use std::collections::{HashMap, HashSet};
+    if !facts
+        .iter()
+        .any(|f| matches!(f.kind, "injection" | "callback"))
+    {
+        return;
+    }
+    let mut known = HashSet::new();
+    let mut injections = HashMap::new();
+    for f in facts.iter() {
+        let key = || (f.owner.clone(), f.name.clone());
+        match f.kind {
+            "package" | "definitions" => {
+                known.insert(key());
+            }
+            "injection" => {
+                injections
+                    .entry(key())
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(f.detail.clone()));
+            }
+            _ => {}
+        }
+    }
+    facts.retain_mut(|f| {
+        let visible = |name: &str| {
+            known.contains(&(f.owner.clone(), name.into()))
+                || known.contains(&("<module>".into(), name.into()))
+        };
+        match f.kind {
+            "injection" => return false,
+            "callback" => {
+                if !visible(&f.name) {
+                    return false;
+                }
+                f.kind = "calls";
+            }
+            "calls" => {
+                if let Some(Some(target)) = injections.get(&(f.owner.clone(), f.detail.clone())) {
+                    if visible(target) {
+                        f.detail.clone_from(target);
+                        f.name.clone_from(target);
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    });
 }
