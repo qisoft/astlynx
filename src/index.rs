@@ -270,7 +270,7 @@ pub fn refresh(
             }
         }
         let bytes = fs::read(&path)?;
-        let id = format!("5:{}:{}", module.key, hash(&bytes));
+        let id = blob_id(module, &bytes);
         let summary = if let Some(s) = c
             .query_row("SELECT summary FROM blobs WHERE id=?", [&id], |row| {
                 row.get::<_, String>(0)
@@ -290,40 +290,7 @@ pub fn refresh(
             let facts = module
                 .parse(source)
                 .with_context(|| format!("parsing {rel}"))?;
-            let mut h = blake3::Hasher::new();
-            c.execute("INSERT INTO blobs(id) VALUES(?)", [&id])?;
-            let seq = c.last_insert_rowid();
-            let mut insert = c.prepare_cached("INSERT INTO facts VALUES(?,?,?,?,?,?,?)")?;
-            for f in facts {
-                if matches!(
-                    f.kind,
-                    "definitions"
-                        | "calls"
-                        | "effect"
-                        | "model"
-                        | "diagnostics"
-                        | "imports"
-                        | "imported"
-                        | "reexport"
-                        | "package"
-                        | "default_import"
-                        | "coverage"
-                ) {
-                    h.update(format!("{f:?}").as_bytes());
-                }
-                insert.execute(params![
-                    seq, f.kind, f.name, f.owner, f.line, f.col, f.detail
-                ])?;
-            }
-            let sum = h.finalize().to_hex().to_string();
-            let mut sha = Sha1::new();
-            sha.update(format!("blob {}\0", bytes.len()));
-            sha.update(&bytes);
-            let oid = format!("{:x}", sha.finalize());
-            c.execute(
-                "UPDATE blobs SET summary=?,oid=? WHERE seq=?",
-                params![sum, oid, seq],
-            )?;
+            let sum = store_blob(c, &id, &bytes, facts)?;
             parsed += 1;
             sum
         };
@@ -457,4 +424,51 @@ pub fn refresh(
     Ok(
         json!({"files":snapshot.len(),"parsed":parsed,"reused":reused,"removed":previous.len(),"skipped":skipped,"base":base,"delta":delta,"blobs_global":count,"generation":generation}),
     )
+}
+
+pub(crate) fn blob_id(module: &languages::Language, bytes: &[u8]) -> String {
+    format!("5:{}:{}", module.key, hash(bytes))
+}
+
+pub(crate) fn store_blob(
+    c: &Connection,
+    id: &str,
+    bytes: &[u8],
+    facts: Vec<parser::Fact>,
+) -> Result<String> {
+    let mut h = blake3::Hasher::new();
+    c.execute("INSERT INTO blobs(id) VALUES(?)", [id])?;
+    let seq = c.last_insert_rowid();
+    let mut insert = c.prepare_cached("INSERT INTO facts VALUES(?,?,?,?,?,?,?)")?;
+    for f in facts {
+        if matches!(
+            f.kind,
+            "definitions"
+                | "calls"
+                | "effect"
+                | "model"
+                | "diagnostics"
+                | "imports"
+                | "imported"
+                | "reexport"
+                | "package"
+                | "default_import"
+                | "coverage"
+        ) {
+            h.update(format!("{f:?}").as_bytes());
+        }
+        insert.execute(params![
+            seq, f.kind, f.name, f.owner, f.line, f.col, f.detail
+        ])?;
+    }
+    let sum = h.finalize().to_hex().to_string();
+    let mut sha = Sha1::new();
+    sha.update(format!("blob {}\0", bytes.len()));
+    sha.update(bytes);
+    let oid = format!("{:x}", sha.finalize());
+    c.execute(
+        "UPDATE blobs SET summary=?,oid=? WHERE seq=?",
+        params![sum, oid, seq],
+    )?;
+    Ok(sum)
 }
