@@ -18,7 +18,7 @@ use std::{
     thread,
     time::Duration,
 };
-const OPS:&str="languages index status verify clean compact doctor symbols definitions references types implementations imports callers callees impact diagnostics effects purity determinism idempotence transactions invariants dependency lsp rename apply";
+const OPS:&str="languages index status verify clean compact doctor symbols definitions references types implementations imports callers callees impact diagnostics path explain effects purity determinism idempotence transactions invariants dependency lsp rename apply";
 fn home() -> Result<PathBuf> {
     let p =
         if let Some(path) = env::var_os("ASTLYNX_HOME").or_else(|| env::var_os("SEMLEDGER_HOME")) {
@@ -176,7 +176,7 @@ fn mcp(home: &Path) -> Result<()> {
             }
             "ping" => json!({}),
             "tools/list" => {
-                json!({"tools":[{"name":"astlynx","description":"Local code queries. Always supply absolute root. Compact rewrites the shared database for all roots. Optional file selects a definition for definitions, effects and property queries. Use name for symbol queries. Dependency: module, exported name, optional importer file and require flag. LSP: file, method, 1-based line and UTF-16 column. Rename returns preview only. Apply writes files using approved token.","inputSchema":{"type":"object","required":["root","op"],"properties":{"root":{"type":"string"},"op":{"type":"string","enum":OPS.split_whitespace().collect::<Vec<_>>()},"file":{"type":"string"},"module":{"type":"string"},"require":{"type":"boolean"},"method":{"type":"string"},"provider":{"type":"string"},"name":{"type":"string"},"new_name":{"type":"string"},"token":{"type":"string"},"line":{"type":"integer"},"column":{"type":"integer"},"limit":{"type":"integer"}}}}]})
+                json!({"tools":[{"name":"astlynx","description":"Local code queries. Always supply absolute root. Compact rewrites the shared database for all roots. Optional file selects a definition for definitions, effects and property queries. Use name for symbol queries. Path takes source name and either target or to_effect. Path and explain accept file for source scope and format text for readable output. Dependency: module, exported name, optional importer file and require flag. LSP: file, method, 1-based line and UTF-16 column. Rename returns preview only. Apply writes files using approved token.","inputSchema":{"type":"object","required":["root","op"],"properties":{"root":{"type":"string"},"op":{"type":"string","enum":OPS.split_whitespace().collect::<Vec<_>>()},"file":{"type":"string"},"module":{"type":"string"},"require":{"type":"boolean"},"method":{"type":"string"},"provider":{"type":"string"},"name":{"type":"string"},"target":{"type":"string"},"to_effect":{"type":"string"},"format":{"type":"string","enum":["json","text"]},"new_name":{"type":"string"},"token":{"type":"string"},"line":{"type":"integer"},"column":{"type":"integer"},"limit":{"type":"integer"}}}}]})
             }
             "tools/call" if req["params"]["name"] == "astlynx" => {
                 let args = &req["params"]["arguments"];
@@ -184,6 +184,12 @@ fn mcp(home: &Path) -> Result<()> {
                     (true, "invalid operation".into())
                 } else {
                     match call(home, args.clone()) {
+                        Ok(v)
+                            if matches!(args["op"].as_str(), Some("path" | "explain"))
+                                && args["format"] == "text" =>
+                        {
+                            (false, render_trace(&v))
+                        }
                         Ok(v) => (false, v.to_string()),
                         Err(e) => (true, e.to_string()),
                     }
@@ -208,7 +214,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if matches!(op.as_str(), "" | "--help" | "help" | "-h") {
-        println!("astlynx --version\nastlynx OP ROOT [NAME] [--json] [--limit N]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nastlynx model list | check SOURCE | install SOURCE | remove ID\nService: serve | stop | mcp");
+        println!("astlynx --version\nastlynx OP ROOT [NAME] [--json] [--limit N]\nastlynx path ROOT SOURCE (TARGET | --to-effect KIND) [--from FILE]\nastlynx explain ROOT SYMBOL [--from FILE]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nastlynx model list | check SOURCE | install SOURCE | remove ID\nService: serve | stop | mcp");
         return Ok(());
     }
     let dir = home()?;
@@ -243,7 +249,14 @@ fn main() -> Result<()> {
     while let Some(a) = args.next() {
         match a.as_str() {
             "--json" => as_json = true,
-            "--from" => q["file"] = json!(args.next().context("importer path")?),
+            "--from" => q["file"] = json!(args.next().context("source or importer path")?),
+            "--to-effect" => {
+                ensure!(
+                    op == "path" && q.get("to_effect").is_none(),
+                    "expected one --to-effect on path"
+                );
+                q["to_effect"] = json!(args.next().context("effect kind required")?);
+            }
             "--require" => q["require"] = json!(true),
             "--limit" => q["limit"] = json!(args.next().context("limit")?.parse::<u64>()?),
             "--provider" => q["provider"] = json!(args.next().context("command")?),
@@ -251,6 +264,17 @@ fn main() -> Result<()> {
         }
     }
     match op.as_str() {
+        "path" | "explain" => {
+            let symbol_target = op == "path" && q.get("to_effect").is_none();
+            ensure!(
+                values.len() == if symbol_target { 2 } else { 1 },
+                "expected path SOURCE (TARGET | --to-effect KIND) or explain SYMBOL"
+            );
+            q["name"] = json!(values[0]);
+            if symbol_target {
+                q["target"] = json!(values[1]);
+            }
+        }
         "dependency" => {
             ensure!(values.len() == 2, "expected MODULE NAME");
             q["module"] = json!(values[0]);
@@ -272,6 +296,10 @@ fn main() -> Result<()> {
     let display_limit = q["limit"].as_u64().unwrap_or(8) as usize;
     let v = call(&dir, q)?;
     if !as_json {
+        if matches!(op.as_str(), "path" | "explain") {
+            println!("{}", render_trace(&v));
+            return Ok(());
+        }
         if let Some(rows) = v["items"].as_array() {
             println!("inferred · syntax candidates");
             for r in rows {
@@ -389,4 +417,87 @@ fn main() -> Result<()> {
     }
     println!("{v}");
     Ok(())
+}
+
+fn render_trace(v: &Value) -> String {
+    fn field<'a>(v: &'a Value, key: &str) -> &'a str {
+        v[key].as_str().unwrap_or("?")
+    }
+    fn location(v: &Value) -> String {
+        format!("{}:{}:{}", field(v, "path"), v["line"], v["column"])
+    }
+    fn step(s: &Value) -> String {
+        let mut line = format!("{} {}", location(s), field(s, "via"));
+        if let Some(d) = s.get("definition") {
+            line.push_str(&format!(" -> {} {}", field(d, "name"), location(d)));
+        }
+        line
+    }
+    let mut lines = vec![field(v, "name").to_owned()];
+    if !v["source"].is_null() {
+        lines[0].push_str(&format!(" {}", location(&v["source"])));
+    }
+    if v["source"].is_null() {
+        lines.push("Unresolved source. Check definitions and select a file with --from.".into());
+    }
+    if let Some(goal) = v.get("target").or_else(|| v.get("to_effect")) {
+        let status = if v["status"] == "found" {
+            "inferred path"
+        } else {
+            "no known path"
+        };
+        lines.push(format!("{status} to {}", goal.as_str().unwrap_or("?")));
+    }
+    if v["callees"].as_array().is_some_and(|rows| !rows.is_empty()) {
+        lines.push("Inferred direct callees".into());
+    }
+    for key in ["chain", "callees"] {
+        for s in v[key].as_array().into_iter().flatten() {
+            lines.push(format!("  {}", step(s)));
+        }
+    }
+    for event in v
+        .get("effect")
+        .into_iter()
+        .chain(v["effects"].as_array().into_iter().flatten())
+        .chain(v["boundaries"].as_array().into_iter().flatten())
+    {
+        let mut line = format!(
+            "{} {} ({})",
+            field(event, "evidence"),
+            field(event, "kind"),
+            field(event, "reason")
+        );
+        if let Some(site) = event.get("site").filter(|s| !s.is_null()) {
+            line.push_str(&format!(" {}", location(site)));
+        }
+        for s in event["chain"].as_array().into_iter().flatten() {
+            line.push_str(&format!(" -> {}", step(s)));
+        }
+        lines.push(line);
+    }
+    for (property, item) in v["properties"].as_object().into_iter().flatten() {
+        if let Some(risk) = item["risk"].as_str() {
+            let conflict = if item["possible_conflict"] == true {
+                " · possible contract conflict"
+            } else {
+                ""
+            };
+            lines.push(format!("{property} · {risk}{conflict}"));
+        }
+    }
+    if v["incomplete"] == true {
+        lines.push("Incomplete analysis".into());
+    }
+    if v["truncated"] == true {
+        lines.push("Traversal truncated".into());
+    }
+    if v["output_limited"] == true {
+        lines.push("Output limited. Increase --limit for more evidence.".into());
+    }
+    if let Some(skipped) = v.get("skipped") {
+        lines.push(format!("Skipped {skipped}"));
+    }
+    lines.push(field(v, "scope").to_owned());
+    lines.join("\n")
 }
