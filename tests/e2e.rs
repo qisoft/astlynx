@@ -981,3 +981,6 @@ fn provider_only_package_needs_no_parser_or_compiled_language_id() {
         .status
         .success());
 }
+
+#[path = "cases/monorepo.rs"]
+mod monorepo;

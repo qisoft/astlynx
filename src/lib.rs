@@ -105,8 +105,8 @@ impl Ledger {
             tx.commit()?;
             return Ok(json!({"cleaned":r}));
         }
-        let status = if op == "dependency" {
-            json!({"skipped":[]})
+        let (status, paths) = if op == "dependency" {
+            (json!({"skipped":[]}), bindings::Paths::default())
         } else {
             index::refresh(&self.scans, &tx, &root, &modules, op)?
         };
@@ -119,7 +119,7 @@ impl Ledger {
                 if v.get("result").is_some() {
                     let tx =
                         c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                    let fresh = index::refresh(&self.scans, &tx, &root, &modules, "verify")?;
+                    let (fresh, _) = index::refresh(&self.scans, &tx, &root, &modules, "verify")?;
                     ensure!(
                         fresh["generation"] == status["generation"],
                         "workspace changed during preview"
@@ -147,7 +147,7 @@ impl Ledger {
                 );
                 let graph = graph::Graph {
                     modules: &modules,
-                    paths: bindings::Paths::load(r),
+                    paths,
                     c: &tx,
                     root: r,
                     config: {
