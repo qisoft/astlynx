@@ -37,6 +37,8 @@ def bump(version, message):
     if subject.startswith("Merge pull request #") and body.strip():
         subject = body.strip().splitlines()[0]
     header = re.match(r"([\w-]+)(?:\([^)]+\))?(!)?:\s", subject)
+    if header and header[1] == "docs":
+        return version
     if (header and header[2]) or re.search(r"^BREAKING[ -]CHANGE:\s", body, re.M):
         return f"{major + 1}.0.0"
     if header and header[1] == "feat":

@@ -3,6 +3,8 @@
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -41,6 +43,19 @@ class ReleaseTests(unittest.TestCase):
         version.git("commit", "--allow-empty", "-qm", "feat(cli)!: replace command")
         self.assertEqual(version.planned(target), version.bump(target, "fix!: break"))
 
+    def test_docs_only_and_mixed_pushes(self):
+        start = version.current()
+        version.git("commit", "--allow-empty", "-qm", f"chore(release): v{start}",
+                    "--author=github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>")
+        for subject in ("docs: add README", "docs(cli): correct example"):
+            version.git("commit", "--allow-empty", "-qm", subject)
+        result = subprocess.check_output([sys.executable, "scripts/version.py", "apply"], text=True)
+        self.assertEqual(result.strip(), start)
+        self.assertEqual(version.git("status", "--porcelain"), "")
+        for subject in ("fix: handle timeout", "docs: update README"):
+            version.git("commit", "--allow-empty", "-qm", subject)
+        self.assertEqual(version.planned(start), version.bump(start, "fix: handle timeout"))
+
     def test_merge_counts_once(self):
         start = version.current()
         version.git("switch", "-qc", "feature")
@@ -51,7 +66,13 @@ class ReleaseTests(unittest.TestCase):
 
     def test_conventions(self):
         for message, expected in [
-            ("docs: fix example", "1.2.4"),
+            ("docs: fix example", "1.2.3"),
+            ("docs(cli): add examples", "1.2.3"),
+            ("docs!: rewrite guide", "1.2.3"),
+            ("docs: describe changes\n\nBREAKING CHANGE: old syntax", "1.2.3"),
+            ("Merge pull request #3\n\ndocs(api): update guide", "1.2.3"),
+            ("fix: correct docs: link", "1.2.4"),
+            ("docsify: update renderer", "1.2.4"),
             ("fix(cli): handle missing home", "1.2.4"),
             ("feat(api): extend protocol", "1.3.0"),
             ("feat!: remove option", "2.0.0"),
