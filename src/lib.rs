@@ -174,6 +174,9 @@ impl Ledger {
         };
         tx.commit()?;
         let mut result = result;
+        if q["verify_lsp"] == true && matches!(op, "callers" | "callees" | "impact") {
+            graph::verify_call(&self.home, &root, &modules, q, &mut result);
+        }
         if status["skipped"] != json!([]) {
             result["skipped"] = status["skipped"].clone();
         }

@@ -1,6 +1,9 @@
 use crate::*;
+pub(crate) mod edges;
+mod verify;
 use rusqlite::{params, Connection};
 use std::collections::{BTreeSet, VecDeque};
+pub(crate) use verify::verify_call;
 
 pub struct Graph<'a> {
     pub modules: &'a [languages::Language],
@@ -150,16 +153,6 @@ impl Graph<'_> {
         })
     }
 
-    fn callers(&self, name: &str, limit: usize) -> Result<Vec<Value>> {
-        let mut rows = self.rows("calls", name, None, limit)?;
-        for site in self.rows("imported", name, None, limit)? {
-            if self.local_import(&site, &self.module(&site)?)?.is_some() {
-                rows.push(site);
-            }
-        }
-        Ok(rows)
-    }
-
     pub fn query(&self, op: &str, name: &str, limit: usize, file: &str) -> Result<Value> {
         let file = if file.is_empty() {
             None
@@ -168,6 +161,9 @@ impl Graph<'_> {
                 matches!(
                     op,
                     "definitions"
+                        | "callers"
+                        | "impact"
+                        | "callees"
                         | "effects"
                         | "purity"
                         | "determinism"
@@ -188,7 +184,7 @@ impl Graph<'_> {
                     .to_owned(),
             )
         };
-        let mut rows = vec![];
+        let mut rows;
         match op {
             "symbols" | "definitions" | "references" | "imports" | "types" | "implementations"
             | "diagnostics" => {
@@ -202,37 +198,8 @@ impl Graph<'_> {
                     limit + 1,
                 )?;
             }
-            "callers" => rows = self.callers(name, limit + 1)?,
-            "callees" => {
-                for d in self.rows("definitions", name, None, limit + 1)? {
-                    for kind in ["calls", "imported"] {
-                        rows.extend(self.rows(
-                            kind,
-                            "",
-                            Some((strv(&d, "path"), &key(&d))),
-                            limit + 1,
-                        )?);
-                    }
-                    if rows.len() > limit {
-                        break;
-                    }
-                }
-            }
-            "impact" => {
-                let mut queue = VecDeque::from([name.to_string()]);
-                let mut seen = BTreeSet::new();
-                while let Some(n) = queue.pop_front() {
-                    if !seen.insert(n.clone()) {
-                        continue;
-                    }
-                    for row in self.callers(&n, limit + 1)? {
-                        queue.push_back(strv(&row, "owner").split('@').next().unwrap().into());
-                        rows.push(row);
-                    }
-                    if rows.len() > limit {
-                        break;
-                    }
-                }
+            "callers" | "impact" | "callees" => {
+                return edges::Edges::new(self).query(op, name, file.as_deref(), limit);
             }
             "effects" | "purity" | "determinism" | "idempotence" | "transactions"
             | "invariants" => return self.effects(name, None, file),

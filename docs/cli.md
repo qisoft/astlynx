@@ -27,7 +27,7 @@ The trace links handle on line 3 to submit on line 2 and persist on line 1. The 
 |---|---|
 | `symbols ROOT [NAME]`, `definitions ROOT NAME`, `references ROOT NAME` | Declaration and identifier candidates |
 | `imports ROOT`, `types ROOT [NAME]`, `implementations ROOT [NAME]` | Import statements, explicit annotations and inheritance candidates |
-| `callers ROOT NAME`, `callees ROOT NAME`, `impact ROOT NAME` | Incoming, outgoing and transitive incoming call sites |
+| `callers ROOT NAME`, `callees ROOT NAME`, `impact ROOT NAME` | Incoming, outgoing and transitive incoming call sites. Each accepts `--from FILE` and `--verify-lsp` |
 | `diagnostics ROOT` | Syntax diagnostics and separate partial-extraction locations |
 | `dependency ROOT MODULE NAME [--from FILE] [--require]` | Trace an installed JS/TS export and its calls without scanning the project |
 | `effects ROOT NAME [--from FILE]` | Direct and reachable sites with evidence and bounds |
@@ -51,6 +51,24 @@ astlynx effects "$root" randomChance --from src/vs/base/common/numbers.ts --json
 ```
 
 Local JS/TS imports can resolve a runtime `.js` specifier to a TypeScript file. Competing source files or multiple declarations in the selected file can still leave an unknown result. A file scope selects the starting definition. It does not confine transitive calls to that file.
+
+## Reading call edges
+
+```sh
+astlynx callers "$root" execute --from src/lib.rs --limit 5
+astlynx callees "$root" execute --from src/lib.rs --json
+astlynx impact "$root" refresh --from src/index.rs --limit 15
+```
+
+Each call site has a `match` label. Stronger syntax matches come first and include a `target` declaration with its path, owner and position. Only three labels drive transitive impact.
+
+- `import` follows a resolved local import.
+- `local` selects a unique same-file declaration for an unqualified call.
+- `receiver` matches a containing class, an explicit type, a Rust impl receiver or a module qualifier.
+
+A bare call with one eligible declaration elsewhere in the language family is marked `unique`. Other spelling candidates use `name`. Both remain visible for direct searches and stop traversal. With no indexed definition and no file scope, spelling searches cover all families. Callees also show `unresolved-import` sites. Dynamic dispatch, shadowing and inferred variable types can leave calls ambiguous. The graph inspects up to 4,096 facts per lookup and 32,768 per query, setting `truncated` if a scan or output limit cuts results short.
+
+Use `--verify-lsp` (MCP `"verify_lsp":true`) to request a definition for the first `name` candidate on the returned page. Optional `--provider` selects a configured server. The site's `verification` contains the provider result with zero-based UTF-16 ranges or an availability report. This runs after traversal and leaves the syntax ranking unchanged. By default these queries start no language server.
 
 ## Storage and upgrades
 

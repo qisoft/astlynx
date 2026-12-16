@@ -176,7 +176,7 @@ fn mcp(home: &Path) -> Result<()> {
             }
             "ping" => json!({}),
             "tools/list" => {
-                json!({"tools":[{"name":"astlynx","description":"Local code queries. Always supply absolute root. Compact rewrites the shared database for all roots. Optional file selects a definition for definitions, effects and property queries. Use name for symbol queries. Dependency: module, exported name, optional importer file and require flag. LSP: file, method, 1-based line and UTF-16 column. Rename returns preview only. Apply writes files using approved token.","inputSchema":{"type":"object","required":["root","op"],"properties":{"root":{"type":"string"},"op":{"type":"string","enum":OPS.split_whitespace().collect::<Vec<_>>()},"file":{"type":"string"},"module":{"type":"string"},"require":{"type":"boolean"},"method":{"type":"string"},"provider":{"type":"string"},"name":{"type":"string"},"new_name":{"type":"string"},"token":{"type":"string"},"line":{"type":"integer"},"column":{"type":"integer"},"limit":{"type":"integer"}}}}]})
+                json!({"tools":[{"name":"astlynx","description":"Local code queries. Always supply absolute root. Compact rewrites the shared database for all roots. Optional file selects a definition for definitions, callers, callees, impact, effects and property queries. Set verify_lsp to check the first ambiguous call. Use name for symbol queries. Dependency: module, exported name, optional importer file and require flag. LSP: file, method, 1-based line and UTF-16 column. Rename returns preview only. Apply writes files using approved token.","inputSchema":{"type":"object","required":["root","op"],"properties":{"root":{"type":"string"},"op":{"type":"string","enum":OPS.split_whitespace().collect::<Vec<_>>()},"file":{"type":"string"},"module":{"type":"string"},"require":{"type":"boolean"},"verify_lsp":{"type":"boolean"},"method":{"type":"string"},"provider":{"type":"string"},"name":{"type":"string"},"new_name":{"type":"string"},"token":{"type":"string"},"line":{"type":"integer"},"column":{"type":"integer"},"limit":{"type":"integer"}}}}]})
             }
             "tools/call" if req["params"]["name"] == "astlynx" => {
                 let args = &req["params"]["arguments"];
@@ -208,7 +208,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if matches!(op.as_str(), "" | "--help" | "help" | "-h") {
-        println!("astlynx --version\nastlynx OP ROOT [NAME] [--json] [--limit N]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nService: serve | stop | mcp");
+        println!("astlynx --version\nastlynx OP ROOT [NAME] [--json] [--limit N]\nastlynx callers|callees|impact ROOT NAME [--from FILE] [--verify-lsp]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nService: serve | stop | mcp");
         return Ok(());
     }
     let dir = home()?;
@@ -238,7 +238,8 @@ fn main() -> Result<()> {
     while let Some(a) = args.next() {
         match a.as_str() {
             "--json" => as_json = true,
-            "--from" => q["file"] = json!(args.next().context("importer path")?),
+            "--from" => q["file"] = json!(args.next().context("source path")?),
+            "--verify-lsp" => q["verify_lsp"] = json!(true),
             "--require" => q["require"] = json!(true),
             "--limit" => q["limit"] = json!(args.next().context("limit")?.parse::<u64>()?),
             "--provider" => q["provider"] = json!(args.next().context("command")?),
@@ -270,6 +271,9 @@ fn main() -> Result<()> {
         if let Some(rows) = v["items"].as_array() {
             println!("inferred · syntax candidates");
             for r in rows {
+                if let Some(reason) = r["match"].as_str() {
+                    print!("[{reason}] ");
+                }
                 println!(
                     "{}:{}:{} {} {} {}",
                     r["path"].as_str().unwrap(),
@@ -278,7 +282,10 @@ fn main() -> Result<()> {
                     r["name"].as_str().unwrap(),
                     r["owner"].as_str().unwrap(),
                     r["detail"].as_str().unwrap()
-                )
+                );
+                if let Some(check) = r.get("verification") {
+                    println!("  LSP {check}");
+                }
             }
             if let Some(partial) = v["partial_extraction"].as_array().filter(|v| !v.is_empty()) {
                 println!(
