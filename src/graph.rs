@@ -14,7 +14,7 @@ impl Graph<'_> {
         languages::for_path(self.modules, path).map(|m| m.family())
     }
 
-    fn rows(
+    pub(crate) fn rows(
         &self,
         kind: &str,
         name: &str,
@@ -267,7 +267,7 @@ impl Graph<'_> {
             }
             "path" | "explain" => return self.trace(q, file, limit),
             "effects" | "purity" | "determinism" | "idempotence" | "transactions"
-            | "invariants" => return self.effects(name, None, file, None),
+            | "invariants" => return self.effects(name, None, file, false, None),
             _ => bail!("unsupported operation {op}"),
         }
         let truncated = rows.len() > limit;
@@ -286,13 +286,14 @@ impl Graph<'_> {
             !strv(q, "module").is_empty() && !strv(q, "name").is_empty(),
             "module and export name required"
         );
-        self.effects(strv(q, "name"), Some(q), None, None)
+        self.effects(strv(q, "name"), Some(q), None, false, None)
     }
     pub(crate) fn effects(
         &self,
         name: &str,
         request: Option<&Value>,
         file: Option<String>,
+        project_only: bool,
         mut trace: Option<&mut path::Trace>,
     ) -> Result<Value> {
         let mut libraries = packages::Libraries::new(
@@ -337,7 +338,12 @@ impl Graph<'_> {
                 break;
             }
             deps.insert(symbol.clone());
-            let defs = self.rows("definitions", &symbol, bound.as_deref().map(|p| (p, "")), 2)?;
+            let module = project_only && symbol == "<module>" && chain.is_empty();
+            let defs = if module {
+                vec![json!({"path":bound,"name":symbol})]
+            } else {
+                self.rows("definitions", &symbol, bound.as_deref().map(|p| (p, "")), 2)?
+            };
             if defs.len() != 1 {
                 events.push(json!({"chain":chain,"kind":"unresolved","evidence":"unknown","reason":if defs.is_empty(){"missing definition or external dependency"}else{"ambiguous definitions"},"target":symbol}));
                 continue;
@@ -355,7 +361,7 @@ impl Graph<'_> {
             if let Some(trace) = trace.as_deref_mut() {
                 trace.visit(d, &mut chain);
             }
-            let id = key(d);
+            let id = if module { symbol.clone() } else { key(d) };
             let scope = Some((strv(d, "path"), id.as_str()));
             let contract = &self.config["contracts"][&symbol];
             if let Some(items) = contract["effects"].as_array() {
@@ -415,8 +421,9 @@ impl Graph<'_> {
                         destination = self.local_import(&site, &module)?;
                         if destination.is_none() {
                             let file = strv(d, "path");
-                            if languages::for_path(self.modules, file)
-                                .is_none_or(|m| m.package.meta.resolver != "node")
+                            if project_only
+                                || languages::for_path(self.modules, file)
+                                    .is_none_or(|m| m.package.meta.resolver != "node")
                             {
                                 events.push(json!({"kind":"unresolved","chain":path,"evidence":"unknown","reason":"unresolved language import"}));
                                 continue;
@@ -597,7 +604,7 @@ impl Graph<'_> {
         Ok(result)
     }
 }
-fn key(d: &Value) -> String {
+pub(crate) fn key(d: &Value) -> String {
     format!("{}@{}:{}", strv(d, "name"), d["line"], d["column"])
 }
 pub(crate) fn model(expr: &str) -> Option<&'static str> {
