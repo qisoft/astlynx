@@ -981,3 +981,200 @@ fn provider_only_package_needs_no_parser_or_compiled_language_id() {
         .status
         .success());
 }
+
+fn path(s: &Sandbox, args: &[&str]) -> Value {
+    let mut query = vec!["path", s.root.to_str().unwrap(), "--json"];
+    query.extend_from_slice(args);
+    manage(s, &query)
+}
+
+#[test]
+fn paths_reuse_bindings_and_keep_effect_memo_separate() {
+    let s = Sandbox::new();
+    s.write("app.ts", "import {save as persist} from './db';\nfunction run(){submit(); leaf()}\nfunction submit(){persist()}\nfunction leaf(){}");
+    s.write("db.ts", "export function save(){db.insert(1)}");
+    s.write("other.ts", "export function save(){fetch('/api')}");
+    assert_eq!(kinds(&s.get("effects", "run")), ["db.write"]);
+    let leaf = path(&s, &["run", "leaf"]);
+    assert_eq!(leaf["chain"][0]["definition"]["line"], 4);
+    assert_eq!(path(&s, &["run", "run"])["chain"], json!([]));
+    let save = path(&s, &["run", "save"]);
+    assert_eq!(save["source"]["line"], 2);
+    assert_eq!(save["chain"][0]["definition"]["name"], "submit");
+    assert_eq!(save["chain"][1]["via"], "persist");
+    assert_eq!(save["chain"][1]["definition"]["path"], "db.ts");
+    assert_eq!(save["incomplete"], false);
+    let write = path(&s, &["run", "--to-effect", "db.write"]);
+    assert_eq!(write["status"], "found");
+    assert_eq!(write["effect"]["site"]["via"], "db.insert");
+    assert_eq!(write["effect"]["evidence"], "inferred");
+    assert_eq!(write["chain"][2]["path"], "db.ts");
+    let miss = path(&s, &["run", "--to-effect", "network"]);
+    assert_eq!(miss["status"], "no_known_path");
+    assert_eq!(miss["evidence"], "unknown");
+    let report = s.get("explain", "run");
+    assert_eq!(report["callees"].as_array().unwrap().len(), 2);
+    assert_eq!(kinds(&report), ["db.write"]);
+    assert_eq!(report["properties"]["purity"]["evidence"], "inferred");
+    let cached = s.get("effects", "run");
+    assert_eq!(cached["cached"], true);
+    assert!(cached["effects"][0]["chain"][0].get("definition").is_none());
+    s.write("db.ts", "export function save(){fetch('/api')}");
+    assert_eq!(
+        path(&s, &["run", "--to-effect", "network"])["status"],
+        "found"
+    );
+}
+
+#[test]
+fn paths_report_ambiguity_cycles_unknowns_and_limits() {
+    let s = Sandbox::new();
+    s.write(
+        "a.ts",
+        "function work(){work(); plugin.save(); save(); foreign()}",
+    );
+    s.write(
+        "b.ts",
+        "function work(){save()} function save(){db.update()}",
+    );
+    s.write("c.ts", "function save(){db.insert()}");
+    s.write("other.py", "def foreign():\n    pass\n");
+    let ambiguous = path(&s, &["work", "save"]);
+    assert_eq!(ambiguous["status"], "no_known_path");
+    assert_eq!(
+        ambiguous["boundaries"][0]["reason"],
+        "ambiguous definitions"
+    );
+    assert_eq!(s.get("explain", "work")["status"], "unresolved");
+    let scoped = path(&s, &["work", "save", "--from", "b.ts"]);
+    assert_eq!(scoped["chain"][0]["definition"]["path"], "b.ts");
+    let miss = path(&s, &["work", "save", "--from", "a.ts"]);
+    assert_eq!(miss["status"], "no_known_path");
+    assert_eq!(miss["incomplete"], true);
+    assert_eq!(miss["truncated"], false);
+    for reason in [
+        "recursive spelling",
+        "ambiguous definitions",
+        "cross-language spelling",
+        "qualified, dynamic or external call",
+    ] {
+        assert!(
+            miss["boundaries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["reason"] == reason),
+            "{miss}"
+        );
+    }
+    let limited = path(
+        &s,
+        &[
+            "work",
+            "--from",
+            "a.ts",
+            "--to-effect",
+            "cycle",
+            "--limit",
+            "1",
+        ],
+    );
+    assert_eq!(limited["status"], "no_known_path");
+    assert_eq!(limited["output_limited"], true);
+    assert_eq!(limited["boundaries"].as_array().unwrap().len(), 1);
+    s.write(
+        "deep.ts",
+        &(0..40)
+            .map(|i| format!("function f{i}(){{f{}()}}\n", i + 1))
+            .collect::<String>(),
+    );
+    let deep = path(&s, &["f0", "f36"]);
+    assert_eq!(deep["status"], "no_known_path");
+    assert_eq!(deep["truncated"], true);
+    assert_eq!(deep["incomplete"], true);
+}
+
+#[test]
+fn trace_cli_and_mcp_formats_and_validation() {
+    let s = Sandbox::new();
+    s.write(
+        "a.ts",
+        "function start(){end()} function end(){db.insert(1)}",
+    );
+    s.write("b.ts", "function start(){}");
+    let cli = |args: &[&str]| {
+        s.cmd()
+            .arg("path")
+            .arg(&s.root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let text = String::from_utf8(cli(&["start", "end", "--from", "a.ts"]).stdout).unwrap();
+    assert!(text.contains("inferred path to end") && text.contains("end a.ts:1:"));
+    assert!(!cli(&["start", "end", "--to-effect", "db.write"])
+        .status
+        .success());
+    assert!(!cli(&["start"]).status.success());
+    let mut child = s
+        .cmd()
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for mut args in [
+        json!({"op":"path","to_effect":"db.write"}),
+        json!({"op":"path","target":"end","format":"text"}),
+        json!({"op":"explain"}),
+        json!({"op":"path","target":"end","to_effect":"db.write"}),
+    ] {
+        args["root"] = json!(s.root);
+        args["name"] = json!("start");
+        args["file"] = json!("a.ts");
+        writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"astlynx","arguments":args}})).unwrap();
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let results: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["result"].take())
+        .collect();
+    let content = |i: usize| results[i]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(content(0)).unwrap()["effect"]["kind"],
+        "db.write"
+    );
+    assert_eq!(content(1), text.trim_end());
+    assert_eq!(
+        serde_json::from_str::<Value>(content(2)).unwrap()["source"]["path"],
+        "a.ts"
+    );
+    assert_eq!(results[3]["isError"], true);
+}
+
+#[test]
+fn effect_paths_include_contracts_package_sites_and_skipped_files() {
+    let s = Sandbox::new();
+    package(&s.root, "1", "export function run(){fetch('/api')}");
+    s.write(
+        "app.ts",
+        "import {work} from '@demo/util'; function app(){work()}",
+    );
+    s.write(
+        ".astlynx.json",
+        r#"{"contracts":{"app":{"effects":["db.write"]}}}"#,
+    );
+    let contract = path(&s, &["app", "--to-effect", "db.write"]);
+    assert_eq!(contract["effect"]["evidence"], "declared");
+    assert_eq!(contract["effect"]["site"]["path"], "app.ts");
+    assert_eq!(contract["chain"], json!([]));
+    fs::write(s.root.join("skipped.ts"), [0xff]).unwrap();
+    let network = path(&s, &["app", "--to-effect", "network"]);
+    assert_eq!(network["effect"]["site"]["package"], "@demo/util");
+    assert_eq!(network["effect"]["site"]["via"], "fetch");
+    assert_eq!(network["incomplete"], true);
+    assert_eq!(network["skipped"], json!(["skipped.ts"]));
+}
