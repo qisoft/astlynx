@@ -160,7 +160,10 @@ impl Graph<'_> {
         Ok(rows)
     }
 
-    pub fn query(&self, op: &str, name: &str, limit: usize, file: &str) -> Result<Value> {
+    pub fn query(&self, q: &Value, limit: usize) -> Result<Value> {
+        let op = strv(q, "op");
+        let name = strv(q, "name");
+        let file = strv(q, "file");
         let file = if file.is_empty() {
             None
         } else {
@@ -168,6 +171,8 @@ impl Graph<'_> {
                 matches!(
                     op,
                     "definitions"
+                        | "path"
+                        | "explain"
                         | "effects"
                         | "purity"
                         | "determinism"
@@ -234,8 +239,9 @@ impl Graph<'_> {
                     }
                 }
             }
+            "path" | "explain" => return self.trace(q, file, limit),
             "effects" | "purity" | "determinism" | "idempotence" | "transactions"
-            | "invariants" => return self.effects(name, None, file),
+            | "invariants" => return self.effects(name, None, file, None),
             _ => bail!("unsupported operation {op}"),
         }
         let truncated = rows.len() > limit;
@@ -254,9 +260,15 @@ impl Graph<'_> {
             !strv(q, "module").is_empty() && !strv(q, "name").is_empty(),
             "module and export name required"
         );
-        self.effects(strv(q, "name"), Some(q), None)
+        self.effects(strv(q, "name"), Some(q), None, None)
     }
-    fn effects(&self, name: &str, request: Option<&Value>, file: Option<String>) -> Result<Value> {
+    pub(crate) fn effects(
+        &self,
+        name: &str,
+        request: Option<&Value>,
+        file: Option<String>,
+        mut trace: Option<&mut path::Trace>,
+    ) -> Result<Value> {
         let mut libraries = packages::Libraries::new(
             self.modules,
             self.c,
@@ -265,7 +277,7 @@ impl Graph<'_> {
             request.is_some_and(|q| q["require"] == true),
         );
         let p = params![self.root, name];
-        if request.is_none() && file.is_none() {
+        if request.is_none() && file.is_none() && trace.is_none() {
             if let Some(data) = self
                 .c
                 .query_row("SELECT result FROM memo WHERE root=? AND name=?", p, |r| {
@@ -293,7 +305,7 @@ impl Graph<'_> {
                 &mut events,
             );
         }
-        while let Some((symbol, chain, bound)) = queue.pop_front() {
+        while let Some((symbol, mut chain, bound)) = queue.pop_front() {
             if expanded.len() >= 256 || events.len() >= 256 || chain.len() > 32 {
                 truncated = true;
                 break;
@@ -305,14 +317,17 @@ impl Graph<'_> {
                 continue;
             }
             let d = &defs[0];
-            if !expanded.insert((symbol.clone(), strv(d, "path").to_owned())) {
-                continue;
-            }
             if let Some(caller) = chain.last() {
                 if self.family(strv(caller, "path")) != self.family(strv(d, "path")) {
                     events.push(json!({"chain":chain,"kind":"unresolved","evidence":"unknown","reason":"cross-language spelling","target":symbol}));
                     continue;
                 }
+            }
+            if !expanded.insert((symbol.clone(), strv(d, "path").to_owned())) {
+                continue;
+            }
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.visit(d, &mut chain);
             }
             let id = key(d);
             let scope = Some((strv(d, "path"), id.as_str()));
@@ -520,7 +535,7 @@ impl Graph<'_> {
             libraries.attach(&mut result)?;
             return Ok(result);
         }
-        if file.is_some() {
+        if file.is_some() || trace.is_some() {
             return Ok(result);
         }
         self.c
