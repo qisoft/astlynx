@@ -28,6 +28,8 @@ The trace links handle on line 3 to submit on line 2 and persist on line 1. The 
 | `symbols ROOT [NAME]`, `definitions ROOT NAME`, `references ROOT NAME` | Declaration and identifier candidates |
 | `imports ROOT`, `types ROOT [NAME]`, `implementations ROOT [NAME]` | Import statements, explicit annotations and inheritance candidates |
 | `callers ROOT NAME`, `callees ROOT NAME`, `impact ROOT NAME` | Incoming, outgoing and transitive incoming call sites |
+| `diff ROOT [--base REF]`, `review ROOT [--base REF]` | Compare indexed sources to a Git commit. Review adds counts for the reported results |
+| `impact ROOT --changed`, `effects ROOT --changed`, `tests ROOT --changed` | Select callers, symbol deltas or candidate tests. All accept `--base REF` |
 | `path ROOT SOURCE TARGET [--from FILE]` | One inferred path to a project definition |
 | `path ROOT SOURCE --to-effect KIND [--from FILE]` | One chain to matching effect evidence |
 | `explain ROOT SYMBOL [--from FILE]` | Definition, resolved direct project callees, effects and property risks |
@@ -75,6 +77,39 @@ MCP example arguments for the `astlynx` tool
 Property-specific risks rank first, followed by writes, network calls, events and other actionable sites. Shorter paths break ties. Filters affect displayed examples only. The traversal, cache and property assessments still cover the original query. **An empty view cannot establish safety.**
 
 Compact JSON keeps `truncated` for traversal limits. In `summary`, `total` and `unknown` count collected effects before filtering. `omitted` includes the `filtered` subset and all other hidden effects. `unknown_omitted` counts hidden unknowns. Check `skipped`, `partial_libraries`, `libraries_omitted` and `library_calls_omitted` for missing context. Compact library rows omit snippets. A byte budget drops whole rows, prioritizing effects, and sets `summary.budget_truncated`. If even the metadata exceeds the budget, the fallback retains counts, risk names, possible conflicts and the analysis warning. Remove display options for the full JSON.
+
+## Review Git changes
+
+Run these in a Git checkout with the base commit available locally.
+
+```sh
+root=$(git rev-parse --show-toplevel)
+astlynx diff "$root" --base origin/main --json
+astlynx review "$root" --base origin/main
+astlynx impact "$root" --changed --base origin/main
+astlynx effects "$root" --changed --base origin/main
+astlynx tests "$root" --changed --base origin/main
+```
+
+The default base is `HEAD`. Astlynx resolves the supplied revision once and compares that commit directly with files on disk. This includes committed, staged, unstaged and visible untracked changes. A working edit that undoes a staged change cancels it in the report. Git identifies staged moves and Astlynx pairs exact unstaged moves by content. Other moves can appear as a deletion and an addition.
+
+MCP uses the same arguments without CLI flags. Omit `name` and `file` for these queries.
+
+```json
+{"op":"diff","base":"origin/main","root":"/absolute/path/to/checkout"}
+```
+
+```json
+{"op":"tests","changed":true,"base":"origin/main","root":"/absolute/path/to/checkout"}
+```
+
+- `base_commit` identifies the snapshot. `files` lists source paths and previous paths for moves. `symbols` compares declaration text within a file by name, enclosing name and occurrence. Line shifts alone leave a symbol unchanged. Enclosing classes and functions can change along with a nested declaration.
+- Each symbol includes `before` and `after` locations, direct call spellings in `added_calls` and `removed_calls`, and reachable project effect kinds in `added_effects` and `removed_effects`. Repeated sites count separately. The synthetic `<module>` covers top-level call, import and effect facts.
+- `incomplete_effects` lists the sides (`before`, `after`) where a symbol's trace encountered unknowns, cycles or traversal limits. For example, replacing `db.insert()` with an unresolved `provider.save()` removes the detected `db.write` label. The new call may still write to the database.
+- `callers` includes transitive candidates from both graphs, preferring current locations for identical sites. `tests` suggests existing files and callers using test directories, filenames and function names such as `test_save`. Confirm with your test runner. These queries never run tests, install packages, check out revisions or invoke project clean filters.
+- Inspect `unknown`, `skipped` and `truncated` before drawing conclusions. External imports, dynamic calls, parse gaps and ambiguous declarations can hide effects. `--limit` bounds returned sections. Analysis covers up to 256 changed files, 4096 facts per kind per changed file and the usual effect traversal limits. Review counts refer to the displayed results.
+
+The comparison covers regular indexed sources in SHA-1 Git repositories. Git blobs are compared with raw working bytes, so checkout conversions such as CRLF can appear as edits. Configuration alone, unsupported languages and ignored untracked files are outside the source diff. The base graph uses a temporary SQLite savepoint and shares unchanged source facts with the current index.
 
 ## Disambiguate a symbol
 

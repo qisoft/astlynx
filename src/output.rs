@@ -106,19 +106,21 @@ impl View {
         ]
         .iter()
         .any(|k| q.get(k).is_some());
-        if !matches!(
-            op,
-            "effects"
-                | "dependency"
-                | "purity"
-                | "determinism"
-                | "idempotence"
-                | "transactions"
-                | "invariants"
-        ) {
+        if q["changed"] == true
+            || !matches!(
+                op,
+                "effects"
+                    | "dependency"
+                    | "purity"
+                    | "determinism"
+                    | "idempotence"
+                    | "transactions"
+                    | "invariants"
+            )
+        {
             ensure!(
                 !requested,
-                "output filters require an effect, property or dependency query"
+                "output filters require an effect, property or dependency query without --changed"
             );
             return Ok(None);
         }
