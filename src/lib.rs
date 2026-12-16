@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 mod bindings;
+mod changes;
 mod graph;
 mod index;
 pub mod languages;
@@ -79,6 +80,20 @@ impl Ledger {
         );
         let root = root.canonicalize()?;
         let r = root.to_str().context("invalid path")?;
+        let changed = matches!(op, "diff" | "review") || q["changed"] == true;
+        ensure!(
+            changed || q.get("base").is_none(),
+            "base requires diff, review or --changed"
+        );
+        ensure!(op != "tests" || changed, "tests requires --changed");
+        if changed {
+            ensure!(
+                matches!(op, "diff" | "review" | "impact" | "effects" | "tests")
+                    && name.is_empty()
+                    && q.get("file").is_none(),
+                "expected diff, review or impact/effects/tests --changed without a name or file"
+            );
+        }
         let modules = self.languages.snapshot(&self.home, &self.modules)?;
         if op == "languages" {
             return languages::manage(&self.home, "list", "");
@@ -95,7 +110,7 @@ impl Ledger {
         if op == "compact" {
             return index::compact(&c);
         }
-        let tx = if exclusive {
+        let mut tx = if exclusive {
             c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?
         } else {
             c.transaction()?
@@ -105,12 +120,26 @@ impl Ledger {
             tx.commit()?;
             return Ok(json!({"cleaned":r}));
         }
+        let base = changed.then(|| changes::resolve(&root, q)).transpose()?;
         let status = if op == "dependency" {
             json!({"skipped":[]})
         } else {
             index::refresh(&self.scans, &tx, &root, &modules, op)?
         };
         let result = match op {
+            _ if changed => {
+                let mut overlay = tx.savepoint()?;
+                let result = changes::analyze(
+                    &overlay,
+                    &root,
+                    &modules,
+                    q,
+                    base.as_deref().context("missing Git base")?,
+                    &status["skipped"],
+                )?;
+                overlay.rollback()?;
+                result
+            }
             "status" | "index" | "verify" => status.clone(),
             "apply" => rename::apply(&self.home, &root, &status["generation"], strv(q, "token"))?,
             "rename" => {

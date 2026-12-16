@@ -134,6 +134,7 @@ impl Cache {
             let tracked = std::process::Command::new("git")
                 .arg("-C")
                 .arg(root)
+                .args(["-c", "core.fsmonitor=false"])
                 .args(["ls-files", "-z", "--cached", "--", "."])
                 .output()?;
             ensure!(tracked.status.success(), "cannot enumerate tracked paths");

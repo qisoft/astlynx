@@ -18,7 +18,7 @@ use std::{
     thread,
     time::Duration,
 };
-const OPS:&str="languages index status verify clean compact doctor symbols definitions references types implementations imports callers callees impact diagnostics effects purity determinism idempotence transactions invariants dependency lsp rename apply";
+const OPS:&str="languages index status verify clean compact doctor symbols definitions references types implementations imports callers callees impact diff review tests diagnostics effects purity determinism idempotence transactions invariants dependency lsp rename apply";
 fn home() -> Result<PathBuf> {
     let p =
         if let Some(path) = env::var_os("ASTLYNX_HOME").or_else(|| env::var_os("SEMLEDGER_HOME")) {
@@ -176,7 +176,7 @@ fn mcp(home: &Path) -> Result<()> {
             }
             "ping" => json!({}),
             "tools/list" => {
-                json!({"tools":[{"name":"astlynx","description":"Local code queries. Always supply absolute root. Compact rewrites the shared database for all roots. Optional file selects a definition for definitions, effects and property queries. Use name for symbol queries. Dependency: module, exported name, optional importer file and require flag. LSP: file, method, 1-based line and UTF-16 column. Rename returns preview only. Apply writes files using approved token.","inputSchema":{"type":"object","required":["root","op"],"properties":{"root":{"type":"string"},"op":{"type":"string","enum":OPS.split_whitespace().collect::<Vec<_>>()},"file":{"type":"string"},"module":{"type":"string"},"require":{"type":"boolean"},"method":{"type":"string"},"provider":{"type":"string"},"name":{"type":"string"},"new_name":{"type":"string"},"token":{"type":"string"},"line":{"type":"integer"},"column":{"type":"integer"},"limit":{"type":"integer"}}}}]})
+                json!({"tools":[{"name":"astlynx","description":"Local code queries. Always supply absolute root. Compact rewrites the shared database for all roots. Optional file selects a definition for definitions, effects and property queries. Use name for symbol queries. For Git changes use diff or review, or set changed=true on impact, effects or tests. Optional base defaults to HEAD. Dependency: module, exported name, optional importer file and require flag. LSP: file, method, 1-based line and UTF-16 column. Rename returns preview only. Apply writes files using approved token.","inputSchema":{"type":"object","required":["root","op"],"properties":{"root":{"type":"string"},"op":{"type":"string","enum":OPS.split_whitespace().collect::<Vec<_>>()},"base":{"type":"string"},"changed":{"type":"boolean"},"file":{"type":"string"},"module":{"type":"string"},"require":{"type":"boolean"},"method":{"type":"string"},"provider":{"type":"string"},"name":{"type":"string"},"new_name":{"type":"string"},"token":{"type":"string"},"line":{"type":"integer"},"column":{"type":"integer"},"limit":{"type":"integer"}}}}]})
             }
             "tools/call" if req["params"]["name"] == "astlynx" => {
                 let args = &req["params"]["arguments"];
@@ -208,7 +208,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if matches!(op.as_str(), "" | "--help" | "help" | "-h") {
-        println!("astlynx --version\nastlynx OP ROOT [NAME] [--json] [--limit N]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nService: serve | stop | mcp");
+        println!("astlynx --version\nastlynx OP ROOT [NAME] [--json] [--limit N]\nastlynx diff|review ROOT [--base REF]\nastlynx impact|effects|tests ROOT --changed [--base REF]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nService: serve | stop | mcp");
         return Ok(());
     }
     let dir = home()?;
@@ -237,6 +237,8 @@ fn main() -> Result<()> {
     let mut values = vec![];
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--base" => q["base"] = json!(args.next().context("base revision")?),
+            "--changed" => q["changed"] = json!(true),
             "--json" => as_json = true,
             "--from" => q["file"] = json!(args.next().context("importer path")?),
             "--require" => q["require"] = json!(true),
@@ -267,6 +269,10 @@ fn main() -> Result<()> {
     let display_limit = q["limit"].as_u64().unwrap_or(8) as usize;
     let v = call(&dir, q)?;
     if !as_json {
+        if v.get("base_commit").is_some() {
+            print_changes(&v);
+            return Ok(());
+        }
         if let Some(rows) = v["items"].as_array() {
             println!("inferred · syntax candidates");
             for r in rows {
@@ -379,4 +385,73 @@ fn main() -> Result<()> {
     }
     println!("{v}");
     Ok(())
+}
+
+fn print_changes(v: &Value) {
+    println!(
+        "{} against {} · inferred",
+        v["view"].as_str().unwrap(),
+        v["base_commit"].as_str().unwrap()
+    );
+    if let Some(summary) = v.get("summary") {
+        println!(
+            "Symbols {}, with new effects {} · caller sites {} · candidate tests {}",
+            summary["changed_symbols"],
+            summary["symbols_with_new_effects"],
+            summary["caller_sites"],
+            summary["candidate_tests"]
+        );
+    }
+    for file in v["files"].as_array().unwrap() {
+        print!("{} ", file["status"].as_str().unwrap());
+        if let Some(prev) = file["previous_path"].as_str() {
+            print!("{prev:?} -> ");
+        }
+        println!("{}", file["path"]);
+    }
+    for symbol in v["symbols"].as_array().into_iter().flatten() {
+        let site = if symbol["after"].is_null() {
+            &symbol["before"]
+        } else {
+            &symbol["after"]
+        };
+        println!(
+            "{} {} at {}:{}",
+            symbol["status"].as_str().unwrap(),
+            symbol["name"],
+            site["path"],
+            site["line"]
+        );
+        for key in [
+            "added_calls",
+            "removed_calls",
+            "added_effects",
+            "removed_effects",
+        ] {
+            if symbol[key].as_array().is_some_and(|a| !a.is_empty()) {
+                println!("  {key} {}", symbol[key]);
+            }
+        }
+    }
+    for hit in v["callers"].as_array().into_iter().flatten() {
+        let site = &hit["site"];
+        println!(
+            "caller ({}) {}:{} {} -> {}",
+            hit["side"].as_str().unwrap(),
+            site["path"],
+            site["line"],
+            site["owner"],
+            site["detail"]
+        );
+    }
+    for test in v["tests"].as_array().into_iter().flatten() {
+        println!("candidate test {} {}", test["path"], test["owner"]);
+    }
+    for reason in v["unknown"].as_array().unwrap() {
+        println!("unknown {reason}");
+    }
+    if v["truncated"] == true {
+        println!("... truncated");
+    }
+    println!("{}", v["scope"].as_str().unwrap());
 }

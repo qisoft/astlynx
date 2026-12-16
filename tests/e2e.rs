@@ -981,3 +981,223 @@ fn provider_only_package_needs_no_parser_or_compiled_language_id() {
         .status
         .success());
 }
+
+impl Sandbox {
+    fn git(&self, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(&self.root)
+            .args([
+                "-c",
+                "user.name=Sample",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    fn commit(&self) {
+        self.git(&["add", "."]);
+        self.git(&["commit", "-qm", "snapshot"]);
+    }
+    fn changes(&self, op: &str, args: &[&str]) -> Value {
+        let out = self
+            .cmd()
+            .arg(op)
+            .arg(&self.root)
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+}
+
+fn symbol<'a>(v: &'a Value, name: &str) -> &'a Value {
+    v["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == name)
+        .unwrap_or_else(|| panic!("{name} missing in {v}"))
+}
+
+#[test]
+fn git_diff_combines_commits_index_and_working_sources() {
+    let s = Sandbox::new();
+    s.git(&["init", "-q"]);
+    s.write(
+        "app.ts",
+        "function save(){db.read()}\nfunction same(){return 1}",
+    );
+    s.write("gone.ts", "function gone(){fetch('/old')}");
+    s.write("api.ts", "function api(){save();gone()}");
+    s.write("api.test.ts", "function integration(){api()}");
+    s.write("test_other.py", "def test_other():\n    save()\n");
+    s.write(".gitignore", "hidden.ts\n");
+    s.commit();
+    s.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    s.write("committed.ts", "function committed(){return 1}");
+    s.commit();
+    assert_eq!(s.changes("diff", &[])["files"], json!([]));
+    s.git(&["rm", "gone.ts"]);
+    s.write(
+        "app.ts",
+        "\nfunction save(){db.insert()}\nfunction same(){return 1}",
+    );
+    s.write("new file.ts", "function extra(){unknownCall()}");
+    s.write("hidden.ts", "function hidden(){}");
+    let index = fs::read(s.root.join(".git/index")).unwrap();
+    let v = s.changes("diff", &["--base", "origin/main"]);
+    assert_eq!(v["files"].as_array().unwrap().len(), 4, "{v}");
+    assert_eq!(v["symbols"].as_array().unwrap().len(), 4, "{v}");
+    assert_eq!(symbol(&v, "save")["added_calls"], json!(["db.insert"]));
+    assert_eq!(symbol(&v, "save")["removed_calls"], json!(["db.read"]));
+    assert_eq!(symbol(&v, "save")["added_effects"], json!(["db.write"]));
+    assert_eq!(symbol(&v, "save")["removed_effects"], json!(["db.read"]));
+    assert_eq!(symbol(&v, "gone")["removed_effects"], json!(["network"]));
+    assert_eq!(symbol(&v, "committed")["status"], "added");
+    assert!(!v["unknown"].as_array().unwrap().is_empty());
+    assert_eq!(v["tests"][0]["path"], "api.test.ts");
+    assert_eq!(v["tests"].as_array().unwrap().len(), 1);
+    assert_eq!(v["truncated"], false);
+    for (op, key) in [
+        ("impact", "callers"),
+        ("tests", "tests"),
+        ("effects", "symbols"),
+    ] {
+        let focused = s.changes(op, &["--changed", "--base", "origin/main"]);
+        assert_eq!(focused[key], v[key]);
+    }
+    assert_eq!(
+        s.changes("review", &["--base", "origin/main"])["symbols"],
+        v["symbols"]
+    );
+    assert_eq!(s.changes("diff", &["--limit", "1"])["truncated"], true);
+    assert_eq!(fs::read(s.root.join(".git/index")).unwrap(), index);
+    assert!(!s.root.join("gone.ts").exists());
+    assert_eq!(kinds(&s.get("effects", "save")), ["db.write"]);
+    assert_eq!(s.get("definitions", "gone")["items"], json!([]));
+}
+
+#[test]
+fn git_diff_renames_history_and_filter_boundaries() {
+    let s = Sandbox::new();
+    s.git(&["init", "-q"]);
+    s.write("a.ts", "function legacy(){oldLeaf()}");
+    s.write("b.ts", "function oldLeaf(){db.read()}");
+    s.write("old.ts", "function unchanged(){return 1}");
+    s.write("ui.ts", "function trigger(){legacy()}");
+    s.write(".gitattributes", "*.ts filter=unsafe diff=unsafe\n");
+    s.commit();
+    s.git(&["mv", "a.ts", "moved.ts"]);
+    fs::rename(s.root.join("old.ts"), s.root.join("new.ts")).unwrap();
+    s.write("moved.ts", "function legacy(){fetch('/new')}");
+    s.write("b.ts", "function oldLeaf(){db.insert()}");
+    fs::remove_file(s.root.join("ui.ts")).unwrap();
+    for key in [
+        "filter.unsafe.clean",
+        "diff.unsafe.textconv",
+        "diff.external",
+        "core.fsmonitor",
+    ] {
+        s.git(&["config", key, "touch unexpected"]);
+    }
+    let v = s.changes("diff", &[]);
+    assert!(!s.root.join("unexpected").exists());
+    let f = symbol(&v, "legacy");
+    assert_eq!(f["status"], "renamed");
+    assert_eq!(f["before"]["path"], "a.ts");
+    assert_eq!(f["after"]["path"], "moved.ts");
+    assert_eq!(f["removed_effects"], json!(["db.read"]));
+    assert_eq!(f["added_effects"], json!(["network"]));
+    assert_eq!(symbol(&v, "unchanged")["status"], "renamed");
+    assert!(v["callers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["side"] == "before" && c["site"]["path"] == "ui.ts"));
+    for base in ["--help", "HEAD:old.ts", "does-not-exist", "HEAD..HEAD", ""] {
+        assert!(!s
+            .cmd()
+            .arg("diff")
+            .arg(&s.root)
+            .args(["--base", base])
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+}
+
+#[test]
+fn git_diff_mcp_and_partial_sources() {
+    let s = Sandbox::new();
+    s.git(&["init", "-q"]);
+    s.write("a.ts", "function price(){return 1}");
+    s.commit();
+    s.write("a.ts", "function price(){return 2}");
+    s.write("bad.ts", "function broken( {");
+    s.write("big.ts", &" ".repeat(2 * 1024 * 1024 + 1));
+    let mut mcp = s
+        .cmd()
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = mcp.stdin.take().unwrap();
+    writeln!(stdin, "{}", json!({"id":1,"method":"tools/list"})).unwrap();
+    writeln!(stdin,"{}",json!({"id":2,"method":"tools/call","params":{"name":"astlynx","arguments":{"op":"effects","changed":true,"base":"HEAD","root":s.root}}})).unwrap();
+    drop(stdin);
+    let out = mcp.wait_with_output().unwrap();
+    let replies: Vec<Value> = std::str::from_utf8(&out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let schema = &replies[0]["result"]["tools"][0]["inputSchema"]["properties"];
+    assert_eq!(schema["changed"]["type"], "boolean");
+    assert_eq!(schema["base"]["type"], "string");
+    assert!(schema["op"]["enum"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("diff")));
+    let v: Value =
+        serde_json::from_str(replies[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(symbol(&v, "price")["status"], "modified");
+    assert_eq!(v["skipped"], json!(["big.ts"]));
+    assert!(v["unknown"].to_string().contains("partial extraction"));
+}
+
+#[test]
+fn git_diff_keeps_existing_tests_for_deleted_imports() {
+    let s = Sandbox::new();
+    s.git(&["init", "-q"]);
+    s.write("lib.ts", "export function removed(){db.read()}");
+    s.write(
+        "lib.spec.ts",
+        "import {removed} from './lib'; function check(){removed()}",
+    );
+    s.write("gone.test.ts", "function checkGone(){removed()}");
+    s.commit();
+    s.git(&["rm", "lib.ts", "gone.test.ts"]);
+    let v = s.changes("tests", &["--changed"]);
+    assert_eq!(
+        v["tests"],
+        json!([{"path":"lib.spec.ts","owner":"check"}]),
+        "{v}"
+    );
+}

@@ -83,6 +83,7 @@ root="$(git rev-parse --show-toplevel)"
 | Where is this defined? | `astlynx definitions "$root" checkout` |
 | Who calls it directly? | `astlynx callers "$root" checkout` |
 | What does it call? | `astlynx callees "$root" checkout` |
+| What changed since the base commit? | [`astlynx diff "$root" --base origin/main`](docs/cli.md#review-git-changes) |
 | Which callers could a change affect? | `astlynx impact "$root" checkout --limit 15` |
 | Where can it perform I/O? | `astlynx effects "$root" checkout --from src/orders.ts` |
 | Does it read the clock or use randomness? | `astlynx determinism "$root" checkout` |

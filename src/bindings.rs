@@ -7,11 +7,15 @@ pub(crate) struct Paths(Vec<(String, Vec<String>)>);
 
 impl Paths {
     pub fn load(root: &str) -> Self {
+        Self::from_configs(|file| {
+            read_json(&Path::new(root).join(file), Value::Null).unwrap_or_default()
+        })
+    }
+
+    pub fn from_configs(mut read: impl FnMut(&str) -> Value) -> Self {
         let mut paths = Self::default();
         for file in ["tsconfig.json", "tsconfig.base.json", "jsconfig.json"] {
-            let Ok(config) = read_json(&Path::new(root).join(file), Value::Null) else {
-                continue;
-            };
+            let config = read(file);
             let opts = &config["compilerOptions"];
             let Some(entries) = opts["paths"].as_object() else {
                 continue;
