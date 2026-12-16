@@ -1,4 +1,49 @@
-# Measurements • 2026-12-14
+# Measurements
+
+## Labeled query quality • 2026-12-16
+
+[The benchmark](../scripts/quality.py) writes ten TypeScript files to a temporary root and indexes them once with a fresh, isolated daemon. It runs six scripted tasks in order. The JSON report includes each command, ranked answers, missing and unexpected sites, negative hits, truncation, bytes and timings. These scores cover only the labels in this fixture. The [OSS probes](oss-validation.md) have no exhaustive ground truth.
+
+Run from the repository root with Python 3 and the pinned Rust toolchain. Set `BIN` to compare another build against the same labels.
+
+```sh
+CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked -j 2
+python3 scripts/test_quality.py
+python3 scripts/quality.py > target/quality.json
+```
+
+Two local runs per binary on macOS 27.0.1 arm64, Rust 1.91.0 dev profile, Python 3.14.7. All counts and byte sizes repeated. Timing varied with machine load.
+
+| Metric | Baseline `1fe8816` | Limit fix `bf06b26` |
+|---|---:|---:|
+| Precision | 20/22 (90.91%) | 22/24 (91.67%) |
+| Recall | 20/25 (80%) | 22/25 (88%) |
+| Recall@10 | 19/25 (76%) | 21/25 (84%) |
+| Unknown effect rate | 2/5 (40%) | 2/5 (40%) |
+| Explicit negatives returned | 2/9 | 2/9 |
+| CLI requests | 13 | 13 |
+| JSON bytes | 7,804 | 7,987 |
+| Total query ms, runs 1 and 2 | 206.71, 480.98 | 208.58, 384.03 |
+
+| Task after fix | Queries | JSON bytes | Run 1 ms |
+|---|---:|---:|---:|
+| Find users of storage.save | 3 | 913 | 50.12 |
+| Trace writes through checkout and retry | 4 | 2,985 | 63.61 |
+| Disambiguate two save functions | 2 | 1,705 | 30.68 |
+| Inspect dynamic dispatch | 1 | 866 | 17.02 |
+| Find the call in the third go method | 1 | 196 | 15.16 |
+| Audit queue users | 2 | 1,322 | 31.99 |
+
+Each label identifies a query, relative path, one-based line and symbol name (export name for aliases) or effect kind at the last chain site. Labels describe the intended task even when the query can only filter by spelling. For example, a caller of the unrelated theme function counts against precision when looking for users of storage.save.
+
+- Sum counts across queries before dividing. Precision divides correct unique answers by all unique answers. Recall divides correct unique answers by all expected positives. Any unexpected concrete answer is a false positive, including hits on the listed negatives. Empty denominators yield JSON `null`.
+- Recall@10 uses the same positive denominator and takes the first ten rows of each response before deduplication. The eleven enqueue callers exercise this cutoff and account for 11 of the 25 labels. A requested limit of one still scores against the full labels.
+- Unknown rate divides events with `evidence=unknown` by all returned effect events, excluding property summaries. These abstentions occupy rank positions as `null` and make no concrete prediction. Empty traces add no events. Missing positives still count against recall.
+- Bytes include all CLI stdout, including newlines. Time sums sequential wall times including process launch and IPC, excluding indexing, scoring and shutdown. Query counts and times describe fixed scripts. They do not measure an agent's reasoning time or establish a speedup.
+
+The fix recovered `insert` after two empty methods and the local `flush` caller after two external calls. The two false positives both came from theme.save. The variable alias `const write = save` still lost the retry call in callers and impact, plus the write in effects. Ambiguous save and dynamic dispatch produced the two unknowns.
+
+## Resource measurements • 2026-12-14
 
 Single run on Apple silicon, macOS Darwin 27 arm64, Rust 1.91.0 release, local APFS. See [raw per-client timings](results.jsonl). Reproduce from the repository with Git, rg, ps, Python 3 and the [optional servers](architecture.md#providers) for the last two commands.
 
