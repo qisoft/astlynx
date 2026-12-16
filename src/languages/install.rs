@@ -21,14 +21,14 @@ fn bundled(id: &str) -> Result<Files> {
     }
     Ok(files)
 }
-fn installed(home: &Path) -> Result<BTreeMap<String, PathBuf>> {
+pub(super) fn installed(home: &Path, suffix: &str) -> Result<BTreeMap<String, PathBuf>> {
     let mut paths = BTreeMap::new();
     let dir = home.join("languages");
     if dir.try_exists()? {
         for f in fs::read_dir(dir)? {
             let f = f?;
             let name = f.file_name();
-            if let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".pack")) {
+            if let Some(id) = name.to_str().and_then(|n| n.strip_suffix(suffix)) {
                 ensure!(
                     valid(id) && f.file_type()?.is_file(),
                     "invalid language file"
@@ -41,9 +41,11 @@ fn installed(home: &Path) -> Result<BTreeMap<String, PathBuf>> {
 }
 pub(super) fn stamp(home: &Path, native: &[parser::Module]) -> Result<String> {
     let mut out = String::new();
-    for (id, p) in installed(home)? {
-        let m = p.metadata()?;
-        out += &format!("{id}:{}:{}:{};", m.ino(), m.ctime(), m.ctime_nsec());
+    for suffix in [".pack", ".model"] {
+        for (id, p) in installed(home, suffix)? {
+            let m = p.metadata()?;
+            out += &format!("{id}{suffix}:{}:{}:{};", m.ino(), m.ctime(), m.ctime_nsec());
+        }
     }
     for m in native {
         out += &format!("{}:{:?};", m.id, m.extensions)
@@ -51,7 +53,7 @@ pub(super) fn stamp(home: &Path, native: &[parser::Module]) -> Result<String> {
     Ok(out)
 }
 pub(super) fn load(home: &Path, change: Option<Package>) -> Result<Modules> {
-    let paths = installed(home)?;
+    let paths = installed(home, ".pack")?;
     let mut ids: BTreeSet<_> = DEFAULTS
         .dirs()
         .map(|d| d.path().to_str().unwrap().to_owned())
@@ -90,7 +92,12 @@ pub(super) fn load(home: &Path, change: Option<Package>) -> Result<Modules> {
 fn allowed(name: &str) -> bool {
     matches!(
         name,
-        "language.toml" | "syntax.toml" | "effects.toml" | "providers.toml" | "LICENSE"
+        "model.toml"
+            | "language.toml"
+            | "syntax.toml"
+            | "effects.toml"
+            | "providers.toml"
+            | "LICENSE"
     ) || (!name.contains('/') && name.ends_with(".wasm"))
         || (name.starts_with("queries/")
             && name.ends_with(".scm")
@@ -167,7 +174,7 @@ fn archive(path: &Path) -> Result<Files> {
     }
     Ok(files)
 }
-fn fetch(spec: &str) -> Result<Files> {
+pub(super) fn fetch(spec: &str) -> Result<Files> {
     let tmp = tempfile::tempdir()?;
     if let Some(name) = spec.strip_prefix("npm:") {
         let (pkg, version) = name
@@ -270,9 +277,14 @@ pub fn manage(home: &Path, action: &str, spec: &str) -> Result<Value> {
     let fetched = matches!(action, "install" | "check")
         .then(|| fetch(spec))
         .transpose()?;
+    if let Some(files) = &fetched {
+        if files.contains_key("model.toml") {
+            return models::manage_files(home, action, files);
+        }
+    }
     let _lock = lock(home, action != "list" && action != "check")?;
     if action == "list" {
-        let paths = installed(home)?;
+        let paths = installed(home, ".pack")?;
         let rows: Vec<_> = load(home, None)?
             .iter()
             .map(|m| {

@@ -322,6 +322,14 @@ impl Graph<'_> {
                     events.push(json!({"kind":e,"chain":chain,"site":d,"evidence":"declared","reason":"function contract"}))
                 }
             }
+            let models = languages::for_path(self.modules, strv(d, "path"))
+                .map(|language| &language.models)
+                .filter(|registry| registry.active());
+            let matches = if models.is_some() {
+                self.rows("library_model", "", scope, 256)?
+            } else {
+                vec![]
+            };
             for kind in [
                 "effect",
                 "model",
@@ -353,6 +361,11 @@ impl Graph<'_> {
                             events.push(json!({"kind":e,"chain":path,"evidence":"declared","reason":"configured library model"}))
                         }
                         continue;
+                    }
+                    if let Some(registry) = models {
+                        if registry.apply(&matches, &site, &self.paths, &path, &mut events)? {
+                            continue;
+                        }
                     }
                     let mut destination = None;
                     if kind == "imported" {

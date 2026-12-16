@@ -283,6 +283,7 @@ pub fn refresh(
                         | "calls"
                         | "effect"
                         | "model"
+                        | "library_model"
                         | "diagnostics"
                         | "imports"
                         | "imported"
