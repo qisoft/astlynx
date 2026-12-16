@@ -55,7 +55,7 @@ impl graph::Graph<'_> {
             target: target.to_owned(),
             ..Trace::default()
         };
-        let mut report = self.effects(name, None, file, Some(&mut trace))?;
+        let mut report = self.effects(name, None, file, false, Some(&mut trace))?;
         let events = report["effects"].as_array().context("missing effects")?;
         let incomplete = events.iter().any(boundary)
             || report["truncated"] == true

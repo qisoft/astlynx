@@ -227,6 +227,69 @@ impl<'g, 'db> Edges<'g, 'db> {
         Ok(rows)
     }
 
+    fn expand(
+        &mut self,
+        defs: &[Value],
+        rows: &mut Vec<Value>,
+        limit: usize,
+        include_unique: bool,
+    ) -> Result<()> {
+        let eligible =
+            |site: &Value| follows(site) || (include_unique && site["match"] == "unique");
+        let mut seen: BTreeSet<_> = defs.iter().map(Id::definition).collect();
+        let mut cursor = 0;
+        let mut count = rows.iter().filter(|s| eligible(s)).count();
+        while cursor < rows.len() && count <= limit {
+            let site = &rows[cursor];
+            cursor += 1;
+            if !eligible(site) || !seen.insert(Id::caller(site)) {
+                continue;
+            }
+            let Some(caller) = self.caller(site)? else {
+                continue;
+            };
+            let mut incoming = self.incoming(
+                strv(&caller, "name"),
+                std::slice::from_ref(&caller),
+                include_unique,
+            )?;
+            incoming.retain(eligible);
+            count += incoming.len();
+            rows.extend(incoming);
+        }
+        Ok(())
+    }
+
+    /// The historical declaration may no longer exist on disk. Use its indexed
+    /// position directly. Only test suggestions may cross a weak unique edge.
+    pub(crate) fn changed_sites(
+        &mut self,
+        def: &Value,
+        limit: usize,
+    ) -> Result<(Vec<Value>, Vec<Value>, bool)> {
+        let defs = std::slice::from_ref(def);
+        let mut rows = self.incoming(strv(def, "name"), defs, true)?;
+        self.expand(defs, &mut rows, limit, false)?;
+        rows.sort_by_key(|row| match strv(row, "match") {
+            _ if follows(row) => 0,
+            "unique" => 1,
+            _ => 2,
+        });
+        self.truncated |= rows.len() > limit;
+        rows.truncate(limit);
+        let mut suggested: Vec<_> = rows
+            .iter()
+            .filter(|r| r.get("target").is_some())
+            .cloned()
+            .collect();
+        let first = suggested.len();
+        self.expand(defs, &mut suggested, limit + first, true)?;
+        suggested.drain(..first);
+        self.truncated |= suggested.len() > limit;
+        suggested.truncate(limit);
+        Ok((rows, suggested, self.truncated))
+    }
+
     pub(super) fn query(
         &mut self,
         op: &str,
@@ -247,23 +310,7 @@ impl<'g, 'db> Edges<'g, 'db> {
             self.incoming(name, &defs, true)?
         };
         if op == "impact" {
-            let mut seen: BTreeSet<_> = defs.iter().map(Id::definition).collect();
-            let mut cursor = 0;
-            let mut strong = rows.iter().filter(|s| follows(s)).count();
-            while cursor < rows.len() && strong <= limit {
-                let site = &rows[cursor];
-                cursor += 1;
-                if !follows(site) || !seen.insert(Id::caller(site)) {
-                    continue;
-                }
-                let Some(caller) = self.caller(site)? else {
-                    continue;
-                };
-                let incoming =
-                    self.incoming(strv(&caller, "name"), std::slice::from_ref(&caller), false)?;
-                strong += incoming.len();
-                rows.extend(incoming);
-            }
+            self.expand(&defs, &mut rows, limit, false)?;
         }
         rows.sort_by_key(|row| match strv(row, "match") {
             _ if follows(row) => 0,

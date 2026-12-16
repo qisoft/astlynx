@@ -154,3 +154,31 @@ fn same_line_methods_and_weak_cross_file_calls() {
     assert_eq!(rows[2]["match"], "unique");
     assert_eq!(rows[2]["path"], "b.ts");
 }
+
+#[test]
+fn diff_scopes_changed_declarations_and_keeps_weak_test_suggestions_separate() {
+    let s = Sandbox::new();
+    s.git(&["init", "-q"]);
+    s.write("storage.ts", "export function save(){db.read()}");
+    s.write("theme.ts", "export function save(){paint()}");
+    s.write(
+        "theme.test.ts",
+        "import {save} from './theme'; function check(){save()}",
+    );
+    s.write(
+        "api.ts",
+        "import {save} from './storage'; function run(){save()}",
+    );
+    s.write("client.ts", "function submit(){run()}");
+    s.write("storage.test.ts", "function exercise(){submit()}");
+    s.commit();
+    s.write("storage.ts", "export function save(){db.insert()}");
+    let result = s.changes("diff", &[]);
+    assert_eq!(
+        result["tests"],
+        json!([{"path":"storage.test.ts","owner":"exercise"}]),
+        "{result}"
+    );
+    assert_eq!(result["callers"].as_array().unwrap().len(), 1, "{result}");
+    assert_eq!(result["callers"][0]["site"]["path"], "api.ts");
+}
