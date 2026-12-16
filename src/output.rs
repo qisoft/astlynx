@@ -338,6 +338,11 @@ impl View {
                 field(e, "kind")
             )
             .unwrap();
+            if let (Some(id), Some(version)) =
+                (e["model"]["id"].as_str(), e["model"]["version"].as_str())
+            {
+                write!(line, " [{id}@{version}]").unwrap();
+            }
             for key in ["module", "target"] {
                 if let Some(value) = e[key].as_str() {
                     write!(line, " {value}").unwrap();

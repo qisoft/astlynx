@@ -228,19 +228,24 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if matches!(op.as_str(), "" | "--help" | "help" | "-h") {
-        println!("astlynx --version\nastlynx OP ROOT [NAME] [--json] [--limit N]\nastlynx diff|review ROOT [--base REF]\nastlynx impact|effects|tests ROOT --changed [--base REF]\nastlynx path ROOT SOURCE (TARGET | --to-effect KIND) [--from FILE]\nastlynx explain ROOT SYMBOL [--from FILE]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nService: serve | stop | mcp");
+        println!("astlynx --version\nastlynx OP ROOT [NAME] [--json] [--limit N]\nastlynx diff|review ROOT [--base REF]\nastlynx impact|effects|tests ROOT --changed [--base REF]\nastlynx path ROOT SOURCE (TARGET | --to-effect KIND) [--from FILE]\nastlynx explain ROOT SYMBOL [--from FILE]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nastlynx model list | check SOURCE | install SOURCE | remove ID\nService: serve | stop | mcp");
         println!("{}", output::HELP);
         return Ok(());
     }
     let dir = home()?;
-    if op == "install" || op == "language" {
+    if matches!(op.as_str(), "install" | "language" | "model") {
         let action = if op == "install" {
             "install".into()
         } else {
             args.next().unwrap_or_else(|| "list".into())
         };
         let spec = args.next().unwrap_or_default();
-        println!("{}", astlynx::languages::manage(&dir, &action, &spec)?);
+        let manage = if op == "model" {
+            astlynx::languages::manage_model
+        } else {
+            astlynx::languages::manage
+        };
+        println!("{}", manage(&dir, &action, &spec)?);
         return Ok(());
     }
     match op.as_str() {

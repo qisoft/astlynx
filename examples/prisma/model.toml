@@ -1,0 +1,37 @@
+api = 1
+id = "prisma"
+version = "1.0.0"
+module = "@prisma/client"
+export = "PrismaClient"
+
+[[rules]]
+receiver = "delegate"
+methods = ["findUnique", "findUniqueOrThrow", "findFirst", "findFirstOrThrow", "findMany", "count", "aggregate", "groupBy"]
+effects = ["db.read"]
+
+[[rules]]
+receiver = "delegate"
+methods = ["create", "createMany", "createManyAndReturn"]
+effects = ["db.write"]
+
+[[rules]]
+receiver = "delegate"
+methods = ["update", "updateMany", "updateManyAndReturn"]
+effects = ["db.write"]
+increment_in = "data"
+
+[[rules]]
+receiver = "delegate"
+methods = ["upsert"]
+effects = ["db.write"]
+increment_in = "update"
+
+[[rules]]
+receiver = "delegate"
+methods = ["delete", "deleteMany"]
+effects = ["db.write", "db.delete"]
+
+[[rules]]
+receiver = "instance"
+methods = ["$transaction"]
+effects = ["transaction"]

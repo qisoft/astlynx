@@ -215,16 +215,31 @@ impl Paths {
         }
     }
 
+    fn options_for(&self, importer: &str) -> Option<&Options> {
+        Path::new(importer)
+            .ancestors()
+            .skip(1)
+            .find_map(|p| self.configs.get(p.to_str()?))
+    }
+
+    /// An explicit alias or workspace package can change the origin even
+    /// when its target is absent from the source index.
+    pub(crate) fn redirects_package(&self, importer: &str, spec: &str) -> bool {
+        self.packages.contains_key(spec)
+            || self.options_for(importer).is_some_and(|options| {
+                options
+                    .paths
+                    .iter()
+                    .any(|(pattern, _)| capture(pattern, spec).is_some())
+            })
+    }
+
     pub fn candidates(&self, importer: &str, spec: &str) -> Vec<String> {
         if spec.starts_with('.') {
             return relative(importer, spec).into_iter().collect();
         }
         let mut paths = vec![];
-        if let Some(options) = Path::new(importer)
-            .ancestors()
-            .skip(1)
-            .find_map(|p| self.configs.get(p.to_str()?))
-        {
+        if let Some(options) = self.options_for(importer) {
             for (pattern, targets) in &options.paths {
                 if let Some(capture) = capture(pattern, spec) {
                     paths.extend(
