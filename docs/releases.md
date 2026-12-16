@@ -6,17 +6,27 @@ A successful push to main runs the checks, creates the synchronized version comm
 
 The repository token needs contents write for the version commit and actions write for dispatch. The release job uses contents read and id-token write. Check branch protection before enabling pushes from the bot.
 
-For the first release configure GitHub Actions repository secrets under Settings → Secrets and variables → Actions.
+### npm
 
-- `CARGO_REGISTRY_TOKEN` must allow creating and updating the astlynx crate. Restrict its scope and lifetime.
-- `NPM_TOKEN` must permit creating the unscoped astlynx package. Use a short-lived granular read/write token with Bypass 2FA enabled for automated publishing.
+The publish job uses [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/) exclusively. No npm token is stored in GitHub. npm CLI 11.5.1+ exchanges the GitHub OIDC identity for a short-lived credential. The release runs on a GitHub-hosted runner with id-token write permission and records provenance.
 
-After bootstrap, configure trusted publishing independently in [npm](https://docs.npmjs.com/trusted-publishers/) and [crates.io](https://crates.io/docs/trusted-publishing). Select GitHub Actions, owner qisoft, repository astlynx, workflow filename publish.yml, and no environment. Remove and revoke each bootstrap token once trust is configured. Without a secret the corresponding job uses OIDC. npm provenance records the release commit.
+npm requires an existing package before a maintainer can bind its publisher. For the first version, use an interactive npm login and approve publication of the verified four-platform archive with 2FA. With a recent npm CLI, register and inspect the publisher as a maintainer.
+
+```sh
+npm trust github astlynx --repo qisoft/astlynx --file publish.yml --allow-publish
+npm trust list astlynx
+```
+
+Leave the environment blank. Allow direct publishing for automatic releases. A stage-only configuration would require human approval per release. Complete a successful OIDC publication within two days of setup to validate the trust. Revoke obsolete npm automation tokens in the account settings.
+
+### crates.io
+
+The `CARGO_REGISTRY_TOKEN` GitHub Actions secret grants permission to create and update the astlynx crate. Restrict its scope and lifetime. To use [crates.io trusted publishing](https://crates.io/docs/trusted-publishing), configure GitHub Actions, owner qisoft, repository astlynx, workflow filename publish.yml, and no environment. Remove the secret after configuring trust to enable OIDC, then revoke the old token.
 
 ## Validation and recovery
 
 All four runners build from the same commit, verify the launcher version and load bundled languages. The release job checks executable headers, packs the native files, installs the resulting archive in a temporary prefix, runs the CLI and performs both registry dry runs. The npm package includes the grammar licenses. Cargo builds the source package independently.
 
-The publish step checks main again, queries each exact version and skips versions already present. Registry errors other than 404 fail the run. Uploads are sequential, with crates.io first. The registries cannot be updated atomically. If one upload fails, fix the credentials or service issue and rerun the failed job. To retry the current version from scratch, select Actions → Publish Astlynx → Run workflow on main with the SHA field empty. This does not bump the version. If main has advanced, let checks process the newer commit.
+The publish job checks main and queries each exact version before dry runs. It skips both verification and upload for a version already present because npm rejects even a dry run for an existing version. Registry errors other than 404 fail the run. Uploads are sequential, with crates.io first. The registries cannot be updated atomically. If one upload fails, fix the credentials or service issue and rerun the failed job. To retry the current version from scratch, select Actions → Publish Astlynx → Run workflow on main with the SHA field empty. This does not bump the version. If main has advanced, let checks process the newer commit.
 
 Use `python3 scripts/registry-status.py` from the release checkout to confirm availability. Check published installations with `astlynx --version`. Versions are immutable. Ship a new commit to correct an artifact.
