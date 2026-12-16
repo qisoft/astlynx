@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 pub mod batch;
 mod bindings;
@@ -138,8 +139,8 @@ impl Ledger {
         }
         let base = changed.then(|| changes::resolve(&root, q)).transpose()?;
         let start = std::time::Instant::now();
-        let status = if op == "dependency" {
-            json!({"skipped":[]})
+        let (status, paths) = if op == "dependency" {
+            (json!({"skipped":[]}), Arc::default())
         } else {
             index::refresh(self, &tx, &root, &modules, op, watched)?
         };
@@ -154,6 +155,7 @@ impl Ledger {
                     q,
                     base.as_deref().context("missing Git base")?,
                     &status["skipped"],
+                    paths,
                 )?;
                 overlay.rollback()?;
                 result
@@ -166,7 +168,7 @@ impl Ledger {
                 if v.get("result").is_some() {
                     let tx =
                         c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                    let fresh = index::refresh(self, &tx, &root, &modules, "verify", false)?;
+                    let (fresh, _) = index::refresh(self, &tx, &root, &modules, "verify", false)?;
                     ensure!(
                         fresh["generation"] == status["generation"],
                         "workspace changed during preview"
@@ -187,7 +189,7 @@ impl Ledger {
                 let graph = graph::Graph {
                     row_time: Default::default(),
                     modules: &modules,
-                    paths: bindings::Paths::load(r),
+                    paths,
                     c: &tx,
                     root: r,
                     config: {

@@ -87,8 +87,12 @@ fn serve(dir: PathBuf) -> Result<()> {
                 thread::sleep(Duration::from_millis(10))
             }
             fs::remove_file(&path)?;
+            // A client may launch a replacement as soon as it sees the
+            // reply. Release the singleton lock before acknowledging stop.
+            drop(listener);
+            drop(lock);
             writeln!(stream, "{}", json!({"ok":{"stopped":true}}))?;
-            break;
+            return Ok(());
         }
         while active.load(Ordering::Acquire) >= workers {
             thread::sleep(Duration::from_millis(5))

@@ -65,6 +65,31 @@ fn kinds(v: &Value) -> Vec<&str> {
         .collect()
 }
 #[test]
+fn stop_acknowledges_after_releasing_the_daemon_lock() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+    let s = Sandbox::new();
+    s.write("app.ts", "function load(){db.insert(42)}");
+    s.get("index", "");
+    let home = s.dir.path().join("state");
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .open(home.join("lock"))
+        .unwrap();
+    let mut socket = UnixStream::connect(home.join("sock")).unwrap();
+    writeln!(socket, "{}", json!({"op":"stop"})).unwrap();
+    let mut reply = String::new();
+    BufReader::new(socket).read_line(&mut reply).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&reply).unwrap()["ok"]["stopped"],
+        true
+    );
+    fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+    drop(lock);
+    assert_eq!(s.get("status", "")["parsed"], 0);
+}
+
+#[test]
 fn changes_propagate_and_survive_restart() {
     let s = Sandbox::new();
     s.write(
@@ -1042,6 +1067,9 @@ fn provider_only_package_needs_no_parser_or_compiled_language_id() {
         .success());
 }
 
+#[path = "cases/monorepo.rs"]
+mod monorepo;
+
 fn path(s: &Sandbox, args: &[&str]) -> Value {
     let mut query = vec!["path", s.root.to_str().unwrap(), "--json"];
     query.extend_from_slice(args);
@@ -1663,4 +1691,34 @@ fn watched_queries_reconcile_and_never_relax_default_reads() {
     assert_eq!(watched()["generation"], s.get("verify", "")["generation"]);
     s.get("clean", "");
     assert_eq!(watched()["refresh"], "watch-scan");
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn watched_batches_keep_aliases_with_the_matching_generation() {
+    let s = Sandbox::new();
+    s.write("read.ts", "export function save(){db.read()}");
+    s.write("write.ts", "export function save(){db.insert(1)}");
+    s.write(
+        "client.ts",
+        "import {save} from '@store'; function submit(){save()}",
+    );
+    let requests =
+        r#"[{"op":"effects","name":"submit","file":"client.ts"},{"op":"callers","name":"save"}]"#;
+    let mut previous = Value::Null;
+    for (name, kind) in [("read", "db.read"), ("write", "db.write")] {
+        s.write(
+            "tsconfig.json",
+            &json!({"compilerOptions":{"paths":{"@store":[name]}}}).to_string(),
+        );
+        let fresh = s.get("batch", requests);
+        assert_ne!(fresh["generation"], previous);
+        previous = fresh["generation"].clone();
+        for _ in 0..2 {
+            let v = s.query_with(&s.root, "batch", requests, &["--watch"]);
+            assert_eq!(v["generation"], previous);
+            assert_eq!(kinds(&v["results"][0]["result"]), [kind], "{v}");
+            assert_eq!(v["results"][1]["result"]["items"][0]["path"], "client.ts");
+        }
+    }
 }

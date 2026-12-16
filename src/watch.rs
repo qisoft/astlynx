@@ -21,6 +21,7 @@ struct Snapshot {
     baseline: String,
     token: String,
     status: Value,
+    paths: Arc<bindings::Paths>,
     ticket: Ticket,
 }
 
@@ -76,7 +77,12 @@ fn record(dirty: &AtomicBool, event: notify::Result<notify::Event>) {
 }
 
 impl Cache {
-    pub fn lookup(&self, c: &Connection, root: &str, baseline: &str) -> Result<Option<Value>> {
+    pub fn lookup(
+        &self,
+        c: &Connection,
+        root: &str,
+        baseline: &str,
+    ) -> Result<Option<(Value, Arc<bindings::Paths>)>> {
         // Check a random token in this transaction. A concurrent refresh,
         // rollback, clean or different Ledger must never pair an old
         // generation with a different SQLite path map.
@@ -95,7 +101,7 @@ impl Cache {
                     && Some(&s.token) == token.as_ref()
                     && s.ticket.valid()
             })
-            .map(|s| s.status.clone()))
+            .map(|s| (s.status.clone(), s.paths.clone())))
     }
 
     pub fn publish(
@@ -104,6 +110,7 @@ impl Cache {
         root: &str,
         baseline: String,
         status: &Value,
+        paths: Arc<bindings::Paths>,
         ticket: Ticket,
     ) -> Result<()> {
         if !ticket.valid() {
@@ -121,6 +128,7 @@ impl Cache {
             baseline,
             token,
             status: status.clone(),
+            paths,
             ticket,
         });
         while cache.len() > 4 {
