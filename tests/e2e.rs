@@ -607,6 +607,234 @@ fn lazy_imports_are_versioned_shared_and_fresh() {
     assert_eq!(kinds(&v), ["random"]);
 }
 
+fn report(s: &Sandbox, op: &str, args: &[&str]) -> String {
+    let output = s.cmd().arg(op).arg(&s.root).args(args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn compact_views_preserve_memo_and_unfiltered_risks() {
+    let s = Sandbox::new();
+    s.write("main.ts","function run(){plugin.work(); missing(); Date.now(); save(); helper()} function save(){db.write(); bus.emit('ok')}");
+    s.write("helper.test.ts", "function helper(){fetch('/test')}");
+    fs::write(s.root.join("invalid.ts"), [255]).unwrap();
+    s.write(
+        ".astlynx.json",
+        r#"{"contracts":{"run":{"idempotence":true}}}"#,
+    );
+    let compact =
+        |op, args: &[&str]| -> Value { serde_json::from_str(&report(&s, op, args)).unwrap() };
+    let v = compact(
+        "idempotence",
+        &["run", "--summary", "--limit", "1", "--json"],
+    );
+    assert_eq!(kinds(&v), ["event"]);
+    assert_eq!(v["effects"][0]["site"]["path"], "main.ts");
+    assert_eq!(v["effects"][0]["depth"], 1);
+    assert!(v["effects"][0].get("chain").is_none());
+    assert_eq!(v["summary"]["unknown"], 2);
+    assert_eq!(v["summary"]["unknown_omitted"], 2);
+    assert_eq!(v["summary"]["skipped"], 1);
+    assert_eq!(v["skipped"][0], "invalid.ts");
+    assert_eq!(v["truncated"], false);
+    let full = s.get("effects", "run");
+    assert_eq!(full["cached"], true);
+    assert!(full.get("summary").is_none());
+    assert_eq!(v["summary"]["omitted"], kinds(&full).len() - 1);
+    assert!(full["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["chain"].is_array()));
+
+    let expanded = compact("idempotence", &["run", "--expand", "1", "--json"]);
+    assert_eq!(kinds(&expanded), ["event"]);
+    assert_eq!(expanded["effects"][0]["chain"].as_array().unwrap().len(), 2);
+    let direct = compact(
+        "effects",
+        &["run", "--depth", "0", "--confidence", "unknown", "--json"],
+    );
+    assert_eq!(direct["effects"].as_array().unwrap().len(), 2);
+    assert_eq!(direct["summary"]["unknown_omitted"], 0);
+    let next = compact(
+        "idempotence",
+        &["run", "--expand", "2", "--limit", "1", "--json"],
+    );
+    assert_eq!(next["effects"][0]["rank"], 2);
+    assert_eq!(kinds(&next), ["db.write"]);
+    let writes = compact(
+        "effects",
+        &[
+            "run",
+            "--only",
+            "network,db.write",
+            "--exclude-tests",
+            "--json",
+        ],
+    );
+    assert_eq!(kinds(&writes), ["db.write"]);
+    let empty = compact(
+        "idempotence",
+        &["run", "--only", "event", "--depth", "0", "--json"],
+    );
+    assert!(kinds(&empty).is_empty());
+    assert_eq!(empty["summary"]["filtered"], empty["summary"]["total"]);
+    assert_eq!(empty["possible_conflicts"], json!(["idempotence"]));
+    assert!(empty["properties"]["idempotence"]["risk"].is_string());
+    let text = report(&s, "effects", &["run", "--limit", "1"]);
+    assert_eq!(text.lines().filter(|l| l.starts_with('#')).count(), 1);
+    for marker in [
+        "omitted",
+        "2 unknown",
+        "invalid.ts",
+        "possible conflict",
+        "Syntax only",
+    ] {
+        assert!(text.contains(marker), "{text}");
+    }
+}
+
+#[test]
+fn budgets_preserve_uncertainty_and_whole_rows() {
+    let s = Sandbox::new();
+    s.write(
+        "many.ts",
+        &format!(
+            "function run(){{db.write();{}}}",
+            "plugin.run();\n".repeat(300)
+        ),
+    );
+    let args = ["run", "--limit", "4"];
+    let text = report(&s, "effects", &args);
+    assert_eq!(text.lines().filter(|l| l.starts_with('#')).count(), 4);
+    assert!(text.lines().count() <= 11, "{text}");
+    assert!(text.contains("traversal truncated=true"));
+    let bounded = report(
+        &s,
+        "effects",
+        &["run", "--json", "--budget", "2048", "--limit", "500"],
+    );
+    assert!(bounded.len() <= 2048);
+    let v: Value = serde_json::from_str(&bounded).unwrap();
+    assert_eq!(v["truncated"], true);
+    assert_eq!(v["summary"]["budget_truncated"], true);
+    assert_eq!(kinds(&v)[0], "db.write");
+    assert_eq!(
+        v["summary"]["omitted"],
+        v["summary"]["total"].as_u64().unwrap() as usize - kinds(&v).len()
+    );
+
+    s.write(
+        ".astlynx.json",
+        &json!({"contracts":{"run":{"purity":true,"invariants":["🍀".repeat(1500)]}}}).to_string(),
+    );
+    for flag in ["--summary", "--json"] {
+        let out = report(&s, "effects", &["run", flag, "--budget", "1024"]);
+        assert!(out.len() <= 1024);
+        assert!(out.contains("purity") && out.contains("unknown") && out.contains("Syntax only"));
+        if flag == "--json" {
+            let v: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["summary"]["budget_truncated"], true);
+            assert_eq!(v["possible_conflicts"], json!(["purity"]));
+            assert_eq!(v["truncated"], true);
+        }
+    }
+    for (flag, n) in [
+        ("--limit", "0"),
+        ("--limit", "501"),
+        ("--budget", "999"),
+        ("--budget", "1048577"),
+        ("--depth", "33"),
+        ("--expand", "0"),
+        ("--confidence", "likely"),
+        ("--only", "event,"),
+    ] {
+        assert!(!s
+            .cmd()
+            .arg("effects")
+            .arg(&s.root)
+            .args(["run", flag, n])
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+}
+
+#[test]
+fn compact_dependency_mcp_schema_and_validation() {
+    let s = Sandbox::new();
+    package(
+        &s.root,
+        "1",
+        "export function run(){helper()} function helper(){fetch('/api')}",
+    );
+    let args = json!({"root":s.root,"op":"dependency","module":"@demo/util","name":"work","limit":1,"summary":true,"budget":4096});
+    let mut child = s
+        .cmd()
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    writeln!(input, "{}", json!({"id":1,"method":"tools/list"})).unwrap();
+    for q in [
+        &args,
+        &json!({"root":s.root,"op":"effects","name":"run","budget":-1}),
+    ] {
+        writeln!(
+            input,
+            "{}",
+            json!({"id":2,"method":"tools/call","params":{"name":"astlynx","arguments":q}})
+        )
+        .unwrap();
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let replies: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let schema = &replies[0]["result"]["tools"][0]["inputSchema"]["properties"];
+    for key in [
+        "summary",
+        "limit",
+        "only",
+        "exclude_tests",
+        "depth",
+        "confidence",
+        "expand",
+        "budget",
+    ] {
+        assert!(schema[key].is_object());
+    }
+    assert_eq!(replies[2]["result"]["isError"], true);
+    let body = replies[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(body.len() <= 4096);
+    let v: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(kinds(&v), ["network"]);
+    assert_eq!(v["libraries"].as_array().unwrap().len(), 1);
+    assert_eq!(v["summary"]["libraries_omitted"], 1);
+    assert!(v["summary"]["library_calls_omitted"].as_u64().unwrap() > 0);
+    assert!(v.get("library_calls").is_none());
+    let cli: Value = serde_json::from_str(&report(
+        &s,
+        "dependency",
+        &["@demo/util", "work", "--limit", "1", "--summary", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(cli["summary"], v["summary"]);
+    assert_eq!(cli["effects"], v["effects"]);
+}
+
 #[test]
 fn dependency_cli_and_mcp_respect_exports_and_maps() {
     let s = Sandbox::new();
@@ -1366,6 +1594,15 @@ fn git_diff_combines_commits_index_and_working_sources() {
     );
     s.write("new file.ts", "function extra(){unknownCall()}");
     s.write("hidden.ts", "function hidden(){}");
+    let output = s
+        .cmd()
+        .arg("effects")
+        .arg(&s.root)
+        .args(["--changed", "--limit", "1"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("effects against"));
     let index = fs::read(s.root.join(".git/index")).unwrap();
     let v = s.changes("diff", &["--base", "origin/main"]);
     assert_eq!(v["files"].as_array().unwrap().len(), 4, "{v}");
