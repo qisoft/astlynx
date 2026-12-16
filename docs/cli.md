@@ -19,12 +19,13 @@ astlynx idempotence "$root" handle --json
 astlynx status "$root"
 ```
 
-The trace links handle on line 3 to submit on line 2 and persist on line 1. The database write alone leaves repeat safety open. Emitting another event on retry is a separate risk. Edit the file in another process and repeat the query. A metadata scan happens on each parser request.
+The trace links handle on line 3 to submit on line 2 and persist on line 1. The database write alone leaves repeat safety open. Emitting another event on retry is a separate risk. Edit the file in another process and repeat the query. By default each parser request checks file metadata.
 
 ## Commands
 
 | Command after `astlynx` | Result |
 |---|---|
+| `batch ROOT JSON_ARRAY`, `batch ROOT -` | Read multiple parser queries on one generation, inline or from stdin |
 | `symbols ROOT [NAME]`, `definitions ROOT NAME`, `references ROOT NAME` | Declaration and identifier candidates |
 | `imports ROOT`, `types ROOT [NAME]`, `implementations ROOT [NAME]` | Import statements, explicit annotations and inheritance candidates |
 | `callers ROOT NAME`, `callees ROOT NAME`, `impact ROOT NAME` | Incoming, outgoing and transitive incoming call sites |
@@ -40,6 +41,39 @@ The trace links handle on line 3 to submit on line 2 and persist on line 1. The 
 For TypeScript and TSX, Astlynx checks Tree-sitter recovery sites with Oxc. When Oxc accepts the file, the sites appear under `partial_extraction` in the diagnostics response. They indicate potentially missing graph facts. Use LSP diagnostics to check types.
 
 Use `--json` for machine output and `--limit N` for row queries (default 40, maximum 500). Parser coordinates are 1-based lines and **byte** columns. Names are exact and case sensitive. Homonyms, overloads, shadowing and dynamic dispatch require semantic checking.
+
+## Batch queries
+
+Pass a JSON array or use `-` to read it from stdin. Output is always JSON.
+
+```sh
+astlynx batch "$root" '[{"op":"definitions","name":"persist"},{"op":"callers","name":"persist","limit":5}]'
+echo '[{"op":"effects","name":"handle","file":"orders.ts"},{"op":"diagnostics"}]' | astlynx batch "$root" -
+```
+
+For MCP, use the same array in the `queries` argument.
+
+```json
+{"op":"batch","root":"/absolute/path/to/checkout","queries":[{"op":"definitions","name":"persist"},{"op":"callers","name":"persist"}]}
+```
+
+One refresh and one SQLite transaction cover the whole batch. Compare the top-level `generation` with `verify` to check the indexed project snapshot. External packages and concurrent filesystem writes are outside this guarantee. Each entry in `results` carries a zero-based `index`, `op`, and either `result` or `error`. Inspect every entry even when the command succeeds. Invalid envelopes, refresh failures and database errors fail the request. The top-level `skipped` list, when present, applies to all entries.
+
+- Supply 1–32 queries, at most 128 KiB of array JSON. Successful result values share an 8 MiB serialized budget. Entries exceeding the remaining budget return an error.
+- Use only `op`, `name`, `file` and `limit` in entries. Row limits range from 1 to 500. Effect traces keep their own [traversal bounds](architecture.md#evidence).
+- Supported operations are symbols, definitions, references, types, implementations, imports, diagnostics, callers, callees, impact, effects and the five property queries. Nested batches, root overrides, provider calls, maintenance and edits return entry errors. Parser reads may populate internal index and trace caches.
+- Top-level `timings_us.refresh` includes discovery, indexing and generation work. Its `scan` component measures file enumeration and metadata checks. Per-entry `row_sql` measures fact-row statements including row decoding. `resolution` covers the remaining query work, including validation, other SQL and package resolution. Timings exclude transport.
+
+## Faster repeated reads
+
+Add `--watch` to a parser read or batch, or set `"watch":true` in the outer MCP arguments. This opts **only that request** into snapshot reuse. Events may arrive late. Omit the option for immediate metadata checks after an edit. Run `astlynx verify "$root"` to rediscover files and rehash contents.
+
+```sh
+astlynx callers "$root" persist --watch --json
+astlynx batch "$root" '[{"op":"symbols"},{"op":"imports"}]' --watch
+```
+
+On macOS and Linux, a clean watch can skip enumeration for up to five seconds from registration. The next request after expiry reconciles metadata even if notifications were missed. The JSON `refresh` field reports `scan` for ordinary batches, `watch-scan` for a new watch and scan, `watch-hit` for reuse or `fallback` when registration is unavailable. See [watch limits](architecture.md#request-and-snapshot).
 
 ## Disambiguate a symbol
 

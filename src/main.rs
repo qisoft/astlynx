@@ -1,5 +1,5 @@
 use anyhow::{bail, ensure, Context, Result};
-use astlynx::Ledger;
+use astlynx::{batch, Ledger};
 use serde_json::{json, Value};
 use std::{
     env, fs,
@@ -18,7 +18,7 @@ use std::{
     thread,
     time::Duration,
 };
-const OPS:&str="languages index status verify clean compact doctor symbols definitions references types implementations imports callers callees impact diagnostics effects purity determinism idempotence transactions invariants dependency lsp rename apply";
+const OPS:&str="batch languages index status verify clean compact doctor symbols definitions references types implementations imports callers callees impact diagnostics effects purity determinism idempotence transactions invariants dependency lsp rename apply";
 fn home() -> Result<PathBuf> {
     let p =
         if let Some(path) = env::var_os("ASTLYNX_HOME").or_else(|| env::var_os("SEMLEDGER_HOME")) {
@@ -108,6 +108,12 @@ fn serve(dir: PathBuf) -> Result<()> {
     Ok(())
 }
 fn call(home: &Path, q: Value) -> Result<Value> {
+    if q["op"] == "batch" {
+        ensure!(
+            serde_json::to_vec(&q)?.len() < 1024 * 1024,
+            "batch exceeds transport limit"
+        );
+    }
     let socket = home.join("sock");
     let mut conn = match UnixStream::connect(&socket) {
         Ok(s) => s,
@@ -176,7 +182,26 @@ fn mcp(home: &Path) -> Result<()> {
             }
             "ping" => json!({}),
             "tools/list" => {
-                json!({"tools":[{"name":"astlynx","description":"Local code queries. Always supply absolute root. Compact rewrites the shared database for all roots. Optional file selects a definition for definitions, effects and property queries. Use name for symbol queries. Dependency: module, exported name, optional importer file and require flag. LSP: file, method, 1-based line and UTF-16 column. Rename returns preview only. Apply writes files using approved token.","inputSchema":{"type":"object","required":["root","op"],"properties":{"root":{"type":"string"},"op":{"type":"string","enum":OPS.split_whitespace().collect::<Vec<_>>()},"file":{"type":"string"},"module":{"type":"string"},"require":{"type":"boolean"},"method":{"type":"string"},"provider":{"type":"string"},"name":{"type":"string"},"new_name":{"type":"string"},"token":{"type":"string"},"line":{"type":"integer"},"column":{"type":"integer"},"limit":{"type":"integer"}}}}]})
+                json!({"tools":[{
+                    "name":"astlynx",
+                    "description":"Local code queries. Always supply absolute root. Batch runs read-only parser queries on one generation. Watch opts into potentially stale parser reads for up to five seconds. Compact rewrites the shared database for all roots. Optional file selects a definition for definitions, effects and property queries. Use name for symbol queries. Dependency: module, exported name, optional importer file and require flag. LSP: file, method, 1-based line and UTF-16 column. Rename returns preview only. Apply writes files using approved token.",
+                    "inputSchema":{"type":"object","required":["root","op"],"properties":{
+                        "root":{"type":"string"},
+                        "op":{"type":"string","enum":OPS.split_whitespace().collect::<Vec<_>>()},
+                        "watch":{"type":"boolean"},
+                        "queries":{
+                            "type":"array","minItems":1,"maxItems":batch::MAX_QUERIES,
+                            "items":{"type":"object","required":["op"],"additionalProperties":false,
+                                "properties":{"op":{"type":"string","enum":batch::READS},
+                                    "name":{"type":"string"},"file":{"type":"string"},
+                                    "limit":{"type":"integer","minimum":1,"maximum":500}}}
+                        },
+                        "file":{"type":"string"},"module":{"type":"string"},"require":{"type":"boolean"},
+                        "method":{"type":"string"},"provider":{"type":"string"},"name":{"type":"string"},
+                        "new_name":{"type":"string"},"token":{"type":"string"},
+                        "line":{"type":"integer"},"column":{"type":"integer"},"limit":{"type":"integer"}
+                    }}
+                }]})
             }
             "tools/call" if req["params"]["name"] == "astlynx" => {
                 let args = &req["params"]["arguments"];
@@ -208,7 +233,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if matches!(op.as_str(), "" | "--help" | "help" | "-h") {
-        println!("astlynx --version\nastlynx OP ROOT [NAME] [--json] [--limit N]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nService: serve | stop | mcp");
+        println!("astlynx --version\nastlynx OP ROOT [NAME] [--json] [--limit N] [--watch]\nastlynx batch ROOT JSON_ARRAY|- [--watch]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nService: serve | stop | mcp");
         return Ok(());
     }
     let dir = home()?;
@@ -238,6 +263,7 @@ fn main() -> Result<()> {
     while let Some(a) = args.next() {
         match a.as_str() {
             "--json" => as_json = true,
+            "--watch" => q["watch"] = json!(true),
             "--from" => q["file"] = json!(args.next().context("importer path")?),
             "--require" => q["require"] = json!(true),
             "--limit" => q["limit"] = json!(args.next().context("limit")?.parse::<u64>()?),
@@ -246,6 +272,18 @@ fn main() -> Result<()> {
         }
     }
     match op.as_str() {
+        "batch" => {
+            ensure!(values.len() == 1, "expected JSON array or - for stdin");
+            let mut raw = values.pop().unwrap();
+            if raw == "-" {
+                raw.clear();
+                io::stdin()
+                    .take(batch::MAX_INPUT as u64 + 1)
+                    .read_to_string(&mut raw)?;
+            }
+            ensure!(raw.len() <= batch::MAX_INPUT, "batch exceeds 128 KiB");
+            q["queries"] = serde_json::from_str(&raw).context("invalid batch JSON")?;
+        }
         "dependency" => {
             ensure!(values.len() == 2, "expected MODULE NAME");
             q["module"] = json!(values[0]);

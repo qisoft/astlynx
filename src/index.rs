@@ -14,6 +14,7 @@ pub fn open(home: &Path) -> Result<Connection> {
  CREATE TABLE IF NOT EXISTS files(root TEXT,path TEXT,stamp TEXT,blob TEXT,PRIMARY KEY(root,path));
  CREATE INDEX IF NOT EXISTS by_blob ON files(root,blob);
  CREATE TABLE IF NOT EXISTS baseline(base TEXT,path TEXT,oid TEXT,PRIMARY KEY(base,path));
+ CREATE TABLE IF NOT EXISTS watched(root TEXT PRIMARY KEY,token TEXT);
  CREATE TABLE IF NOT EXISTS roots(root TEXT PRIMARY KEY,base TEXT,config TEXT);
  CREATE TABLE IF NOT EXISTS memo(root TEXT,name TEXT,result TEXT,PRIMARY KEY(root,name));
  CREATE TABLE IF NOT EXISTS deps(root TEXT,name TEXT,target TEXT,PRIMARY KEY(root,target,name));",
@@ -80,7 +81,7 @@ pub(crate) fn git(root: &Path, args: &[&str]) -> String {
         .unwrap_or_default()
 }
 pub fn clean(c: &Connection, r: &str) -> Result<()> {
-    for table in ["files", "roots", "memo", "deps", "library_refs"] {
+    for table in ["watched", "files", "roots", "memo", "deps", "library_refs"] {
         c.execute(&format!("DELETE FROM {table} WHERE root=?"), [r])?;
     }
     c.execute_batch(
@@ -169,11 +170,12 @@ fn baseline(
     Ok(())
 }
 pub fn refresh(
-    cache: &scan::Cache,
+    ledger: &Ledger,
     c: &Connection,
     root: &Path,
     modules: &[languages::Language],
     op: &str,
+    watched: bool,
 ) -> Result<Value> {
     let force = matches!(op, "apply" | "rename" | "verify");
     let r = root.to_str().context("non UTF-8 root")?;
@@ -188,6 +190,17 @@ pub fn refresh(
         &modules.iter().map(|m| &m.key).collect::<Vec<_>>(),
     )?);
     let baseline_key = format!("{base}:{registry}");
+    let ticket = if watched {
+        if let Some(mut status) = ledger.watches.lookup(c, r, &baseline_key)? {
+            status["refresh"] = json!("watch-hit");
+            status["scan_us"] = json!(0);
+            return Ok(status);
+        }
+        watch::Ticket::arm(root)
+    } else {
+        None
+    };
+    let before = c.total_changes();
     let has_memo: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM memo WHERE root=?)",
         [r],
@@ -210,7 +223,12 @@ pub fn refresh(
     let mut skipped = vec![];
     let mut seen = HashSet::new();
     let mut added_path = false;
-    for (path, meta) in cache.entries(root, &baseline_key, modules, force)? {
+    let start = std::time::Instant::now();
+    let entries = ledger
+        .scans
+        .entries(root, &baseline_key, modules, force || watched)?;
+    let scan_us = start.elapsed().as_micros();
+    for (path, meta) in entries {
         if std::time::Instant::now() >= next_check {
             ensure!(lsp::rss() < budget(), "process tree exceeded memory budget");
             next_check = std::time::Instant::now() + std::time::Duration::from_millis(400);
@@ -363,8 +381,30 @@ pub fn refresh(
         )?;
         baseline(c, root, &baseline_key, head, modules)?;
     }
-    if !force && !matches!(op, "index" | "status") {
+    if c.total_changes() != before {
+        c.execute("DELETE FROM watched WHERE root=?", [r])?;
+    }
+    let summary = force || matches!(op, "index" | "status");
+    if !summary && !watched && op != "batch" {
         return Ok(json!({"skipped":skipped}));
+    }
+    let generation = hash(&serde_json::to_vec(&(config, &snapshot))?);
+    if !summary {
+        let mode = if ticket.is_some() {
+            "watch-scan"
+        } else if watched {
+            "fallback"
+        } else {
+            "scan"
+        };
+        let status =
+            json!({"skipped":skipped,"generation":generation,"scan_us":scan_us,"refresh":mode});
+        if let Some(ticket) = ticket {
+            ledger
+                .watches
+                .publish(c, r, baseline_key, &status, ticket)?;
+        }
+        return Ok(status);
     }
     let delta = if !head.is_empty() {
         // Git accounts for checkout-specific EOL rules. Never invoke diff
@@ -415,6 +455,6 @@ pub fn refresh(
     };
     let count: i64 = c.query_row("SELECT count(*) FROM blobs", [], |row| row.get(0))?;
     Ok(
-        json!({"files":snapshot.len(),"parsed":parsed,"reused":reused,"removed":previous.len(),"skipped":skipped,"base":base,"delta":delta,"blobs_global":count,"generation":hash(&serde_json::to_vec(&(config,snapshot))?)}),
+        json!({"files":snapshot.len(),"parsed":parsed,"reused":reused,"removed":previous.len(),"skipped":skipped,"base":base,"delta":delta,"blobs_global":count,"generation":generation}),
     )
 }

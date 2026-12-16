@@ -7,6 +7,7 @@ pub struct Graph<'a> {
     pub c: &'a Connection,
     pub root: &'a str,
     pub config: Value,
+    pub row_time: std::cell::Cell<std::time::Duration>,
     pub paths: bindings::Paths,
 }
 impl Graph<'_> {
@@ -36,6 +37,7 @@ impl Graph<'_> {
         }
         sql.push_str(" ORDER BY path,line,col LIMIT ?6");
         let (path, owner) = scope.unwrap_or_default();
+        let start = std::time::Instant::now();
         let mut stmt = self.c.prepare_cached(&sql)?;
         let rows = stmt
             .query_map(params![self.root, kind, name, path, owner, limit], |r| {
@@ -49,6 +51,7 @@ impl Graph<'_> {
                 }))
             })?
             .collect::<rusqlite::Result<_>>()?;
+        self.row_time.set(self.row_time.get() + start.elapsed());
         Ok(rows)
     }
     fn module(&self, site: &Value) -> Result<String> {
@@ -161,6 +164,14 @@ impl Graph<'_> {
     }
 
     pub fn query(&self, op: &str, name: &str, limit: usize, file: &str) -> Result<Value> {
+        ensure!(
+            !name.is_empty()
+                || matches!(
+                    op,
+                    "symbols" | "imports" | "diagnostics" | "types" | "implementations"
+                ),
+            "name required"
+        );
         let file = if file.is_empty() {
             None
         } else {

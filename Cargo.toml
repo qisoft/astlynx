@@ -32,3 +32,6 @@ flate2 = "1"
 [dev-dependencies]
 wat = "1"
 tree-sitter-python = "0.25"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+notify = "8.2"

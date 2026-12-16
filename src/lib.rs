@@ -6,6 +6,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+pub mod batch;
 mod bindings;
 mod graph;
 mod index;
@@ -15,6 +16,7 @@ mod packages;
 pub mod parser;
 mod rename;
 mod scan;
+mod watch;
 fn hash(data: &[u8]) -> String {
     blake3::hash(data).to_hex().to_string()
 }
@@ -37,6 +39,7 @@ pub fn budget() -> u64 {
 }
 pub struct Ledger {
     scans: scan::Cache,
+    watches: watch::Cache,
     languages: languages::Cache,
     pub home: PathBuf,
     pub modules: Vec<parser::Module>,
@@ -45,6 +48,7 @@ impl Ledger {
     pub fn new(home: PathBuf) -> Self {
         Self {
             scans: Default::default(),
+            watches: Default::default(),
             home,
             modules: vec![],
             languages: Default::default(),
@@ -72,6 +76,14 @@ impl Ledger {
     fn execute(&self, q: &Value, exclusive: bool) -> Result<Value> {
         let op = strv(q, "op");
         let name = strv(q, "name");
+        if op == "batch" {
+            batch::validate(q)?;
+        }
+        let watched = q["watch"] == true;
+        ensure!(
+            !watched || op == "batch" || batch::READS.contains(&op),
+            "watch requires a parser read"
+        );
         let root = Path::new(strv(q, "root"));
         ensure!(
             root.is_absolute() && root.is_dir(),
@@ -105,11 +117,13 @@ impl Ledger {
             tx.commit()?;
             return Ok(json!({"cleaned":r}));
         }
+        let start = std::time::Instant::now();
         let status = if op == "dependency" {
             json!({"skipped":[]})
         } else {
-            index::refresh(&self.scans, &tx, &root, &modules, op)?
+            index::refresh(self, &tx, &root, &modules, op, watched)?
         };
+        let refresh_us = start.elapsed().as_micros();
         let result = match op {
             "status" | "index" | "verify" => status.clone(),
             "apply" => rename::apply(&self.home, &root, &status["generation"], strv(q, "token"))?,
@@ -119,7 +133,7 @@ impl Ledger {
                 if v.get("result").is_some() {
                     let tx =
                         c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                    let fresh = index::refresh(&self.scans, &tx, &root, &modules, "verify")?;
+                    let fresh = index::refresh(self, &tx, &root, &modules, "verify", false)?;
                     ensure!(
                         fresh["generation"] == status["generation"],
                         "workspace changed during preview"
@@ -137,15 +151,8 @@ impl Ledger {
                 return Ok(v);
             }
             _ => {
-                ensure!(
-                    !name.is_empty()
-                        || matches!(
-                            op,
-                            "symbols" | "imports" | "diagnostics" | "types" | "implementations"
-                        ),
-                    "name required"
-                );
                 let graph = graph::Graph {
+                    row_time: Default::default(),
                     modules: &modules,
                     paths: bindings::Paths::load(r),
                     c: &tx,
@@ -160,7 +167,9 @@ impl Ledger {
                         read_json(&path, json!({}))?
                     },
                 };
-                if op == "dependency" {
+                if op == "batch" {
+                    batch::run(&graph, q, &status, refresh_us)?
+                } else if op == "dependency" {
                     graph.dependency(q)?
                 } else {
                     graph.query(
@@ -172,8 +181,18 @@ impl Ledger {
                 }
             }
         };
-        tx.commit()?;
+        if status["refresh"] == "watch-hit" {
+            // A delayed event can pair older facts with live resolver inputs.
+            // Keep any new memos local to this request.
+            tx.rollback()?;
+        } else {
+            tx.commit()?;
+        }
         let mut result = result;
+        if watched && op != "batch" {
+            result["refresh"] = status["refresh"].clone();
+            result["generation"] = status["generation"].clone();
+        }
         if status["skipped"] != json!([]) {
             result["skipped"] = status["skipped"].clone();
         }
