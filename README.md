@@ -62,6 +62,9 @@ A retry could emit a second `order.created` event. Whether the insert creates a 
 ```sh
 astlynx idempotence "$root" retry
 astlynx impact "$root" saveOrder
+astlynx path "$root" retry saveOrder
+astlynx path "$root" retry --to-effect db.write
+astlynx explain "$root" checkout
 astlynx effects "$root" checkout --from orders.ts --json
 ```
 
