@@ -14,6 +14,7 @@ pub mod languages;
 mod lsp;
 mod packages;
 pub mod parser;
+mod path;
 mod rename;
 mod scan;
 mod watch;
@@ -75,7 +76,6 @@ impl Ledger {
     }
     fn execute(&self, q: &Value, exclusive: bool) -> Result<Value> {
         let op = strv(q, "op");
-        let name = strv(q, "name");
         if op == "batch" {
             batch::validate(q)?;
         }
@@ -172,12 +172,7 @@ impl Ledger {
                 } else if op == "dependency" {
                     graph.dependency(q)?
                 } else {
-                    graph.query(
-                        op,
-                        name,
-                        q["limit"].as_u64().unwrap_or(40).clamp(1, 500) as usize,
-                        strv(q, "file"),
-                    )?
+                    graph.query(q, q["limit"].as_u64().unwrap_or(40).clamp(1, 500) as usize)?
                 }
             }
         };
@@ -195,6 +190,9 @@ impl Ledger {
         }
         if status["skipped"] != json!([]) {
             result["skipped"] = status["skipped"].clone();
+            if matches!(op, "path" | "explain") {
+                result["incomplete"] = json!(true);
+            }
         }
         Ok(result)
     }

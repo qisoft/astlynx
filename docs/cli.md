@@ -29,6 +29,9 @@ The trace links handle on line 3 to submit on line 2 and persist on line 1. The 
 | `symbols ROOT [NAME]`, `definitions ROOT NAME`, `references ROOT NAME` | Declaration and identifier candidates |
 | `imports ROOT`, `types ROOT [NAME]`, `implementations ROOT [NAME]` | Import statements, explicit annotations and inheritance candidates |
 | `callers ROOT NAME`, `callees ROOT NAME`, `impact ROOT NAME` | Incoming, outgoing and transitive incoming call sites |
+| `path ROOT SOURCE TARGET [--from FILE]` | One inferred path to a project definition |
+| `path ROOT SOURCE --to-effect KIND [--from FILE]` | One chain to matching effect evidence |
+| `explain ROOT SYMBOL [--from FILE]` | Definition, resolved direct project callees, effects and property risks |
 | `diagnostics ROOT` | Syntax diagnostics and separate partial-extraction locations |
 | `dependency ROOT MODULE NAME [--from FILE] [--require]` | Trace an installed JS/TS export and its calls without scanning the project |
 | `effects ROOT NAME [--from FILE]` | Direct and reachable sites with evidence and bounds |
@@ -85,6 +88,34 @@ astlynx effects "$root" randomChance --from src/vs/base/common/numbers.ts --json
 ```
 
 Local JS/TS imports can resolve a runtime `.js` specifier to a TypeScript file. Competing source files or multiple declarations in the selected file can still leave an unknown result. A file scope selects the starting definition. It does not confine transitive calls to that file.
+
+## Trace a call or effect
+
+Use the disposable project above to inspect a single route or summarize the starting function.
+
+```sh
+astlynx path "$root" handle persist
+astlynx path "$root" handle --to-effect db.write --from orders.ts --json
+astlynx explain "$root" submit
+```
+
+The first query follows `handle` → `submit` → `persist`. Each resolved project step records the call location, the expression in `via` and the destination in `definition`. The effect query continues to `db.insert` and reports the site's evidence and reason. A contract can supply evidence at a definition without a call. A path from a symbol to itself has zero steps.
+
+A `found` result shows one representative chain. Execution remains unverified. A `no_known_path` result has unknown evidence and cannot establish absence. Check `boundaries` for ambiguity, dynamic dispatch, missing imports and cycles. Use `--from` to select the starting file. The walk follows the same import and spelling rules as `effects`, including installed packages for effect searches. Symbol targets use the definition name, even for an aliased import.
+
+`incomplete` flags known gaps such as skipped files, cycles or unknown calls, even when a path was found. The walk expands at most 256 project definitions through 32 call levels and sets `truncated` on traversal limits. `--limit` caps displayed and JSON rows per section (boundaries for path, callees and effects for explain). `output_limited` indicates omitted rows. The selected path stays intact.
+
+MCP accepts these arguments. The default response contains JSON. Add `"format":"text"` for the CLI rendering.
+
+```json
+{"op":"path","root":"/absolute/path/to/checkout","name":"handle","target":"persist"}
+```
+```json
+{"op":"path","root":"/absolute/path/to/checkout","name":"handle","to_effect":"db.write","file":"orders.ts"}
+```
+```json
+{"op":"explain","root":"/absolute/path/to/checkout","name":"submit","format":"text"}
+```
 
 ## Storage and upgrades
 

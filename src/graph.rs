@@ -22,6 +22,24 @@ impl Graph<'_> {
         scope: Option<(&str, &str)>,
         limit: usize,
     ) -> Result<Vec<Value>> {
+        let mut rows = Vec::new();
+        self.visit_rows(kind, name, scope, Some(limit), |row| {
+            rows.push(row);
+            Ok(true)
+        })?;
+        Ok(rows)
+    }
+
+    // When candidates can be discarded or expanded, let the visitor stop at
+    // the first extra output row instead of limiting the input candidates.
+    fn visit_rows(
+        &self,
+        kind: &str,
+        name: &str,
+        scope: Option<(&str, &str)>,
+        limit: Option<usize>,
+        mut visit: impl FnMut(Value) -> Result<bool>,
+    ) -> Result<()> {
         let mut sql=String::from("SELECT path,line,col,name,owner,detail FROM facts t JOIN blobs b ON b.seq=t.blob JOIN files f ON f.blob=b.id WHERE f.root=?1 AND kind=?2");
         if !name.is_empty() {
             sql.push_str(" AND name=?3")
@@ -37,22 +55,28 @@ impl Graph<'_> {
         }
         sql.push_str(" ORDER BY path,line,col LIMIT ?6");
         let (path, owner) = scope.unwrap_or_default();
-        let start = std::time::Instant::now();
+        let mut start = std::time::Instant::now();
+        let limit = limit.map_or(-1, |n| n as i64);
         let mut stmt = self.c.prepare_cached(&sql)?;
-        let rows = stmt
-            .query_map(params![self.root, kind, name, path, owner, limit], |r| {
-                Ok(json!({
-                    "path":r.get::<_,String>(0)?,
-                    "line":r.get::<_,i64>(1)?,
-                    "column":r.get::<_,i64>(2)?,
-                    "name":r.get::<_,String>(3)?,
-                    "owner":r.get::<_,String>(4)?,
-                    "detail":r.get::<_,String>(5)?
-                }))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
+        let rows = stmt.query_map(params![self.root, kind, name, path, owner, limit], |r| {
+            Ok(json!({
+                "path":r.get::<_,String>(0)?,
+                "line":r.get::<_,i64>(1)?,
+                "column":r.get::<_,i64>(2)?,
+                "name":r.get::<_,String>(3)?,
+                "owner":r.get::<_,String>(4)?,
+                "detail":r.get::<_,String>(5)?
+            }))
+        })?;
+        for row in rows {
+            self.row_time.set(self.row_time.get() + start.elapsed());
+            if !visit(row?)? {
+                return Ok(());
+            }
+            start = std::time::Instant::now();
+        }
         self.row_time.set(self.row_time.get() + start.elapsed());
-        Ok(rows)
+        Ok(())
     }
     fn module(&self, site: &Value) -> Result<String> {
         let bindings = self.rows(
@@ -155,15 +179,21 @@ impl Graph<'_> {
 
     fn callers(&self, name: &str, limit: usize) -> Result<Vec<Value>> {
         let mut rows = self.rows("calls", name, None, limit)?;
-        for site in self.rows("imported", name, None, limit)? {
-            if self.local_import(&site, &self.module(&site)?)?.is_some() {
-                rows.push(site);
-            }
+        if rows.len() < limit {
+            self.visit_rows("imported", name, None, None, |site| {
+                if self.local_import(&site, &self.module(&site)?)?.is_some() {
+                    rows.push(site);
+                }
+                Ok(rows.len() < limit)
+            })?;
         }
         Ok(rows)
     }
 
-    pub fn query(&self, op: &str, name: &str, limit: usize, file: &str) -> Result<Value> {
+    pub fn query(&self, q: &Value, limit: usize) -> Result<Value> {
+        let op = strv(q, "op");
+        let name = strv(q, "name");
+        let file = strv(q, "file");
         ensure!(
             !name.is_empty()
                 || matches!(
@@ -179,6 +209,8 @@ impl Graph<'_> {
                 matches!(
                     op,
                     "definitions"
+                        | "path"
+                        | "explain"
                         | "effects"
                         | "purity"
                         | "determinism"
@@ -215,19 +247,20 @@ impl Graph<'_> {
             }
             "callers" => rows = self.callers(name, limit + 1)?,
             "callees" => {
-                for d in self.rows("definitions", name, None, limit + 1)? {
+                self.visit_rows("definitions", name, None, None, |d| {
                     for kind in ["calls", "imported"] {
                         rows.extend(self.rows(
                             kind,
                             "",
                             Some((strv(&d, "path"), &key(&d))),
-                            limit + 1,
+                            limit + 1 - rows.len(),
                         )?);
+                        if rows.len() > limit {
+                            return Ok(false);
+                        }
                     }
-                    if rows.len() > limit {
-                        break;
-                    }
-                }
+                    Ok(true)
+                })?;
             }
             "impact" => {
                 let mut queue = VecDeque::from([name.to_string()]);
@@ -245,8 +278,9 @@ impl Graph<'_> {
                     }
                 }
             }
+            "path" | "explain" => return self.trace(q, file, limit),
             "effects" | "purity" | "determinism" | "idempotence" | "transactions"
-            | "invariants" => return self.effects(name, None, file),
+            | "invariants" => return self.effects(name, None, file, None),
             _ => bail!("unsupported operation {op}"),
         }
         let truncated = rows.len() > limit;
@@ -265,9 +299,15 @@ impl Graph<'_> {
             !strv(q, "module").is_empty() && !strv(q, "name").is_empty(),
             "module and export name required"
         );
-        self.effects(strv(q, "name"), Some(q), None)
+        self.effects(strv(q, "name"), Some(q), None, None)
     }
-    fn effects(&self, name: &str, request: Option<&Value>, file: Option<String>) -> Result<Value> {
+    pub(crate) fn effects(
+        &self,
+        name: &str,
+        request: Option<&Value>,
+        file: Option<String>,
+        mut trace: Option<&mut path::Trace>,
+    ) -> Result<Value> {
         let mut libraries = packages::Libraries::new(
             self.modules,
             self.c,
@@ -276,7 +316,7 @@ impl Graph<'_> {
             request.is_some_and(|q| q["require"] == true),
         );
         let p = params![self.root, name];
-        if request.is_none() && file.is_none() {
+        if request.is_none() && file.is_none() && trace.is_none() {
             if let Some(data) = self
                 .c
                 .query_row("SELECT result FROM memo WHERE root=? AND name=?", p, |r| {
@@ -304,7 +344,7 @@ impl Graph<'_> {
                 &mut events,
             );
         }
-        while let Some((symbol, chain, bound)) = queue.pop_front() {
+        while let Some((symbol, mut chain, bound)) = queue.pop_front() {
             if expanded.len() >= 256 || events.len() >= 256 || chain.len() > 32 {
                 truncated = true;
                 break;
@@ -316,14 +356,17 @@ impl Graph<'_> {
                 continue;
             }
             let d = &defs[0];
-            if !expanded.insert((symbol.clone(), strv(d, "path").to_owned())) {
-                continue;
-            }
             if let Some(caller) = chain.last() {
                 if self.family(strv(caller, "path")) != self.family(strv(d, "path")) {
                     events.push(json!({"chain":chain,"kind":"unresolved","evidence":"unknown","reason":"cross-language spelling","target":symbol}));
                     continue;
                 }
+            }
+            if !expanded.insert((symbol.clone(), strv(d, "path").to_owned())) {
+                continue;
+            }
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.visit(d, &mut chain);
             }
             let id = key(d);
             let scope = Some((strv(d, "path"), id.as_str()));
@@ -531,7 +574,7 @@ impl Graph<'_> {
             libraries.attach(&mut result)?;
             return Ok(result);
         }
-        if file.is_some() {
+        if file.is_some() || trace.is_some() {
             return Ok(result);
         }
         self.c

@@ -63,7 +63,7 @@ fn read(graph: &graph::Graph, value: &Value) -> Result<Value> {
     } = Query::deserialize(value)?;
     ensure!(READS.contains(&op), "expected a read-only parser operation");
     ensure!((1..=500).contains(&limit), "limit must be 1 to 500");
-    graph.query(op, name, limit, file)
+    graph.query(&json!({"op":op,"name":name,"file":file}), limit)
 }
 
 pub(crate) fn run(
