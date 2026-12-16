@@ -1748,3 +1748,217 @@ fn git_diff_keeps_existing_tests_for_deleted_imports() {
         "{v}"
     );
 }
+
+#[test]
+fn batch_is_bounded_and_isolates_invalid_operations() {
+    let s = Sandbox::new();
+    s.write(
+        "a.ts",
+        "function target() { db.insert(42) }\nfunction caller() { target() }",
+    );
+    let queries = json!([
+        {"op":"symbols","limit":1}, {"op":"clean"}, {"op":"apply","token":"ignored"},
+        {"op":"batch"}, {"op":"rename"}, {"op":"lsp"}, {"op":"index"},
+        {"op":"symbols","root":s.root}, {"op":"definitions"}, {"op":"symbols","limit":501},
+        {"op":"effects","name":"caller","file":"a.ts"}, {"op":"callers","name":"target"}
+    ]);
+    let v = s.get("batch", &queries.to_string());
+    assert_eq!(v["refresh"], "scan");
+    assert_eq!(v["generation"], s.get("verify", "")["generation"]);
+    assert!(v["timings_us"]["scan"].is_number());
+    let rows = v["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 12);
+    assert_eq!(rows[0]["result"]["truncated"], true);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row["index"], i);
+        assert!(row["timings_us"]["row_sql"].is_number());
+        assert!(row["timings_us"]["resolution"].is_number());
+        assert_eq!(row["error"].is_string(), (1..10).contains(&i));
+    }
+    assert_eq!(kinds(&rows[10]["result"]), ["db.write"]);
+    assert_eq!(rows[11]["result"], s.get("callers", "target"));
+    let too_large = json!({"root":s.root, "op":"batch", "queries":[{"op":"symbols","name":"a".repeat(128 * 1024)}]});
+    let err = Ledger::new(s.dir.path().to_owned())
+        .query(&too_large)
+        .unwrap_err();
+    assert!(err.to_string().contains("128 KiB"));
+    for input in [
+        json!([]),
+        json!({}),
+        json!(vec![json!({"op":"symbols"}); 33]),
+    ] {
+        let out = s
+            .cmd()
+            .arg("batch")
+            .arg(&s.root)
+            .arg(input.to_string())
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("queries"));
+    }
+}
+
+#[test]
+fn batch_stdin_and_mcp_share_the_same_generation() {
+    let s = Sandbox::new();
+    s.write("a.py", "def target(): return 42");
+    let input = json!([{"op":"definitions","name":"target"}]);
+    let pipe = |args: &[&str], data: &str| {
+        let mut child = s
+            .cmd()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{data}").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let cli: Value = serde_json::from_str(&pipe(
+        &["batch", s.root.to_str().unwrap(), "-"],
+        &input.to_string(),
+    ))
+    .unwrap();
+    let request = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"astlynx",
+        "arguments":{"root":s.root,"op":"batch","queries":input,"watch":true}}});
+    let out = pipe(
+        &["mcp"],
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list"}}
+{request}"#
+        ),
+    );
+    let mut replies = out
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap());
+    let list = replies.next().unwrap();
+    let schema = &list["result"]["tools"][0]["inputSchema"]["properties"];
+    assert_eq!(schema["queries"]["maxItems"], 32);
+    assert!(schema["op"]["enum"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("batch")));
+    let response = replies.next().unwrap();
+    let mcp: Value =
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(cli["generation"], mcp["generation"]);
+    assert_eq!(cli["results"][0]["result"], mcp["results"][0]["result"]);
+}
+
+#[test]
+fn batch_observes_edits_replacements_creates_and_deletes() {
+    let s = Sandbox::new();
+    let query = r#"[{"op":"symbols"},{"op":"definitions","name":"new"}]"#;
+    let check = |names: &[&str]| {
+        let v = s.get("batch", query);
+        let items = v["results"][0]["result"]["items"].as_array().unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            names
+        );
+        assert_eq!(
+            v["results"][1]["result"]["items"].as_array().unwrap().len(),
+            usize::from(names.contains(&"new"))
+        );
+        v["generation"].clone()
+    };
+    s.write("a.ts", "function old() {}");
+    let first = check(&["old"]);
+    s.write("a.ts", "function new() {}");
+    assert_ne!(first, check(&["new"]));
+    s.write("temp", "function alt() {}");
+    fs::rename(s.root.join("temp"), s.root.join("a.ts")).unwrap();
+    let replaced = check(&["alt"]);
+    s.write("b.ts", "function new() {}");
+    check(&["alt", "new"]);
+    fs::remove_file(s.root.join("b.ts")).unwrap();
+    assert_eq!(replaced, check(&["alt"]));
+    assert_eq!(replaced, s.get("verify", "")["generation"]);
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn watched_queries_reconcile_and_never_relax_default_reads() {
+    use std::time::{Duration, Instant};
+    let s = Sandbox::new();
+    let watched = || {
+        let out = s
+            .cmd()
+            .arg("symbols")
+            .arg(&s.root)
+            .args(["--watch", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let await_hit = |name: &str| {
+        let start = Instant::now();
+        loop {
+            let v = watched();
+            let found = v["items"][0]["name"].as_str().unwrap_or("");
+            if v["refresh"] == "watch-hit" && found == name {
+                return v["generation"].clone();
+            }
+            assert!(start.elapsed() < Duration::from_secs(4), "{v}");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    s.write("a.ts", "function old() {}");
+    s.get("index", "");
+    let first = await_hit("old");
+    s.write("a.ts", "function new() {}");
+    assert_ne!(first, await_hit("new"));
+    s.write("temp", "function alt() {}");
+    fs::rename(s.root.join("temp"), s.root.join("a.ts")).unwrap();
+    let replaced = await_hit("alt");
+    fs::remove_file(s.root.join("a.ts")).unwrap();
+    await_hit("");
+    s.write("b.ts", "function alt() {}");
+    assert_ne!(replaced, await_hit("alt"));
+    s.write("b.ts", "function end() {}");
+    assert_eq!(s.get("symbols", "")["items"][0]["name"], "end");
+    assert_eq!(watched()["generation"], s.get("verify", "")["generation"]);
+    s.get("clean", "");
+    assert_eq!(watched()["refresh"], "watch-scan");
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn watched_batches_keep_aliases_with_the_matching_generation() {
+    let s = Sandbox::new();
+    s.write("read.ts", "export function save(){db.read()}");
+    s.write("write.ts", "export function save(){db.insert(1)}");
+    s.write(
+        "client.ts",
+        "import {save} from '@store'; function submit(){save()}",
+    );
+    let requests =
+        r#"[{"op":"effects","name":"submit","file":"client.ts"},{"op":"callers","name":"save"}]"#;
+    let mut previous = Value::Null;
+    for (name, kind) in [("read", "db.read"), ("write", "db.write")] {
+        s.write(
+            "tsconfig.json",
+            &json!({"compilerOptions":{"paths":{"@store":[name]}}}).to_string(),
+        );
+        let fresh = s.get("batch", requests);
+        assert_ne!(fresh["generation"], previous);
+        previous = fresh["generation"].clone();
+        for _ in 0..2 {
+            let v = s.query_with(&s.root, "batch", requests, &["--watch"]);
+            assert_eq!(v["generation"], previous);
+            assert_eq!(kinds(&v["results"][0]["result"]), [kind], "{v}");
+            assert_eq!(v["results"][1]["result"]["items"][0]["path"], "client.ts");
+        }
+    }
+}

@@ -5,7 +5,9 @@ use serde_json::{json, Value};
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
+pub mod batch;
 mod bindings;
 mod changes;
 mod graph;
@@ -17,6 +19,7 @@ pub mod parser;
 mod path;
 mod rename;
 mod scan;
+mod watch;
 fn hash(data: &[u8]) -> String {
     blake3::hash(data).to_hex().to_string()
 }
@@ -39,6 +42,7 @@ pub fn budget() -> u64 {
 }
 pub struct Ledger {
     scans: scan::Cache,
+    watches: watch::Cache,
     languages: languages::Cache,
     pub home: PathBuf,
     pub modules: Vec<parser::Module>,
@@ -47,6 +51,7 @@ impl Ledger {
     pub fn new(home: PathBuf) -> Self {
         Self {
             scans: Default::default(),
+            watches: Default::default(),
             home,
             modules: vec![],
             languages: Default::default(),
@@ -73,7 +78,14 @@ impl Ledger {
     }
     fn execute(&self, q: &Value, exclusive: bool) -> Result<Value> {
         let op = strv(q, "op");
-        let name = strv(q, "name");
+        if op == "batch" {
+            batch::validate(q)?;
+        }
+        let watched = q["watch"] == true;
+        ensure!(
+            !watched || op == "batch" || batch::READS.contains(&op),
+            "watch requires a parser read"
+        );
         let root = Path::new(strv(q, "root"));
         ensure!(
             root.is_absolute() && root.is_dir(),
@@ -89,8 +101,12 @@ impl Ledger {
         ensure!(op != "tests" || changed, "tests requires --changed");
         if changed {
             ensure!(
+                !watched,
+                "Git change queries require a fresh scan without --watch"
+            );
+            ensure!(
                 matches!(op, "diff" | "review" | "impact" | "effects" | "tests")
-                    && name.is_empty()
+                    && strv(q, "name").is_empty()
                     && q.get("file").is_none(),
                 "expected diff, review or impact/effects/tests --changed without a name or file"
             );
@@ -122,11 +138,13 @@ impl Ledger {
             return Ok(json!({"cleaned":r}));
         }
         let base = changed.then(|| changes::resolve(&root, q)).transpose()?;
+        let start = std::time::Instant::now();
         let (status, paths) = if op == "dependency" {
-            (json!({"skipped":[]}), bindings::Paths::default())
+            (json!({"skipped":[]}), Arc::default())
         } else {
-            index::refresh(&self.scans, &tx, &root, &modules, op)?
+            index::refresh(self, &tx, &root, &modules, op, watched)?
         };
+        let refresh_us = start.elapsed().as_micros();
         let result = match op {
             _ if changed => {
                 let mut overlay = tx.savepoint()?;
@@ -150,7 +168,7 @@ impl Ledger {
                 if v.get("result").is_some() {
                     let tx =
                         c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                    let (fresh, _) = index::refresh(&self.scans, &tx, &root, &modules, "verify")?;
+                    let (fresh, _) = index::refresh(self, &tx, &root, &modules, "verify", false)?;
                     ensure!(
                         fresh["generation"] == status["generation"],
                         "workspace changed during preview"
@@ -168,15 +186,8 @@ impl Ledger {
                 return Ok(v);
             }
             _ => {
-                ensure!(
-                    !name.is_empty()
-                        || matches!(
-                            op,
-                            "symbols" | "imports" | "diagnostics" | "types" | "implementations"
-                        ),
-                    "name required"
-                );
                 let graph = graph::Graph {
+                    row_time: Default::default(),
                     modules: &modules,
                     paths,
                     c: &tx,
@@ -191,15 +202,27 @@ impl Ledger {
                         read_json(&path, json!({}))?
                     },
                 };
-                if op == "dependency" {
+                if op == "batch" {
+                    batch::run(&graph, q, &status, refresh_us)?
+                } else if op == "dependency" {
                     graph.dependency(q)?
                 } else {
                     graph.query(q, q["limit"].as_u64().unwrap_or(40).clamp(1, 500) as usize)?
                 }
             }
         };
-        tx.commit()?;
+        if status["refresh"] == "watch-hit" {
+            // A delayed event can pair older facts with live resolver inputs.
+            // Keep any new memos local to this request.
+            tx.rollback()?;
+        } else {
+            tx.commit()?;
+        }
         let mut result = result;
+        if watched && op != "batch" {
+            result["refresh"] = status["refresh"].clone();
+            result["generation"] = status["generation"].clone();
+        }
         if status["skipped"] != json!([]) {
             result["skipped"] = status["skipped"].clone();
             if matches!(op, "path" | "explain") {

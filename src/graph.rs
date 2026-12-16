@@ -10,7 +10,8 @@ pub struct Graph<'a> {
     pub c: &'a Connection,
     pub root: &'a str,
     pub config: Value,
-    pub paths: bindings::Paths,
+    pub row_time: std::cell::Cell<std::time::Duration>,
+    pub paths: Arc<bindings::Paths>,
 }
 impl Graph<'_> {
     fn family(&self, path: &str) -> Option<&str> {
@@ -57,6 +58,7 @@ impl Graph<'_> {
         }
         sql.push_str(" ORDER BY path,line,col LIMIT ?6");
         let (path, owner) = scope.unwrap_or_default();
+        let mut start = std::time::Instant::now();
         let limit = limit.map_or(-1, |n| n as i64);
         let mut stmt = self.c.prepare_cached(&sql)?;
         let rows = stmt.query_map(params![self.root, kind, name, path, owner, limit], |r| {
@@ -70,10 +72,13 @@ impl Graph<'_> {
             }))
         })?;
         for row in rows {
+            self.row_time.set(self.row_time.get() + start.elapsed());
             if !visit(row?)? {
-                break;
+                return Ok(());
             }
+            start = std::time::Instant::now();
         }
+        self.row_time.set(self.row_time.get() + start.elapsed());
         Ok(())
     }
     fn module(&self, site: &Value) -> Result<String> {
@@ -131,6 +136,14 @@ impl Graph<'_> {
         let op = strv(q, "op");
         let name = strv(q, "name");
         let file = strv(q, "file");
+        ensure!(
+            !name.is_empty()
+                || matches!(
+                    op,
+                    "symbols" | "imports" | "diagnostics" | "types" | "implementations"
+                ),
+            "name required"
+        );
         let file = if file.is_empty() {
             None
         } else {

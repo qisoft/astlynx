@@ -468,7 +468,7 @@ pub fn analyze(
     q: &Value,
     commit: &str,
     skipped: &Value,
-    paths: bindings::Paths,
+    paths: Arc<bindings::Paths>,
 ) -> Result<Value> {
     let r = root.to_str().context("invalid root")?;
     let limit = q["limit"].as_u64().unwrap_or(40).clamp(1, 500) as usize;
@@ -499,11 +499,12 @@ pub fn analyze(
         }
     }
     let old = Graph {
+        row_time: Default::default(),
         modules,
         c,
         root: BASE,
         config: config(read)?,
-        paths: inputs.resolve_with(read)?,
+        paths: Arc::new(inputs.resolve_with(read)?),
     };
     let config = config(|p| {
         let path = root.join(p);
@@ -514,6 +515,7 @@ pub fn analyze(
         }
     })?;
     let new = Graph {
+        row_time: Default::default(),
         modules,
         c,
         root: r,

@@ -151,6 +151,8 @@ The server exposes one tool, `astlynx`. Every call includes the absolute checkou
 }
 ```
 
+Use [batch queries](docs/cli.md#batch-queries) to run up to 32 parser reads against one generation. For repeated reads that tolerate delayed edits, [opt into filesystem events](docs/cli.md#faster-repeated-reads).
+
 **Privacy** · The parser runs locally without telemetry. Optional language servers can run project tooling or fetch dependencies. Use them in trusted workspaces. [Provider setup](docs/architecture.md#providers) · [Rename previews](docs/cli.md#optional-semantic-queries)
 
 ## Add a language

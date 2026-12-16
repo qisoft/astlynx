@@ -1,5 +1,5 @@
 use anyhow::{bail, ensure, Context, Result};
-use astlynx::Ledger;
+use astlynx::{batch, Ledger};
 use serde_json::{json, Value};
 use std::{
     env, fs,
@@ -20,7 +20,7 @@ use std::{
 };
 mod output;
 
-const OPS:&str="languages index status verify clean compact doctor symbols definitions references types implementations imports callers callees impact diagnostics diff review tests path explain effects purity determinism idempotence transactions invariants dependency lsp rename apply";
+const OPS:&str="batch languages index status verify clean compact doctor symbols definitions references types implementations imports callers callees impact diagnostics diff review tests path explain effects purity determinism idempotence transactions invariants dependency lsp rename apply";
 fn home() -> Result<PathBuf> {
     let p =
         if let Some(path) = env::var_os("ASTLYNX_HOME").or_else(|| env::var_os("SEMLEDGER_HOME")) {
@@ -114,6 +114,12 @@ fn serve(dir: PathBuf) -> Result<()> {
     Ok(())
 }
 fn call(home: &Path, q: Value) -> Result<Value> {
+    if q["op"] == "batch" {
+        ensure!(
+            serde_json::to_vec(&q)?.len() < 1024 * 1024,
+            "batch exceeds transport limit"
+        );
+    }
     let socket = home.join("sock");
     let mut conn = match UnixStream::connect(&socket) {
         Ok(s) => s,
@@ -194,7 +200,26 @@ fn mcp(home: &Path) -> Result<()> {
             }
             "ping" => json!({}),
             "tools/list" => {
-                let mut tools = json!({"tools":[{"name":"astlynx","description":"Local code queries. Always supply absolute root. Compact rewrites the shared database for all roots. Optional file selects a definition for definitions, effects and property queries. Use name for symbol queries. For Git changes use diff or review, or set changed=true on impact, effects or tests. Optional base defaults to HEAD. Path takes source name and either target or to_effect. Path and explain accept file for source scope and format text for readable output. Dependency: module, exported name, optional importer file and require flag. LSP: file, method, 1-based line and UTF-16 column. Rename returns preview only. Apply writes files using approved token.","inputSchema":{"type":"object","required":["root","op"],"properties":{"root":{"type":"string"},"op":{"type":"string","enum":OPS.split_whitespace().collect::<Vec<_>>()},"file":{"type":"string"},"module":{"type":"string"},"require":{"type":"boolean"},"method":{"type":"string"},"provider":{"type":"string"},"name":{"type":"string"},"target":{"type":"string"},"to_effect":{"type":"string"},"format":{"type":"string","enum":["json","text"]},"base":{"type":"string"},"changed":{"type":"boolean"},"new_name":{"type":"string"},"token":{"type":"string"},"line":{"type":"integer"},"column":{"type":"integer"}}}}]});
+                let mut tools = json!({"tools":[{
+                    "name":"astlynx",
+                    "description":"Local code queries. Always supply absolute root. Batch runs read-only parser queries on one generation. Watch opts into potentially stale parser reads for up to five seconds. Compact rewrites the shared database for all roots. Optional file selects a definition for definitions, effects and property queries. Use name for symbol queries. For Git changes use diff or review, or set changed=true on impact, effects or tests. Optional base defaults to HEAD. Path takes source name and either target or to_effect. Path and explain accept file for source scope and format text for readable output. Dependency: module, exported name, optional importer file and require flag. LSP: file, method, 1-based line and UTF-16 column. Rename returns preview only. Apply writes files using approved token.",
+                    "inputSchema":{"type":"object","required":["root","op"],"properties":{
+                        "root":{"type":"string"},
+                        "op":{"type":"string","enum":OPS.split_whitespace().collect::<Vec<_>>()},
+                        "watch":{"type":"boolean"},
+                        "queries":{
+                            "type":"array","minItems":1,"maxItems":batch::MAX_QUERIES,
+                            "items":{"type":"object","required":["op"],"additionalProperties":false,
+                                "properties":{"op":{"type":"string","enum":batch::READS},
+                                    "name":{"type":"string"},"file":{"type":"string"},
+                                    "limit":{"type":"integer","minimum":1,"maximum":500}}}
+                        },
+                        "file":{"type":"string"},"module":{"type":"string"},"require":{"type":"boolean"},
+                        "method":{"type":"string"},"provider":{"type":"string"},"name":{"type":"string"},
+                        "target":{"type":"string"},"to_effect":{"type":"string"},"format":{"type":"string","enum":["json","text"]},"base":{"type":"string"},"changed":{"type":"boolean"},"new_name":{"type":"string"},"token":{"type":"string"},
+                        "line":{"type":"integer"},"column":{"type":"integer"}
+                    }}
+                }]});
                 output::extend_schema(&mut tools["tools"][0]["inputSchema"]["properties"]);
                 let fields = &mut tools["tools"][0]["inputSchema"]["properties"];
                 fields["verify_lsp"] = json!({"type":"boolean","description":"Verify the first ambiguous call in callers, callees or impact using a language server."});
@@ -231,7 +256,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if matches!(op.as_str(), "" | "--help" | "help" | "-h") {
-        println!("astlynx --version\nastlynx OP ROOT [NAME] [--json] [--limit N]\nastlynx diff|review ROOT [--base REF]\nastlynx impact|effects|tests ROOT --changed [--base REF]\nastlynx path ROOT SOURCE (TARGET | --to-effect KIND) [--from FILE]\nastlynx explain ROOT SYMBOL [--from FILE]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nastlynx model list | check SOURCE | install SOURCE | remove ID\nService: serve | stop | mcp");
+        println!("astlynx --version\nastlynx OP ROOT [NAME] [--json] [--limit N] [--watch]\nastlynx batch ROOT JSON_ARRAY|- [--watch]\nastlynx diff|review ROOT [--base REF]\nastlynx impact|effects|tests ROOT --changed [--base REF]\nastlynx path ROOT SOURCE (TARGET | --to-effect KIND) [--from FILE]\nastlynx explain ROOT SYMBOL [--from FILE]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nastlynx model list | check SOURCE | install SOURCE | remove ID\nService: serve | stop | mcp");
         println!("{}", output::HELP);
         println!("astlynx callers|callees|impact ROOT NAME [--from FILE] [--verify-lsp]");
         return Ok(());
@@ -270,6 +295,7 @@ fn main() -> Result<()> {
             "--base" => q["base"] = json!(args.next().context("base revision")?),
             "--changed" => q["changed"] = json!(true),
             "--json" => as_json = true,
+            "--watch" => q["watch"] = json!(true),
             "--from" => q["file"] = json!(args.next().context("source or importer path")?),
             "--to-effect" => {
                 ensure!(
@@ -293,6 +319,18 @@ fn main() -> Result<()> {
         }
     }
     match op.as_str() {
+        "batch" => {
+            ensure!(values.len() == 1, "expected JSON array or - for stdin");
+            let mut raw = values.pop().unwrap();
+            if raw == "-" {
+                raw.clear();
+                io::stdin()
+                    .take(batch::MAX_INPUT as u64 + 1)
+                    .read_to_string(&mut raw)?;
+            }
+            ensure!(raw.len() <= batch::MAX_INPUT, "batch exceeds 128 KiB");
+            q["queries"] = serde_json::from_str(&raw).context("invalid batch JSON")?;
+        }
         "path" | "explain" => {
             let symbol_target = op == "path" && q.get("to_effect").is_none();
             ensure!(
