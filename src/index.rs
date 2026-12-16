@@ -452,6 +452,7 @@ pub(crate) fn store_blob(
                 | "calls"
                 | "effect"
                 | "model"
+                | "library_model"
                 | "diagnostics"
                 | "imports"
                 | "imported"
