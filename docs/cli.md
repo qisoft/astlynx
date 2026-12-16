@@ -41,6 +41,38 @@ For TypeScript and TSX, Astlynx checks Tree-sitter recovery sites with Oxc. When
 
 Use `--json` for machine output and `--limit N` for row queries (default 40, maximum 500). Parser coordinates are 1-based lines and **byte** columns. Names are exact and case sensitive. Homonyms, overloads, shadowing and dynamic dispatch require semantic checking.
 
+## Compact effect reports
+
+Effects, property and dependency queries share the same display options. Plain text shows up to eight effects and eight library definitions, with full chains for the displayed effects. Add a display option to see ranked examples with terminal locations. Plain `--json` and MCP calls without display options still return all collected evidence in the original format.
+
+```sh
+astlynx effects "$root" handle --summary --limit 2
+astlynx effects "$root" handle --only db.write,event --depth 2 --exclude-tests --json
+astlynx idempotence "$root" handle --summary --budget 2048
+astlynx effects "$root" handle --expand 1
+```
+
+| CLI | MCP argument | Meaning |
+|---|---|---|
+| `--summary` | `summary: true` | Start with four examples per section. |
+| `--limit N` | `limit` | Show up to 1–500 rows each for effects, libraries and skipped paths. Counts and property assessments are separate. |
+| `--budget N` | `budget` | Cap successful output at 1,024–1,048,576 UTF-8 bytes. Includes the CLI newline. For MCP this bounds the decoded result text, excluding JSON-RPC framing. |
+| `--depth N` | `depth` | Show effects up to 0–32 calls away. Direct sites have depth zero. |
+| `--only KINDS` | `only` | Comma-separated exact effect kinds, including custom models. |
+| `--confidence LABEL` | `confidence` | Match one evidence label exactly, including `proven`, `declared`, `inferred` or `unknown`. Proven syntax does not establish execution. |
+| `--exclude-tests` | `exclude_tests: true` | Hide effects whose site or chain passes through a likely test path. This heuristic recognizes test and spec directories and common filenames such as `x.test.ts`, `test_x.py`, `x_test.rs` and `XTests.cs`. Inline test modules can still appear. |
+| `--expand N` | `expand` | Select one effect by its 1-based rank (1–500) after filtering and before limiting, with its full representative chain. Repeat the same query and filters to inspect a displayed rank. |
+
+MCP example arguments for the `astlynx` tool
+
+```json
+{"op":"effects","root":"/absolute/path/to/checkout","name":"handle","summary":true,"only":"db.write,event","exclude_tests":true,"limit":2,"budget":4096}
+```
+
+Property-specific risks rank first, followed by writes, network calls, events and other actionable sites. Shorter paths break ties. Filters affect displayed examples only. The traversal, cache and property assessments still cover the original query. **An empty view cannot establish safety.**
+
+Compact JSON keeps `truncated` for traversal limits. In `summary`, `total` and `unknown` count collected effects before filtering. `omitted` includes the `filtered` subset and all other hidden effects. `unknown_omitted` counts hidden unknowns. Check `skipped`, `partial_libraries`, `libraries_omitted` and `library_calls_omitted` for missing context. Compact library rows omit snippets. A byte budget drops whole rows, prioritizing effects, and sets `summary.budget_truncated`. If even the metadata exceeds the budget, the fallback retains counts, risk names, possible conflicts and the analysis warning. Remove display options for the full JSON.
+
 ## Disambiguate a symbol
 
 When a name has multiple definitions, use the path from the results to select a source file. The same option works for property queries. MCP accepts the `file` argument. For a dependency query this argument names the importer.

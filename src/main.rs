@@ -18,6 +18,8 @@ use std::{
     thread,
     time::Duration,
 };
+mod output;
+
 const OPS:&str="languages index status verify clean compact doctor symbols definitions references types implementations imports callers callees impact diagnostics effects purity determinism idempotence transactions invariants dependency lsp rename apply";
 fn home() -> Result<PathBuf> {
     let p =
@@ -157,6 +159,14 @@ fn call(home: &Path, q: Value) -> Result<Value> {
     }
     Ok(resp["ok"].clone())
 }
+fn mcp_output(home: &Path, q: Value) -> Result<String> {
+    let view = output::View::parse(&q, false)?;
+    let v = call(home, q)?;
+    Ok(match view {
+        Some(view) => view.render(v),
+        None => v.to_string(),
+    })
+}
 fn mcp(home: &Path) -> Result<()> {
     for line in io::stdin().lock().lines() {
         let Ok(req) = serde_json::from_str::<Value>(&line?) else {
@@ -176,15 +186,17 @@ fn mcp(home: &Path) -> Result<()> {
             }
             "ping" => json!({}),
             "tools/list" => {
-                json!({"tools":[{"name":"astlynx","description":"Local code queries. Always supply absolute root. Compact rewrites the shared database for all roots. Optional file selects a definition for definitions, effects and property queries. Use name for symbol queries. Dependency: module, exported name, optional importer file and require flag. LSP: file, method, 1-based line and UTF-16 column. Rename returns preview only. Apply writes files using approved token.","inputSchema":{"type":"object","required":["root","op"],"properties":{"root":{"type":"string"},"op":{"type":"string","enum":OPS.split_whitespace().collect::<Vec<_>>()},"file":{"type":"string"},"module":{"type":"string"},"require":{"type":"boolean"},"method":{"type":"string"},"provider":{"type":"string"},"name":{"type":"string"},"new_name":{"type":"string"},"token":{"type":"string"},"line":{"type":"integer"},"column":{"type":"integer"},"limit":{"type":"integer"}}}}]})
+                let mut tools = json!({"tools":[{"name":"astlynx","description":"Local code queries. Always supply absolute root. Compact rewrites the shared database for all roots. Optional file selects a definition for definitions, effects and property queries. Use name for symbol queries. Dependency: module, exported name, optional importer file and require flag. LSP: file, method, 1-based line and UTF-16 column. Rename returns preview only. Apply writes files using approved token.","inputSchema":{"type":"object","required":["root","op"],"properties":{"root":{"type":"string"},"op":{"type":"string","enum":OPS.split_whitespace().collect::<Vec<_>>()},"file":{"type":"string"},"module":{"type":"string"},"require":{"type":"boolean"},"method":{"type":"string"},"provider":{"type":"string"},"name":{"type":"string"},"new_name":{"type":"string"},"token":{"type":"string"},"line":{"type":"integer"},"column":{"type":"integer"}}}}]});
+                output::extend_schema(&mut tools["tools"][0]["inputSchema"]["properties"]);
+                tools
             }
             "tools/call" if req["params"]["name"] == "astlynx" => {
                 let args = &req["params"]["arguments"];
                 let (failed, msg) = if !OPS.split_whitespace().any(|op| args["op"] == op) {
                     (true, "invalid operation".into())
                 } else {
-                    match call(home, args.clone()) {
-                        Ok(v) => (false, v.to_string()),
+                    match mcp_output(home, args.clone()) {
+                        Ok(msg) => (false, msg),
                         Err(e) => (true, e.to_string()),
                     }
                 };
@@ -209,6 +221,7 @@ fn main() -> Result<()> {
     }
     if matches!(op.as_str(), "" | "--help" | "help" | "-h") {
         println!("astlynx --version\nastlynx OP ROOT [NAME] [--json] [--limit N]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nService: serve | stop | mcp");
+        println!("{}", output::HELP);
         return Ok(());
     }
     let dir = home()?;
@@ -242,6 +255,13 @@ fn main() -> Result<()> {
             "--require" => q["require"] = json!(true),
             "--limit" => q["limit"] = json!(args.next().context("limit")?.parse::<u64>()?),
             "--provider" => q["provider"] = json!(args.next().context("command")?),
+            "--summary" | "--exclude-tests" => q[a[2..].replace('-', "_")] = json!(true),
+            "--budget" | "--depth" | "--expand" => {
+                q[&a[2..]] = json!(args.next().with_context(|| a.clone())?.parse::<u64>()?)
+            }
+            "--only" | "--confidence" => {
+                q[&a[2..]] = json!(args.next().with_context(|| a.clone())?)
+            }
             _ => values.push(a),
         }
     }
@@ -264,8 +284,12 @@ fn main() -> Result<()> {
         "apply" => q["token"] = json!(values.first().context("token")?),
         _ => q["name"] = json!(values.first().cloned().unwrap_or_default()),
     }
-    let display_limit = q["limit"].as_u64().unwrap_or(8) as usize;
+    let view = output::View::parse(&q, !as_json)?;
     let v = call(&dir, q)?;
+    if let Some(view) = view {
+        println!("{}", view.render(v));
+        return Ok(());
+    }
     if !as_json {
         if let Some(rows) = v["items"].as_array() {
             println!("inferred · syntax candidates");
@@ -292,88 +316,6 @@ fn main() -> Result<()> {
             if v.get("skipped").is_some() {
                 println!("skipped {}", v["skipped"])
             }
-            return Ok(());
-        }
-        if let Some(nodes) = v["libraries"].as_array() {
-            for n in nodes.iter().take(display_limit) {
-                println!(
-                    "{}@{} {} {}:{}",
-                    n["package"].as_str().unwrap(),
-                    n["version"].as_str().unwrap(),
-                    n["name"].as_str().unwrap(),
-                    n["path"].as_str().unwrap(),
-                    n["line"]
-                );
-                if let Some(src) = n["original"]["source"].as_str() {
-                    println!(
-                        "  source {}:{}",
-                        n["original"]["path"].as_str().unwrap_or(src),
-                        n["original"]["line"]
-                    )
-                }
-            }
-        }
-        if let Some(rows) = v["effects"].as_array() {
-            let limit = if v["libraries"].is_array() {
-                display_limit
-            } else {
-                rows.len()
-            };
-            if rows.len() > limit
-                || v["libraries"]
-                    .as_array()
-                    .is_some_and(|nodes| nodes.len() > limit)
-            {
-                println!("Showing up to {limit} entries per section. Use --json for all collected evidence.");
-            }
-            for e in rows.iter().take(limit) {
-                print!(
-                    "{} {} {}",
-                    if e["direct"] == true {
-                        "direct"
-                    } else {
-                        "via calls"
-                    },
-                    e["evidence"].as_str().unwrap_or("unknown"),
-                    e["kind"].as_str().unwrap_or("unknown")
-                );
-                if let Some(module) = e["module"].as_str() {
-                    print!(" {module}");
-                }
-                if let Some(site) = e.get("site") {
-                    print!(" {}:{}", site["path"].as_str().unwrap_or("?"), site["line"])
-                }
-                for step in e["chain"].as_array().unwrap() {
-                    print!(
-                        " -> {}:{} {} / {}",
-                        step["path"].as_str().unwrap(),
-                        step["line"],
-                        step["from"].as_str().unwrap(),
-                        step["via"].as_str().unwrap()
-                    )
-                }
-                println!(" ({})", e["reason"].as_str().unwrap_or(""))
-            }
-            for (key, value) in v["properties"].as_object().unwrap() {
-                if op != "effects" && op != "dependency" && op != *key {
-                    continue;
-                }
-                print!("{} {}", key, value["evidence"].as_str().unwrap());
-                if !value["declared"].is_null() {
-                    print!(" {}", value["declared"])
-                }
-                if let Some(reason) = value["risk"].as_str() {
-                    print!(" · {reason}")
-                }
-                if value["possible_conflict"] == true {
-                    print!(" · possible conflict")
-                }
-                println!()
-            }
-            if v.get("skipped").is_some() {
-                println!("skipped {}", v["skipped"])
-            }
-            println!("Syntax only. Call bindings and reachability are inferred.");
             return Ok(());
         }
     }
