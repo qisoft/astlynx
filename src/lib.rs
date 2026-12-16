@@ -14,6 +14,7 @@ pub mod languages;
 mod lsp;
 mod packages;
 pub mod parser;
+mod path;
 mod rename;
 mod scan;
 fn hash(data: &[u8]) -> String {
@@ -192,12 +193,7 @@ impl Ledger {
                 if op == "dependency" {
                     graph.dependency(q)?
                 } else {
-                    graph.query(
-                        op,
-                        name,
-                        q["limit"].as_u64().unwrap_or(40).clamp(1, 500) as usize,
-                        strv(q, "file"),
-                    )?
+                    graph.query(q, q["limit"].as_u64().unwrap_or(40).clamp(1, 500) as usize)?
                 }
             }
         };
@@ -205,6 +201,9 @@ impl Ledger {
         let mut result = result;
         if status["skipped"] != json!([]) {
             result["skipped"] = status["skipped"].clone();
+            if matches!(op, "path" | "explain") {
+                result["incomplete"] = json!(true);
+            }
         }
         Ok(result)
     }

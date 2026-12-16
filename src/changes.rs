@@ -269,7 +269,7 @@ fn facts(graph: &Graph, def: Option<&Value>, report: &mut Report) -> Result<Fact
                 .map(|row| strv(row, "detail").to_owned()),
         );
     }
-    let trace = graph.effects(name, None, Some(path.into()), true)?;
+    let trace = graph.effects(name, None, Some(path.into()), true, None)?;
     report.truncated |= trace["truncated"] == true;
     out.incomplete = trace["truncated"] == true;
     for event in trace["effects"].as_array().unwrap() {
@@ -363,7 +363,7 @@ impl Report {
                 continue;
             }
             for (side, graph) in [("after", new), ("before", old)] {
-                let v = graph.query("impact", name, self.limit, "")?;
+                let v = graph.query(&json!({"op":"impact","name":name}), self.limit)?;
                 self.truncated |= v["truncated"] == true;
                 for row in v["items"].as_array().unwrap() {
                     let path = strv(row, "path");
