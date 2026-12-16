@@ -2,6 +2,22 @@
 
 A successful push to main runs the checks, creates the synchronized version commit and dispatches publish.yml on that commit. The workflow accepts only the expected main revision with the release bot identity and the three version files. PR jobs have no publication credentials. Forks must adapt the explicit repository guard.
 
+## Versioning
+
+Astlynx uses one stable SemVer number in Cargo.toml, Cargo.lock and the root package.json. Run `astlynx --version` to see the CLI version. MCP reports the same build version during initialization. Language packages, including the Go example, have their own versions.
+
+After the checks pass on a push to main, GitHub Actions commits the updated manifests together. Count one bump per first-parent commit in chronological order. A squash or merge counts once. For GitHub merge commits, use a Conventional Commit PR title.
+
+| Commit | Change from 1.2.3 |
+| --- | --- |
+| `feat(cli): add a command` | 1.3.0 |
+| `fix!: remove a flag` or a `BREAKING CHANGE:` footer | 2.0.0 |
+| Any other commit, including docs and plain messages | 1.2.4 |
+
+Breaking changes also advance the major version before 1.0. Counting starts with the commit that introduces scripts/version.py. The latest successful main run catches up on pending commits. Older runs skip superseded heads. The bot uses a normal push with the repository token and requires permission to write main. A rejected push leaves main unchanged. Rerun the latest checks after fixing permissions. The bot's release commit marks the last processed change. Keep main history intact and pull before pushing more changes.
+
+Use Python 3.11+ and a full checkout. Run `python3 scripts/version.py check` to verify consistency, `python3 scripts/version.py plan` to preview the next version and `python3 scripts/test_version.py` to exercise the planner. Leave version edits to CI. After the version commit, [Publish Astlynx](../.github/workflows/publish.yml) builds and publishes the matching CLI and crate.
+
 ## Credentials
 
 The repository token needs contents write for the version commit and actions write for dispatch. The release job uses contents read and id-token write. Check branch protection before enabling pushes from the bot.

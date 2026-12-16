@@ -1,0 +1,121 @@
+# CLI and MCP reference
+
+[Back to Astlynx](../README.md)
+
+## Try it in a disposable project
+
+```sh
+root=$(mktemp -d)
+cat > "$root/orders.ts" <<'TS'
+function persist() { db.insert(42) }
+function submit() { persist(); bus.emit("created") }
+function handle() { submit() }
+TS
+astlynx index "$root"
+astlynx definitions "$root" persist
+astlynx impact "$root" persist
+astlynx effects "$root" handle
+astlynx idempotence "$root" handle --json
+astlynx status "$root"
+```
+
+The trace links handle on line 3 to submit on line 2 and persist on line 1. The database write alone leaves repeat safety open. Emitting another event on retry is a separate risk. Edit the file in another process and repeat the query. A metadata scan happens on each parser request.
+
+## Commands
+
+| Command after `astlynx` | Result |
+|---|---|
+| `symbols ROOT [NAME]`, `definitions ROOT NAME`, `references ROOT NAME` | Declaration and identifier candidates |
+| `imports ROOT`, `types ROOT [NAME]`, `implementations ROOT [NAME]` | Import statements, explicit annotations and inheritance candidates |
+| `callers ROOT NAME`, `callees ROOT NAME`, `impact ROOT NAME` | Incoming, outgoing and transitive incoming call sites |
+| `diagnostics ROOT` | Syntax diagnostics and separate partial-extraction locations |
+| `dependency ROOT MODULE NAME [--from FILE] [--require]` | Trace an installed JS/TS export and its calls without scanning the project |
+| `effects ROOT NAME [--from FILE]` | Direct and reachable sites with evidence and bounds |
+| `purity`, `determinism`, `idempotence`, `transactions`, `invariants` followed by ROOT NAME | Focused text report. JSON includes all property assessments |
+| `index ROOT`, `status ROOT`, `verify ROOT` | Reconcile files, show reuse and delta. Verify also rehashes unchanged files |
+| `doctor ROOT`, `clean ROOT` | Show provider paths and budget, or remove that root's index and collect unreferenced blobs |
+| `compact ROOT` | Reclaim free pages in the shared SQLite database for all roots |
+| `serve`, `stop`, `mcp` | Foreground daemon, graceful shutdown, stdio bridge |
+
+For TypeScript and TSX, Astlynx checks Tree-sitter recovery sites with Oxc. When Oxc accepts the file, the sites appear under `partial_extraction` in the diagnostics response. They indicate potentially missing graph facts. Use LSP diagnostics to check types.
+
+Use `--json` for machine output and `--limit N` for row queries (default 40, maximum 500). Parser coordinates are 1-based lines and **byte** columns. Names are exact and case sensitive. Homonyms, overloads, shadowing and dynamic dispatch require semantic checking.
+
+## Disambiguate a symbol
+
+When a name has multiple definitions, use the path from the results to select a source file. The same option works for property queries. MCP accepts the `file` argument. For a dependency query this argument names the importer.
+
+```sh
+astlynx definitions "$root" randomChance
+astlynx effects "$root" randomChance --from src/vs/base/common/numbers.ts --json
+```
+
+Local JS/TS imports can resolve a runtime `.js` specifier to a TypeScript file. Competing source files or multiple declarations in the selected file can still leave an unknown result. A file scope selects the starting definition. It does not confine transitive calls to that file.
+
+## Storage and upgrades
+
+The daemon stores its index and settings in `~/.astlynx` by default. To isolate a session, set `ASTLYNX_HOME` to a private absolute directory outside the source tree. After upgrading the binary or changing the server PATH, run `astlynx stop` once. The next query starts the new daemon.
+
+Run `astlynx compact "$root"` during a quiet period to reclaim space after migration or cleanup. It rewrites the **entire shared database**, can block other writers and needs temporary disk space. The reported byte counts cover SQLite pages. A busy checkpoint can leave WAL space allocated. Normal use reuses free pages automatically.
+
+## Inspect installed packages
+
+Run these in a checkout with the package already installed. Use the actual importing file in a monorepo to select the right package version.
+
+```sh
+astlynx dependency "$PWD" @tanstack/react-query useQuery
+astlynx dependency "$PWD" @tanstack/react-query useQuery --from src/client.ts --json
+astlynx effects "$PWD" loadOrders --json
+```
+
+The same MCP tool accepts these arguments in a `tools/call` request.
+
+```json
+{"op":"dependency","root":"/absolute/path/to/checkout","module":"@tanstack/react-query","name":"useQuery","file":"src/client.ts"}
+```
+
+Use `default` for a default export and `--require` (MCP `"require":true`) for CommonJS resolution. The result includes `libraries` with package versions, installed definitions, short excerpts and optional original source locations, `library_calls` with call sites, `effects` with representative chains, and `library_cache` counters. Text output defaults to eight rows per library and effect section. Use `--limit` to adjust the display or `--json` for all collected evidence.
+
+Effect and property queries follow static named and default imports automatically. Ordinary project symbol searches skip `node_modules`. Astlynx never installs or executes packages for these queries. Missing packages, unsupported exports and dynamic calls can leave effects unknown. See [resolution rules and limits](architecture.md#installed-packages).
+
+## Optional semantic queries
+
+For reproducible server installation see [the provider guide](architecture.md#providers). Run these commands on a trusted workspace. A language server may execute project tools or fetch dependencies. The parser has no remote analysis service or telemetry.
+
+```sh
+astlynx doctor "$root"
+astlynx lsp "$root" orders.ts 2 21 definition
+astlynx lsp "$root" orders.ts 1 11 references
+astlynx lsp "$root" orders.ts 1 1 diagnostics
+astlynx rename "$root" orders.ts 1 11 store --json
+# Review the complete WorkspaceEdit before choosing to write.
+# astlynx apply "$root" TOKEN_FROM_PREVIEW
+```
+
+Inputs use 1-based line and UTF-16 column. Raw LSP ranges are zero-based UTF-16. Methods include definition, references, implementation, typeDefinition, hover, documentSymbol and diagnostics. Pass `--provider COMMAND` to select a configured provider. Server availability and capabilities vary. A structured `unavailable` response is distinct from an empty result.
+
+Rename checks prepareRename when advertised, limits edits to ordinary indexed files and checks hashes again at apply time. Use a recoverable working tree. Each replacement is atomic per file. A crash or competing writer can leave a partial multi-file change. Review diffs and run project checks. No parser-based write fallback is provided.
+
+## MCP
+
+Point a stdio client at the absolute executable with argument `mcp`. Example Codex configuration, shown for manual use only:
+
+```toml
+[mcp_servers.astlynx]
+command = "/absolute/path/to/astlynx"
+args = ["mcp"]
+```
+
+Claude Code project configuration:
+
+```json
+{"mcpServers":{"astlynx":{"command":"/absolute/path/to/astlynx","args":["mcp"]}}}
+```
+
+In T3 Code, add the same stdio command and argument through its MCP server management interface for the desired agent. Clients using the same account and data directory share the daemon. The single tool is named `astlynx`. Example tools/call after initialize:
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"astlynx","arguments":{"op":"effects","root":"/absolute/path/to/checkout","name":"handle"}}}
+```
+
+Use an absolute root in every tool call. For LSP add `file`, `line`, `column`, `method` and optionally `provider`. For rename use `new_name`. Only `apply` with the returned `token` writes source. A preview token is a freshness check, not an authorization boundary. Give filesystem access only to trusted clients.
