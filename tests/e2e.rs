@@ -27,11 +27,15 @@ impl Sandbox {
         cmd
     }
     fn at(&self, root: &Path, op: &str, name: &str) -> Value {
+        self.query_with(root, op, name, &[])
+    }
+    fn query_with(&self, root: &Path, op: &str, name: &str, flags: &[&str]) -> Value {
         let o = self
             .cmd()
             .arg(op)
             .arg(root)
             .args([name, "--json"])
+            .args(flags)
             .output()
             .unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
@@ -39,6 +43,9 @@ impl Sandbox {
     }
     fn get(&self, op: &str, name: &str) -> Value {
         self.at(&self.root, op, name)
+    }
+    fn limited(&self, op: &str, name: &str, limit: &str) -> Value {
+        self.query_with(&self.root, op, name, &["--limit", limit])
     }
     fn stop(&self) {
         assert!(self.cmd().arg("stop").output().unwrap().status.success())
@@ -337,6 +344,59 @@ fn initializer_unknowns_and_limits() {
     let v = s.get("effects", "f0");
     assert_eq!(v["truncated"], true);
     assert!(kinds(&v).contains(&"incomplete"));
+}
+
+#[test]
+fn callees_limit_counts_calls_across_homonyms() {
+    let s = Sandbox::new();
+    s.write(
+        "x.ts",
+        "class A { go() {} } class B { go() {} } class C { go() { db.insert(7) } }",
+    );
+    let one = s.limited("callees", "go", "1");
+    assert_eq!(one["items"][0]["name"], "insert");
+    assert_eq!(one["truncated"], false);
+    assert_eq!(one, s.limited("callees", "go", "10"));
+
+    s.write(
+        "y.ts",
+        "class D { go() {} } class E { go() { db.select(7) } }",
+    );
+    let page = s.limited("callees", "go", "1");
+    assert_eq!(page["items"], one["items"]);
+    assert_eq!(page["truncated"], true);
+    let full = s.limited("callees", "go", "2");
+    assert_eq!(full["items"][1]["name"], "select");
+    assert_eq!(full["truncated"], false);
+}
+
+#[test]
+fn callers_limit_counts_only_matching_imports() {
+    let s = Sandbox::new();
+    s.write(
+        "a.ts",
+        "import {save} from 'external'; function skip(){save(); save()}",
+    );
+    s.write("db.ts", "export function save(){}");
+    s.write(
+        "x.ts",
+        "import {save as store} from './db'; function first(){store()}",
+    );
+    for op in ["callers", "impact"] {
+        let one = s.limited(op, "save", "1");
+        assert_eq!(one["items"][0]["path"], "x.ts");
+        assert_eq!(one["truncated"], false);
+    }
+    s.write(
+        "y.ts",
+        "import {save} from './db'; function second(){save()}",
+    );
+    for op in ["callers", "impact"] {
+        let page = s.limited(op, "save", "1");
+        assert_eq!(page["items"].as_array().unwrap().len(), 1);
+        assert_eq!(page["items"][0]["path"], "x.ts");
+        assert_eq!(page["truncated"], true);
+    }
 }
 
 #[test]

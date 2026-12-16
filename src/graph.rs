@@ -21,6 +21,24 @@ impl Graph<'_> {
         scope: Option<(&str, &str)>,
         limit: usize,
     ) -> Result<Vec<Value>> {
+        let mut rows = Vec::new();
+        self.visit_rows(kind, name, scope, Some(limit), |row| {
+            rows.push(row);
+            Ok(true)
+        })?;
+        Ok(rows)
+    }
+
+    // When candidates can be discarded or expanded, let the visitor stop at
+    // the first extra output row instead of limiting the input candidates.
+    fn visit_rows(
+        &self,
+        kind: &str,
+        name: &str,
+        scope: Option<(&str, &str)>,
+        limit: Option<usize>,
+        mut visit: impl FnMut(Value) -> Result<bool>,
+    ) -> Result<()> {
         let mut sql=String::from("SELECT path,line,col,name,owner,detail FROM facts t JOIN blobs b ON b.seq=t.blob JOIN files f ON f.blob=b.id WHERE f.root=?1 AND kind=?2");
         if !name.is_empty() {
             sql.push_str(" AND name=?3")
@@ -36,20 +54,24 @@ impl Graph<'_> {
         }
         sql.push_str(" ORDER BY path,line,col LIMIT ?6");
         let (path, owner) = scope.unwrap_or_default();
+        let limit = limit.map_or(-1, |n| n as i64);
         let mut stmt = self.c.prepare_cached(&sql)?;
-        let rows = stmt
-            .query_map(params![self.root, kind, name, path, owner, limit], |r| {
-                Ok(json!({
-                    "path":r.get::<_,String>(0)?,
-                    "line":r.get::<_,i64>(1)?,
-                    "column":r.get::<_,i64>(2)?,
-                    "name":r.get::<_,String>(3)?,
-                    "owner":r.get::<_,String>(4)?,
-                    "detail":r.get::<_,String>(5)?
-                }))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(rows)
+        let rows = stmt.query_map(params![self.root, kind, name, path, owner, limit], |r| {
+            Ok(json!({
+                "path":r.get::<_,String>(0)?,
+                "line":r.get::<_,i64>(1)?,
+                "column":r.get::<_,i64>(2)?,
+                "name":r.get::<_,String>(3)?,
+                "owner":r.get::<_,String>(4)?,
+                "detail":r.get::<_,String>(5)?
+            }))
+        })?;
+        for row in rows {
+            if !visit(row?)? {
+                break;
+            }
+        }
+        Ok(())
     }
     fn module(&self, site: &Value) -> Result<String> {
         let bindings = self.rows(
@@ -152,10 +174,13 @@ impl Graph<'_> {
 
     fn callers(&self, name: &str, limit: usize) -> Result<Vec<Value>> {
         let mut rows = self.rows("calls", name, None, limit)?;
-        for site in self.rows("imported", name, None, limit)? {
-            if self.local_import(&site, &self.module(&site)?)?.is_some() {
-                rows.push(site);
-            }
+        if rows.len() < limit {
+            self.visit_rows("imported", name, None, None, |site| {
+                if self.local_import(&site, &self.module(&site)?)?.is_some() {
+                    rows.push(site);
+                }
+                Ok(rows.len() < limit)
+            })?;
         }
         Ok(rows)
     }
@@ -204,19 +229,20 @@ impl Graph<'_> {
             }
             "callers" => rows = self.callers(name, limit + 1)?,
             "callees" => {
-                for d in self.rows("definitions", name, None, limit + 1)? {
+                self.visit_rows("definitions", name, None, None, |d| {
                     for kind in ["calls", "imported"] {
                         rows.extend(self.rows(
                             kind,
                             "",
                             Some((strv(&d, "path"), &key(&d))),
-                            limit + 1,
+                            limit + 1 - rows.len(),
                         )?);
+                        if rows.len() > limit {
+                            return Ok(false);
+                        }
                     }
-                    if rows.len() > limit {
-                        break;
-                    }
-                }
+                    Ok(true)
+                })?;
             }
             "impact" => {
                 let mut queue = VecDeque::from([name.to_string()]);
