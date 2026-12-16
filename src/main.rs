@@ -203,8 +203,12 @@ fn mcp(home: &Path) -> Result<()> {
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let op = args.next().unwrap_or_default();
+    if matches!(op.as_str(), "--version" | "-V") {
+        println!("astlynx {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if matches!(op.as_str(), "" | "--help" | "help" | "-h") {
-        println!("astlynx OP ROOT [NAME] [--json] [--limit N]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nService: serve | stop | mcp");
+        println!("astlynx --version\nastlynx OP ROOT [NAME] [--json] [--limit N]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nService: serve | stop | mcp");
         return Ok(());
     }
     let dir = home()?;

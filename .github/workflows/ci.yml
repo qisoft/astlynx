@@ -31,3 +31,35 @@ jobs:
       - run: npm install --prefix "$RUNNER_TEMP/servers" typescript@5.9.3 typescript-language-server@6.1.0 pyright@1.1.414
       - run: dotnet tool install --tool-path "$RUNNER_TEMP/bin" csharp-ls --version 0.22.0
       - run: PATH="$RUNNER_TEMP/servers/node_modules/.bin:$RUNNER_TEMP/bin:$PATH" RUSTUP_TOOLCHAIN=1.91.0 python3 scripts/live.py
+  version-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/version.py check
+      - run: python3 scripts/test_version.py
+  version:
+    needs: [rust, providers, version-check]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Update Cargo and npm together on the tested main commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$(git ls-remote origin refs/heads/main | cut -f1)" != "$GITHUB_SHA" ]]; then
+            echo "A newer push will include these commits."
+            exit 0
+          fi
+          version=$(python3 scripts/version.py apply)
+          git add Cargo.toml Cargo.lock package.json
+          if git diff --cached --quiet; then exit 0; fi
+          cargo metadata --locked --no-deps --format-version 1 >/dev/null
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "chore(release): v$version"
+          git push origin HEAD:refs/heads/main

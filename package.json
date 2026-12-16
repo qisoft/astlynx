@@ -1,0 +1,10 @@
+{
+  "name": "astlynx",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "repository": "https://github.com/qisoft/astlynx.git",
+  "scripts": {
+    "check:version": "python3 scripts/version.py check"
+  }
+}
