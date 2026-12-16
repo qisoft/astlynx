@@ -233,3 +233,35 @@ fn javascript_entrypoint_and_duplicate_package_name() {
     s.write("packages/two/package.json", r#"{"name":"storage"}"#);
     assert_eq!(kinds(&s.get("effects", "handler")), ["external"]);
 }
+
+#[test]
+fn diff_reads_inherited_paths_from_each_revision() {
+    let s = Sandbox::new();
+    s.git(&["init", "-q"]);
+    fs::create_dir(s.root.join("app")).unwrap();
+    s.write("app/tsconfig.json", r#"{/* local */ "extends":"../base",}"#);
+    s.write(
+        "base.json",
+        r#"{"compilerOptions":{"paths":{"@store":["./write"]}}}"#,
+    );
+    s.write(
+        "app/client.ts",
+        "import {save} from '@store'; function submit(){save()}",
+    );
+    s.write("write.ts", "export function save(){db.insert(1)}");
+    s.write("read.ts", "export function save(){db.read()}");
+    s.commit();
+    s.write(
+        "base.json",
+        r#"{"compilerOptions":{"paths":{"@store":["./read"]}}}"#,
+    );
+    s.write(
+        "app/client.ts",
+        "import {save} from '@store'; function submit(){return save()}",
+    );
+    let v = s.changes("diff", &[]);
+    let row = symbol(&v, "submit");
+    assert_eq!(row["removed_effects"], json!(["db.write"]), "{v}");
+    assert_eq!(row["added_effects"], json!(["db.read"]), "{v}");
+    assert_eq!(row["incomplete_effects"], json!([]));
+}

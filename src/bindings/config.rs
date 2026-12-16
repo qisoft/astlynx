@@ -57,7 +57,24 @@ impl Inputs {
         }
     }
 
-    pub fn resolve(mut self, root: &Path, context: &mut BTreeMap<String, String>) -> Paths {
+    pub fn resolve(self, root: &Path, context: &mut BTreeMap<String, String>) -> Result<Paths> {
+        self.resolve_with(|file| {
+            let path = root.join(file);
+            if path.canonicalize().ok().as_ref() != Some(&path) || !path.is_file() {
+                return Ok(None);
+            }
+            let Ok(bytes) = fs::read(path) else {
+                return Ok(None);
+            };
+            context.insert(file.to_owned(), hash(&bytes));
+            Ok(Some(bytes))
+        })
+    }
+
+    pub fn resolve_with(
+        mut self,
+        mut read: impl FnMut(&str) -> Result<Option<Vec<u8>>>,
+    ) -> Result<Paths> {
         let mut paths = Paths::default();
         // Select one config per directory. A base file alone is a fallback.
         let mut selected = BTreeMap::new();
@@ -71,19 +88,18 @@ impl Inputs {
             }
         }
         for (dir, file) in selected {
-            let options = self.options(file, root, context);
+            let options = self.options(file, &mut read)?;
             paths.configs.insert(dir, options);
         }
         paths.add_packages(self.manifests, self.pnpm);
-        paths
+        Ok(paths)
     }
 
     fn options(
         &mut self,
         file: String,
-        root: &Path,
-        context: &mut BTreeMap<String, String>,
-    ) -> Options {
+        read: &mut impl FnMut(&str) -> Result<Option<Vec<u8>>>,
+    ) -> Result<Options> {
         let configs = &mut self.configs;
         let mut opts = Options::default();
         let mut current = file;
@@ -93,17 +109,13 @@ impl Inputs {
             // Inherited files can have arbitrary names. Fingerprint them too,
             // even though they are not in the language's config_files list.
             if !configs.contains_key(&current) {
-                let path = root.join(&current);
                 if current
                     .split('/')
                     .any(|p| crate::index::IGNORED.contains(&p))
-                    || path.canonicalize().ok().as_ref() != Some(&path)
-                    || !path.is_file()
                 {
                     break;
                 }
-                let Ok(bytes) = fs::read(path) else { break };
-                context.insert(current.clone(), hash(&bytes));
+                let Some(bytes) = read(&current)? else { break };
                 configs.insert(current.clone(), jsonc(&bytes).unwrap_or_default());
             }
             let config = &configs[&current];
@@ -148,7 +160,7 @@ impl Inputs {
                 )
             });
         }
-        opts
+        Ok(opts)
     }
 }
 
