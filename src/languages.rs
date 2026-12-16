@@ -9,7 +9,9 @@ use std::{
 use tree_sitter::{wasmtime, Parser, Query, WasmStore};
 mod analyzer;
 mod install;
+mod models;
 pub use install::manage;
+pub use models::manage as manage_model;
 type Files = BTreeMap<String, Vec<u8>>;
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -77,6 +79,7 @@ pub(crate) struct Language {
     pub extensions: Vec<String>,
     pub id: String,
     pub key: String,
+    pub(crate) models: Arc<models::Registry>,
     validator: String,
     grammar: String,
     asset: String,
@@ -168,6 +171,7 @@ impl Language {
         if facts.iter().any(|f| f.kind == "diagnostics") {
             packages::validation::validate(&self.validator, s, &mut facts);
         }
+        self.models.annotate(&self.validator, s, &mut facts);
         parser::bind(&mut facts);
         if let Some(hook) = self.package.native.as_ref().and_then(|n| n.extract) {
             hook(tree.root_node(), s, &mut facts)
@@ -288,6 +292,7 @@ impl Package {
             }
             modules.push(Language {
                 package: p.clone(),
+                models: Arc::default(),
                 id: id.into(),
                 extensions: ext.to_vec(),
                 key: format!("{}:{}", id, p.key),
@@ -335,6 +340,7 @@ impl Cache {
         for m in native {
             Package::native(m).expand(&mut modules)?;
         }
+        models::attach(home, &mut modules)?;
         let modules = Arc::new(modules);
         *current = Some((stamp, modules.clone()));
         Ok(modules)

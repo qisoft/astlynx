@@ -2,6 +2,8 @@
 
 Astlynx does not maintain a list of third-party packages or translate language names into package names. An author chooses the distribution channel and shares the exact install command. Only the installed files and bundled defaults participate in discovery. A repository cannot activate a plugin through a checkout or its dependencies.
 
+For data-only rules tied to a library import, see [Library effect models](models.md) and the [Prisma example](../examples/prisma/model.toml).
+
 ## Use a package
 
 ```sh

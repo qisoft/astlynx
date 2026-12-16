@@ -194,8 +194,11 @@ fn mcp(home: &Path) -> Result<()> {
             }
             "ping" => json!({}),
             "tools/list" => {
-                let mut tools = json!({"tools":[{"name":"astlynx","description":"Local code queries. Always supply absolute root. Compact rewrites the shared database for all roots. Optional file selects a definition for definitions, callers, callees, impact, effects and property queries. Set verify_lsp to check the first ambiguous call. Use name for symbol queries. For Git changes use diff or review, or set changed=true on impact, effects or tests. Optional base defaults to HEAD. Path takes source name and either target or to_effect. Path and explain accept file for source scope and format text for readable output. Dependency: module, exported name, optional importer file and require flag. LSP: file, method, 1-based line and UTF-16 column. Rename returns preview only. Apply writes files using approved token.","inputSchema":{"type":"object","required":["root","op"],"properties":{"root":{"type":"string"},"op":{"type":"string","enum":OPS.split_whitespace().collect::<Vec<_>>()},"file":{"type":"string"},"module":{"type":"string"},"require":{"type":"boolean"},"verify_lsp":{"type":"boolean"},"method":{"type":"string"},"provider":{"type":"string"},"name":{"type":"string"},"target":{"type":"string"},"to_effect":{"type":"string"},"format":{"type":"string","enum":["json","text"]},"base":{"type":"string"},"changed":{"type":"boolean"},"new_name":{"type":"string"},"token":{"type":"string"},"line":{"type":"integer"},"column":{"type":"integer"}}}}]});
+                let mut tools = json!({"tools":[{"name":"astlynx","description":"Local code queries. Always supply absolute root. Compact rewrites the shared database for all roots. Optional file selects a definition for definitions, effects and property queries. Use name for symbol queries. For Git changes use diff or review, or set changed=true on impact, effects or tests. Optional base defaults to HEAD. Path takes source name and either target or to_effect. Path and explain accept file for source scope and format text for readable output. Dependency: module, exported name, optional importer file and require flag. LSP: file, method, 1-based line and UTF-16 column. Rename returns preview only. Apply writes files using approved token.","inputSchema":{"type":"object","required":["root","op"],"properties":{"root":{"type":"string"},"op":{"type":"string","enum":OPS.split_whitespace().collect::<Vec<_>>()},"file":{"type":"string"},"module":{"type":"string"},"require":{"type":"boolean"},"method":{"type":"string"},"provider":{"type":"string"},"name":{"type":"string"},"target":{"type":"string"},"to_effect":{"type":"string"},"format":{"type":"string","enum":["json","text"]},"base":{"type":"string"},"changed":{"type":"boolean"},"new_name":{"type":"string"},"token":{"type":"string"},"line":{"type":"integer"},"column":{"type":"integer"}}}}]});
                 output::extend_schema(&mut tools["tools"][0]["inputSchema"]["properties"]);
+                let fields = &mut tools["tools"][0]["inputSchema"]["properties"];
+                fields["verify_lsp"] = json!({"type":"boolean","description":"Verify the first ambiguous call in callers, callees or impact using a language server."});
+                fields["file"]["description"]=json!("Select the declaration file for callers, callees and impact, or the source or importer for other queries.");
                 tools
             }
             "tools/call" if req["params"]["name"] == "astlynx" => {
@@ -228,19 +231,25 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if matches!(op.as_str(), "" | "--help" | "help" | "-h") {
-        println!("astlynx --version\nastlynx OP ROOT [NAME] [--json] [--limit N]\nastlynx callers|callees|impact ROOT NAME [--from FILE] [--verify-lsp]\nastlynx diff|review ROOT [--base REF]\nastlynx impact|effects|tests ROOT --changed [--base REF]\nastlynx path ROOT SOURCE (TARGET | --to-effect KIND) [--from FILE]\nastlynx explain ROOT SYMBOL [--from FILE]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nService: serve | stop | mcp");
+        println!("astlynx --version\nastlynx OP ROOT [NAME] [--json] [--limit N]\nastlynx diff|review ROOT [--base REF]\nastlynx impact|effects|tests ROOT --changed [--base REF]\nastlynx path ROOT SOURCE (TARGET | --to-effect KIND) [--from FILE]\nastlynx explain ROOT SYMBOL [--from FILE]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nastlynx model list | check SOURCE | install SOURCE | remove ID\nService: serve | stop | mcp");
         println!("{}", output::HELP);
+        println!("astlynx callers|callees|impact ROOT NAME [--from FILE] [--verify-lsp]");
         return Ok(());
     }
     let dir = home()?;
-    if op == "install" || op == "language" {
+    if matches!(op.as_str(), "install" | "language" | "model") {
         let action = if op == "install" {
             "install".into()
         } else {
             args.next().unwrap_or_else(|| "list".into())
         };
         let spec = args.next().unwrap_or_default();
-        println!("{}", astlynx::languages::manage(&dir, &action, &spec)?);
+        let manage = if op == "model" {
+            astlynx::languages::manage_model
+        } else {
+            astlynx::languages::manage
+        };
+        println!("{}", manage(&dir, &action, &spec)?);
         return Ok(());
     }
     match op.as_str() {
@@ -261,7 +270,6 @@ fn main() -> Result<()> {
             "--base" => q["base"] = json!(args.next().context("base revision")?),
             "--changed" => q["changed"] = json!(true),
             "--json" => as_json = true,
-            "--verify-lsp" => q["verify_lsp"] = json!(true),
             "--from" => q["file"] = json!(args.next().context("source or importer path")?),
             "--to-effect" => {
                 ensure!(
@@ -273,6 +281,7 @@ fn main() -> Result<()> {
             "--require" => q["require"] = json!(true),
             "--limit" => q["limit"] = json!(args.next().context("limit")?.parse::<u64>()?),
             "--provider" => q["provider"] = json!(args.next().context("command")?),
+            "--verify-lsp" => q["verify_lsp"] = json!(true),
             "--summary" | "--exclude-tests" => q[a[2..].replace('-', "_")] = json!(true),
             "--budget" | "--depth" | "--expand" => {
                 q[&a[2..]] = json!(args.next().with_context(|| a.clone())?.parse::<u64>()?)
