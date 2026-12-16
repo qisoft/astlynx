@@ -27,7 +27,7 @@ The trace links handle on line 3 to submit on line 2 and persist on line 1. The 
 |---|---|
 | `symbols ROOT [NAME]`, `definitions ROOT NAME`, `references ROOT NAME` | Declaration and identifier candidates |
 | `imports ROOT`, `types ROOT [NAME]`, `implementations ROOT [NAME]` | Import statements, explicit annotations and inheritance candidates |
-| `callers ROOT NAME`, `callees ROOT NAME`, `impact ROOT NAME` | Incoming, outgoing and transitive incoming call sites |
+| `callers ROOT NAME`, `callees ROOT NAME`, `impact ROOT NAME` | Incoming, outgoing and transitive incoming call sites. Each accepts `--from FILE` and `--verify-lsp` |
 | `diff ROOT [--base REF]`, `review ROOT [--base REF]` | Compare indexed sources to a Git commit. Review adds counts for the reported results |
 | `impact ROOT --changed`, `effects ROOT --changed`, `tests ROOT --changed` | Select callers, symbol deltas or candidate tests. All accept `--base REF` |
 | `path ROOT SOURCE TARGET [--from FILE]` | One inferred path to a project definition |
@@ -106,7 +106,7 @@ MCP uses the same arguments without CLI flags. Omit `name` and `file` for these 
 - `base_commit` identifies the snapshot. `files` lists source paths and previous paths for moves. `symbols` compares declaration text within a file by name, enclosing name and occurrence. Line shifts alone leave a symbol unchanged. Enclosing classes and functions can change along with a nested declaration.
 - Each symbol includes `before` and `after` locations, direct call spellings in `added_calls` and `removed_calls`, and reachable project effect kinds in `added_effects` and `removed_effects`. Repeated sites count separately. The synthetic `<module>` covers top-level call, import and effect facts.
 - `incomplete_effects` lists the sides (`before`, `after`) where a symbol's trace encountered unknowns, cycles or traversal limits. For example, replacing `db.insert()` with an unresolved `provider.save()` removes the detected `db.write` label. The new call may still write to the database.
-- `callers` includes transitive candidates from both graphs, preferring current locations for identical sites. `tests` suggests existing files and callers using test directories, filenames and function names such as `test_save`. Confirm with your test runner. These queries never run tests, install packages, check out revisions or invoke project clean filters.
+- `callers` includes transitive candidates from both graphs, preferring current locations for identical sites. `tests` suggests existing files and callers using test directories, filenames and function names such as `test_save`. Test suggestions also follow unqualified calls with one eligible declaration in the language family. These weaker links do not extend the reported impact chain. Confirm with your test runner. These queries never run tests, install packages, check out revisions or invoke project clean filters.
 - Inspect `unknown`, `skipped` and `truncated` before drawing conclusions. External imports, dynamic calls, parse gaps and ambiguous declarations can hide effects. `--limit` bounds returned sections. Analysis covers up to 256 changed files, 4096 facts per kind per changed file and the usual effect traversal limits. Review counts refer to the displayed results.
 
 The comparison covers regular indexed sources in SHA-1 Git repositories. Git blobs are compared with raw working bytes, so checkout conversions such as CRLF can appear as edits. Configuration alone, unsupported languages and ignored untracked files are outside the source diff. The base graph uses a temporary SQLite savepoint and shares unchanged source facts with the current index.
@@ -122,6 +122,23 @@ astlynx effects "$root" randomChance --from src/vs/base/common/numbers.ts --json
 
 Local JS/TS imports can resolve a runtime `.js` specifier to a TypeScript file. Competing source files or multiple declarations in the selected file can still leave an unknown result. A file scope selects the starting definition. It does not confine transitive calls to that file.
 
+## Reading call edges
+
+```sh
+astlynx callers "$root" execute --from src/lib.rs --limit 5
+astlynx callees "$root" execute --from src/lib.rs --json
+astlynx impact "$root" refresh --from src/index.rs --limit 15
+```
+
+Each call site has a `match` label. Stronger syntax matches come first and include a `target` declaration with its path, owner and position. Only three labels drive transitive impact.
+
+- `import` follows a resolved local import.
+- `local` selects a unique same-file declaration for an unqualified call.
+- `receiver` matches a containing class, an explicit type, a Rust impl receiver or a module qualifier.
+
+A bare call with one eligible declaration elsewhere in the language family is marked `unique`. Other spelling candidates use `name`. Both remain visible for direct searches and stop traversal. With no indexed definition and no file scope, spelling searches cover all families. Callees also show `unresolved-import` sites. Dynamic dispatch, shadowing and inferred variable types can leave calls ambiguous. The graph inspects up to 4,096 facts per lookup and 32,768 per query, setting `truncated` if a scan or output limit cuts results short.
+
+Use `--verify-lsp` (MCP `"verify_lsp":true`) to request a definition for the first `name` candidate on the returned page. Optional `--provider` selects a configured server. The site's `verification` contains the provider result with zero-based UTF-16 ranges or an availability report. This runs after traversal and leaves the syntax ranking unchanged. By default these queries start no language server.
 ## Trace a call or effect
 
 Use the disposable project above to inspect a single route or summarize the starting function.

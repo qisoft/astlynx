@@ -63,7 +63,7 @@ Use case-sensitive extensions without dots. The grammar name matches the suffix 
 (inc_statement) @effect.mutation.increment
 ```
 
-Pair @definition with an enclosing @scope and optional @type. @reference records an identifier. @call accepts an optional @receiver. @implementation records related names. Use @binding or @default with @source for imports, @original with @alias for renames and @star for re-exports. See [the import queries](../languages/typescript/queries/imports.scm). @effect.KIND records a proven syntax occurrence only. @model.KIND indicates inference. Use @ignore for predicate-only captures. Query matches use the first companion of each kind per match.
+Pair @definition with an enclosing @scope and optional @type. @reference records an identifier. @call accepts an optional @receiver. Pair @member on a method name with @receiver on its declaring type when the type is defined outside its body, as in [Rust impl blocks](../languages/rust/queries/relationships.scm). @implementation records related names. Use @binding or @default with @source for imports, @original with @alias for renames and @star for re-exports. See [the import queries](../languages/typescript/queries/imports.scm). @effect.KIND records a proven syntax occurrence only. @model.KIND indicates inference. Use @ignore for predicate-only captures. Query matches use the first companion of each kind per match.
 
 The Node adapter uses @published on exported declarations and @export on a public identifier with its enclosing @statement and optional @original. @callback marks a possible callback identifier. @injection pairs a local dependency name with an optional @receiver and @original.
 

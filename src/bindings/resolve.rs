@@ -100,20 +100,25 @@ impl Graph<'_> {
         Ok(targets.pop_first())
     }
 
-    pub(crate) fn imported_names(&self, name: &str) -> Result<BTreeSet<String>> {
+    pub(crate) fn imported_names(&self, name: &str) -> Result<(BTreeSet<String>, bool)> {
         let mut pending = vec![name.to_owned()];
         let mut names = BTreeSet::new();
         while let Some(next) = pending.pop() {
             if !names.insert(next.clone()) {
                 continue;
             }
-            if names.len() >= MAX_EXPORTS {
-                break;
+            if names.len() > MAX_EXPORTS {
+                names.remove(&next);
+                return Ok((names, true));
             }
-            for alias in self.rows("export_alias", &next, None, MAX_EXPORTS)? {
+            let aliases = self.rows("export_alias", &next, None, MAX_EXPORTS + 1)?;
+            if aliases.len() > MAX_EXPORTS {
+                return Ok((names, true));
+            }
+            for alias in aliases {
                 pending.push(strv(&alias, "detail").to_owned());
             }
         }
-        Ok(names)
+        Ok((names, false))
     }
 }

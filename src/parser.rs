@@ -53,6 +53,7 @@ pub(crate) fn supported(name: &str) -> bool {
             | "implementation"
             | "type"
             | "receiver"
+            | "member"
             | "ignore"
     ) || name.starts_with("effect.")
         || name.starts_with("model.")
@@ -178,6 +179,7 @@ pub(crate) fn extract(root: Node, s: &str, m: &Dialect, scope: &str) -> Result<V
                     };
                     emit("calls", last(&expr), &expr)
                 }
+                "member" => emit("member", text, value("receiver")),
                 "implementation" => {
                     for name in text
                         .split(|c: char| !c.is_alphanumeric() && c != '_')

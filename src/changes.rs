@@ -333,37 +333,35 @@ impl Report {
 
     fn impact(&mut self, old: &Graph, new: &Graph, live: &Tree) -> Result<()> {
         let mut seen = BTreeSet::new();
-        let mut names = BTreeSet::new();
         for symbol in &self.symbols {
             let name = strv(symbol, "name");
             if name.is_empty() || name == "<module>" {
                 continue;
             }
-            let def = if symbol["after"].is_null() {
-                &symbol["before"]
-            } else {
-                &symbol["after"]
-            };
-            let family = |path: &str| languages::for_path(new.modules, path).map(Language::family);
-            let target = family(strv(def, "path"));
-            if !names.insert((name, target)) {
-                continue;
-            }
             for (side, graph) in [("after", new), ("before", old)] {
-                let v = graph.query(&json!({"op":"impact","name":name}), self.limit)?;
-                self.truncated |= v["truncated"] == true;
-                for row in v["items"].as_array().unwrap() {
+                let def = &symbol[side];
+                if def.is_null() {
+                    continue;
+                }
+                let (rows, extra_tests, truncated) =
+                    graph::edges::Edges::new(graph).changed_sites(def, self.limit)?;
+                self.truncated |= truncated;
+                for row in rows.iter().chain(&extra_tests) {
                     let path = strv(row, "path");
-                    if family(path) != target {
-                        continue;
-                    }
                     let owner = strv(row, "owner").split('@').next().unwrap();
                     if live.get(path).is_some_and(|id| !id.is_empty())
                         && (test_path(path) || owner.starts_with("test_"))
                     {
                         self.tests.insert((path.into(), owner.into()));
                     }
-                    let key = row.to_string();
+                }
+                for row in rows {
+                    let key = (
+                        strv(&row, "path").to_owned(),
+                        row["line"].as_u64(),
+                        row["column"].as_u64(),
+                        strv(&row, "detail").to_owned(),
+                    );
                     if !seen.contains(&key) {
                         if self.callers.len() >= self.limit {
                             self.truncated = true;

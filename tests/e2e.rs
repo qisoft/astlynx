@@ -7,6 +7,9 @@ use std::{
     process::{Command, Stdio},
 };
 use tempfile::{tempdir, TempDir};
+#[path = "cases/graph.rs"]
+mod graph;
+
 struct Sandbox {
     dir: TempDir,
     root: PathBuf,

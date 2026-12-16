@@ -206,6 +206,9 @@ impl Ledger {
                 result["incomplete"] = json!(true);
             }
         }
+        if q["verify_lsp"] == true && matches!(op, "callers" | "callees" | "impact") {
+            graph::verify_call(&self.home, &root, &modules, q, &mut result);
+        }
         Ok(result)
     }
 }
