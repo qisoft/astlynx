@@ -245,6 +245,7 @@ fn definitions(
 struct Facts {
     calls: Vec<String>,
     effects: Vec<String>,
+    incomplete: bool,
 }
 
 fn facts(graph: &Graph, def: Option<&Value>, report: &mut Report) -> Result<Facts> {
@@ -270,7 +271,9 @@ fn facts(graph: &Graph, def: Option<&Value>, report: &mut Report) -> Result<Fact
     }
     let trace = graph.effects(name, None, Some(path.into()), true)?;
     report.truncated |= trace["truncated"] == true;
+    out.incomplete = trace["truncated"] == true;
     for event in trace["effects"].as_array().unwrap() {
+        out.incomplete |= event["evidence"] == "unknown" || event["kind"] == "cycle";
         if event["evidence"] == "unknown" {
             report
                 .unknown
@@ -327,6 +330,11 @@ impl Report {
         for mut symbol in std::mem::take(&mut self.symbols) {
             let from = facts(old, symbol.get("before").filter(|v| !v.is_null()), self)?;
             let to = facts(new, symbol.get("after").filter(|v| !v.is_null()), self)?;
+            let incomplete: Vec<_> = [("before", from.incomplete), ("after", to.incomplete)]
+                .into_iter()
+                .filter_map(|(side, gap)| gap.then_some(side))
+                .collect();
+            symbol["incomplete_effects"] = json!(incomplete);
             symbol["added_calls"] = json!(difference(&to.calls, &from.calls, self));
             symbol["removed_calls"] = json!(difference(&from.calls, &to.calls, self));
             symbol["added_effects"] = json!(difference(&to.effects, &from.effects, self));

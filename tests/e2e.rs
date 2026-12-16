@@ -1035,6 +1035,28 @@ fn symbol<'a>(v: &'a Value, name: &str) -> &'a Value {
 }
 
 #[test]
+fn git_diff_marks_incomplete_effect_evidence_on_each_side() {
+    let s = Sandbox::new();
+    s.git(&["init", "-q"]);
+    s.write(
+        "app.ts",
+        "function save(){db.insert()} function load(){provider.load()}",
+    );
+    s.commit();
+    s.write(
+        "app.ts",
+        "function save(){provider.save()} function load(){db.read()}",
+    );
+    let v = s.changes("diff", &[]);
+    let save = symbol(&v, "save");
+    assert_eq!(save["removed_effects"], json!(["db.write"]));
+    assert_eq!(save["incomplete_effects"], json!(["after"]));
+    let load = symbol(&v, "load");
+    assert_eq!(load["added_effects"], json!(["db.read"]));
+    assert_eq!(load["incomplete_effects"], json!(["before"]));
+}
+
+#[test]
 fn git_diff_combines_commits_index_and_working_sources() {
     let s = Sandbox::new();
     s.git(&["init", "-q"]);

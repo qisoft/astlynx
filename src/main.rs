@@ -422,6 +422,12 @@ fn print_changes(v: &Value) {
             site["path"],
             site["line"]
         );
+        if let Some(sides) = symbol["incomplete_effects"]
+            .as_array()
+            .filter(|v| !v.is_empty())
+        {
+            println!("  Incomplete effect trace {}. Changes in detected effects may reflect unresolved calls.", json!(sides));
+        }
         for key in [
             "added_calls",
             "removed_calls",
