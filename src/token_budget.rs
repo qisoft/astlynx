@@ -83,6 +83,9 @@ pub fn items(
             }
         },
         |page, _| {
+            if text && page.get("cross_check").is_some() {
+                return item_text(page);
+            }
             let mut summary = page["summary"].clone();
             if page.get("cross_check").is_some() {
                 summary["cross_check_omitted"] = json!(true);
@@ -103,9 +106,6 @@ fn item_text(v: &Value) -> String {
         v["truncated"]
     );
     if let Some(c) = v.get("cross_check") {
-        if s["budget_truncated"] == true && s.get("truncated_by").is_none() {
-            out.push_str("\nTruncated by budget");
-        }
         write!(
             out,
             "\nCross-check · exact spellings {} · {} ambiguous · {} unmatched · {} unchecked · other symbols {}\nIndexed definitions {} · files scanned {} · text hits {} · possible misses {} ({} omitted) · LSP {} · completeness unknown",
@@ -215,15 +215,16 @@ pub fn fit(
         "budget"
     };
     v["summary"]["budget_truncated"] = json!(true);
-    let dropped = tokens.is_some() && remove_context(&mut v);
-    if tokens.is_some() {
+    let report_limit = tokens.is_some() || v.get("cross_check").is_some();
+    let dropped = report_limit && remove_context(&mut v);
+    if report_limit {
         v["summary"]["truncated_by"] = json!(reason);
         if dropped {
             v["summary"]["context_omitted"] = json!(true);
         }
     }
     let render = |mut out: String| {
-        if text && tokens.is_some() {
+        if text && report_limit {
             write!(out, "\nTruncated by {reason}").unwrap();
             if dropped {
                 out.push_str(" · context omitted");

@@ -108,6 +108,17 @@ fn scan_and_render_limits_keep_warnings() {
         &["--cross-check", "--max-tokens", "128"],
     );
     assert_eq!(tiny["cross_check_omitted"], true);
+    for bound in ["128", "320", "400"] {
+        let text = report(
+            &s,
+            "callers",
+            &["save", "--cross-check", "--max-tokens", bound],
+        );
+        assert!(
+            !text.starts_with('{') && text.contains("max_tokens"),
+            "{text}"
+        );
+    }
 }
 
 #[test]
