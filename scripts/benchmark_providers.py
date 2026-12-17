@@ -100,16 +100,25 @@ def request(provider, model, messages):
 
 
 def decision(provider, response):
+    if response.get("error"):
+        raise ValueError("provider error")
     if provider == "codex":
         if response["status"] != "completed":
             raise ValueError("incomplete response")
-        return "".join(
-            part["text"]
-            for item in response["output"]
-            if item["type"] == "message"
-            for part in item["content"]
-            if part["type"] == "output_text"
-        )
-    if response["stop_reason"] != "end_turn":
-        raise ValueError("incomplete response")
-    return "".join(part["text"] for part in response["content"] if part["type"] == "text")
+        messages = [item for item in response["output"] if item["type"] != "reasoning"]
+        if len(messages) != 1 or messages[0]["type"] != "message":
+            raise ValueError("unexpected provider output")
+        parts = messages[0]["content"]
+        kind = "output_text"
+    else:
+        if response["stop_reason"] != "end_turn":
+            raise ValueError("incomplete response")
+        parts = [
+            part
+            for part in response["content"]
+            if part["type"] not in ("thinking", "redacted_thinking")
+        ]
+        kind = "text"
+    if len(parts) != 1 or parts[0]["type"] != kind:
+        raise ValueError("expected one provider text block")
+    return parts[0]["text"]
