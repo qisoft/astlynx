@@ -20,9 +20,10 @@ use std::{
 };
 mod output;
 mod rename_response;
+mod request;
 mod token_budget;
 
-const OPS:&str="batch expand languages index status verify clean compact doctor symbols definitions references types implementations imports callers callees impact diagnostics diff review tests path explain effects purity determinism idempotence transactions invariants dependency lsp rename apply route find";
+const OPS:&str="batch expand languages index status verify clean compact doctor symbols definitions references types implementations imports callers callees impact diagnostics diff review tests path explain effects purity determinism idempotence transactions invariants dependency lsp edit rename apply route find";
 fn home() -> Result<PathBuf> {
     let p =
         if let Some(path) = env::var_os("ASTLYNX_HOME").or_else(|| env::var_os("SEMLEDGER_HOME")) {
@@ -80,10 +81,11 @@ fn serve(dir: PathBuf) -> Result<()> {
             .take(1024 * 1024)
             .read_line(&mut line)
             .is_err()
+            || !line.ends_with('\n')
         {
             continue;
         }
-        let Ok(q) = serde_json::from_str::<Value>(&line) else {
+        let Ok(q) = request::parse(line.as_bytes()) else {
             continue;
         };
         if q["op"] == "stop" {
@@ -117,10 +119,10 @@ fn serve(dir: PathBuf) -> Result<()> {
 }
 fn call(home: &Path, q: Value) -> Result<Value> {
     astlynx::handles::validate(&q)?;
-    if q["op"] == "batch" {
+    if matches!(q["op"].as_str(), Some("batch" | "edit")) {
         ensure!(
             serde_json::to_vec(&q)?.len() < 1024 * 1024,
-            "batch exceeds transport limit"
+            "request exceeds transport limit"
         );
     }
     let socket = home.join("sock");
@@ -174,6 +176,12 @@ fn call(home: &Path, q: Value) -> Result<Value> {
         q["cross_check"] != true || resp["ok"]["cross_check"].is_object(),
         "daemon did not return a cross-check, run astlynx stop and retry"
     );
+    if q["op"] == "edit" {
+        ensure!(
+            resp["ok"]["edits"] == q["edits"] && resp["ok"]["token"].is_string(),
+            "daemon did not confirm the requested edits; restart Astlynx after upgrading"
+        );
+    }
     if matches!(q["op"].as_str(), Some("rename" | "apply")) {
         return rename_response::checked(home, &q, resp);
     }
@@ -183,7 +191,8 @@ fn mcp_output(home: &Path, mut q: Value) -> Result<String> {
     let view = output::View::parse(&mut q, false)?;
     let trace_text = matches!(q["op"].as_str(), Some("path" | "explain")) && q["format"] == "text";
     let route_text = q["op"] == "route" && q["format"] == "text";
-    let rename_text = matches!(q["op"].as_str(), Some("rename" | "apply")) && q["format"] == "text";
+    let rename_text =
+        matches!(q["op"].as_str(), Some("rename" | "apply" | "edit")) && q["format"] == "text";
     let v = call(home, q)?;
     if rename_text {
         return Ok(astlynx::render_rename(&v));
@@ -200,8 +209,30 @@ fn mcp_output(home: &Path, mut q: Value) -> Result<String> {
     })
 }
 fn mcp(home: &Path) -> Result<()> {
-    for line in io::stdin().lock().lines() {
-        let Ok(req) = serde_json::from_str::<Value>(&line?) else {
+    let mut input = io::stdin().lock();
+    loop {
+        // Never interpret a prefix of an oversized request as a valid apply.
+        let mut line = Vec::new();
+        const MAX_FRAME: u64 = 1024 * 1024;
+        if input
+            .by_ref()
+            .take(MAX_FRAME + 1)
+            .read_until(b'\n', &mut line)?
+            == 0
+        {
+            break;
+        }
+        if line.len() as u64 > MAX_FRAME {
+            if !line.ends_with(b"\n") {
+                input.skip_until(b'\n')?;
+            }
+            println!(
+                "{}",
+                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"request exceeds 1 MiB"}})
+            );
+            continue;
+        }
+        let Ok(req) = request::parse(&line) else {
             println!(
                 "{}",
                 json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}})
@@ -240,8 +271,20 @@ fn mcp(home: &Path) -> Result<()> {
                 }]});
                 output::extend_schema(&mut tools["tools"][0]["inputSchema"]["properties"]);
                 let fields = &mut tools["tools"][0]["inputSchema"]["properties"];
-                fields["token"]["description"] = json!("Only for apply. Use the exact token from an approved rename preview in this root.");
-                fields["preview"] = json!({"type":"boolean","const":true,"description":"Optional for rename by name. Rename always previews. Use op apply with the reviewed token to write."});
+                fields["edits"] = json!({
+                    "type":"array","minItems":1,"maxItems":astlynx::MAX_EDITS,
+                    "description":"For op edit only. Preview one consistent old/new identifier pair at explicit sites in indexed files. Review before calling apply with the token.",
+                    "items":{"type":"object","additionalProperties":false,
+                        "required":["file","line","column","old","new"],
+                        "properties":{
+                            "file":{"type":"string","description":"Project-relative file"},
+                            "line":{"type":"integer","minimum":1},
+                            "column":{"type":"integer","minimum":1,"description":"1-based UTF-16 column before any edits"},
+                            "old":{"type":"string"},"new":{"type":"string"}
+                        }}
+                });
+                fields["preview"] = json!({"type":"boolean","const":true,"description":"Optional for edit and rename by name. Both always preview. Use op apply with the reviewed token to write."});
+                fields["token"]["description"] = json!("Only for apply. Use the exact token from an approved edit or rename preview in this root.");
                 fields["task"] = json!({"type":"string","enum":route::TASKS,"description":"Required with name for find or route. Find returns definitions, call sites and evidence in one read. Rename discovery is read-only. Only route supports verify_lsp here."});
                 fields["cross_check"] = json!({"type":"boolean","description":"Compare callers, references or impact with bounded exact text matches in indexed sources. No language server unless verify_lsp is true."});
                 fields["verify_lsp"] = json!({"type":"boolean","description":"Request a language server definition for one ambiguous call in callers, callees or impact, or one ambiguous reference with cross_check."});
@@ -281,6 +324,7 @@ fn main() -> Result<()> {
     }
     if matches!(op.as_str(), "" | "--help" | "help" | "-h") {
         println!("astlynx --version\nastlynx OP ROOT [NAME] [--json] [--limit N] [--watch]\nastlynx batch ROOT JSON_ARRAY|- [--watch]\nastlynx diff|review ROOT [--base REF]\nastlynx impact|effects|tests ROOT --changed [--base REF]\nastlynx path ROOT SOURCE (TARGET | --to-effect KIND) [--from FILE]\nastlynx explain ROOT SYMBOL [--from FILE]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nRename by symbol (any edit count, no coordinate lookup):\nastlynx rename ROOT NAME NEW_NAME --preview [--from FILE] [--json]\nReview all sites and warnings. Only after approval:\nastlynx rename ROOT --apply TOKEN [--json]  (automatically verifies all written files)\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nastlynx model list | check SOURCE | install SOURCE | remove ID\nService: serve | stop | mcp");
+        println!("astlynx edit ROOT JSON_ARRAY|- [--preview] [--json] (preview only, each site requires file, line, UTF-16 column, old, new)");
         println!("astlynx find ROOT NAME --task locate|references|impact|rename [--from FILE] [--budget N] [--max-tokens N]");
         println!("astlynx route ROOT NAME --task locate|references|impact|rename [--verify-lsp]");
         println!("{}", output::HELP);
@@ -357,7 +401,7 @@ fn main() -> Result<()> {
                 q["format"] = json!("agent");
             }
             "--watch" => q["watch"] = json!(true),
-            "--preview" if op == "rename" => {
+            "--preview" if matches!(op.as_str(), "rename" | "edit") => {
                 ensure!(q.get("preview").is_none(), "expected one --preview");
                 q["preview"] = json!(true);
             }
@@ -415,8 +459,9 @@ fn main() -> Result<()> {
             ensure!(values.len() <= 1, "expected at most one name");
         }
     }
-    let rename_text = op == "rename"
-        && (q["preview"] == true || q.get("handle").is_some() || q.get("token").is_some());
+    let rename_text = op == "edit"
+        || op == "rename"
+            && (q["preview"] == true || q.get("handle").is_some() || q.get("token").is_some());
     match op.as_str() {
         "expand" => {
             ensure!(
@@ -444,7 +489,7 @@ fn main() -> Result<()> {
             ensure!(values.len() == 1, "expected {op} ROOT NAME --task TASK");
             q["name"] = json!(values[0]);
         }
-        "batch" => {
+        "batch" | "edit" => {
             ensure!(values.len() == 1, "expected JSON array or - for stdin");
             let mut raw = values.pop().unwrap();
             if raw == "-" {
@@ -453,8 +498,10 @@ fn main() -> Result<()> {
                     .take(batch::MAX_INPUT as u64 + 1)
                     .read_to_string(&mut raw)?;
             }
-            ensure!(raw.len() <= batch::MAX_INPUT, "batch exceeds 128 KiB");
-            q["queries"] = serde_json::from_str(&raw).context("invalid batch JSON")?;
+            ensure!(raw.len() <= batch::MAX_INPUT, "{op} exceeds 128 KiB");
+            let field = if op == "edit" { "edits" } else { "queries" };
+            q[field] =
+                request::parse(raw.as_bytes()).with_context(|| format!("invalid {op} JSON"))?;
         }
         "path" | "explain" => {
             let symbol_target = op == "path" && q.get("to_effect").is_none();

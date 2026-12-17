@@ -84,6 +84,7 @@ dependencies = [
  "oxc_resolver",
  "oxc_semantic",
  "oxc_span",
+ "oxc_syntax",
  "rusqlite",
  "serde",
  "serde_json",
