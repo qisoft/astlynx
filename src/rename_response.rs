@@ -3,7 +3,7 @@ use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::path::{Component, Path};
 
-pub(super) fn checked(q: &Value, mut response: Value) -> Result<Value> {
+pub(super) fn checked(home: &Path, q: &Value, mut response: Value) -> Result<Value> {
     ensure!(response.get("error").is_none(), "invalid daemon error");
     let reply = response.get_mut("ok").context("missing daemon result")?;
     ensure!(reply.get("error").is_none(), "contradictory daemon result");
@@ -13,6 +13,9 @@ pub(super) fn checked(q: &Value, mut response: Value) -> Result<Value> {
         let verification = &reply["verification"];
         ensure!(
             reply.get("outcome").is_none_or(|v| v == "verified")
+                && q["token"].as_str().is_some_and(|token| {
+                    verification["plan_id"] == blake3::hash(token.as_bytes()).to_hex().as_str()
+                })
                 && verification["matches_plan"] == true
                 && verification["failed"].as_array().is_some_and(Vec::is_empty)
                 && reply.get("unavailable").is_none()
@@ -31,15 +34,12 @@ pub(super) fn checked(q: &Value, mut response: Value) -> Result<Value> {
     } else {
         ensure!(
             reply.get("outcome").is_none_or(|v| v == "approval_required")
-                && reply["token"].as_str().is_some_and(|s| {
-                    s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())
-                })
                 && reply.get("changed").is_none()
                 && reply.get("verification").is_none()
                 && reply.get("unavailable").is_none()
                 && reply["summary"]["new_name"] == q["new_name"]
-                && (reply["result"]["changes"].as_object().is_some_and(|c| !c.is_empty())
-                    || reply["result"]["documentChanges"].as_array().is_some_and(|c| !c.is_empty()))
+                && reply.get("result").is_some()
+                && astlynx::validate_preview(home, &root, reply).is_ok()
                 && valid_report(&root, reply, false)
                 && confirms_definition(&root, q, reply),
             "Incomplete rename preview or wrong definition. Restart Astlynx after upgrading and preview again."
@@ -95,6 +95,10 @@ fn valid_report(root: &Path, reply: &Value, applying: bool) -> bool {
         }
     }
     total > 0
+        && (applying
+            || reply["review"]["locations"]
+                .as_object()
+                .is_some_and(|m| m.len() == files.len()))
         && summary["edits"] == total
         && (!applying
             || reply["changed"]

@@ -175,7 +175,7 @@ fn call(home: &Path, q: Value) -> Result<Value> {
         "daemon did not return a cross-check, run astlynx stop and retry"
     );
     if matches!(q["op"].as_str(), Some("rename" | "apply")) {
-        return rename_response::checked(&q, resp);
+        return rename_response::checked(home, &q, resp);
     }
     Ok(resp["ok"].clone())
 }

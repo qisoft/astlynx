@@ -105,6 +105,43 @@ fn files(root: &Path, edit: &Value, new: &str) -> Result<Rename> {
         documents: result,
     })
 }
+/// Match every displayed replacement to the content-addressed plan before
+/// handing out its approval token. Do not rely on counts from the provider.
+pub fn validate_preview(home: &Path, root: &Path, reply: &Value) -> Result<()> {
+    let token = strv(reply, "token");
+    ensure!(
+        token.len() == 64 && token.bytes().all(|c| c.is_ascii_hexdigit()),
+        "invalid token"
+    );
+    let bytes = fs::read(home.join(token))?;
+    ensure!(token == hash(&bytes), "invalid preview plan");
+    let plan: Value = serde_json::from_slice(&bytes)?;
+    ensure!(
+        plan["root"] == json!(root)
+            && plan["new"] == reply["summary"]["new_name"]
+            && plan["edit"] == reply["result"],
+        "preview differs from saved plan"
+    );
+    let rename = files(root, &plan["edit"], strv(&plan, "new"))?;
+    ensure!(
+        reply["summary"]["old_name"] == rename.original,
+        "wrong original name"
+    );
+    for (file, doc) in &rename.documents {
+        ensure!(
+            plan["hashes"][file.to_str().context("path")?] == hash(doc.before.as_bytes()),
+            "stale preview file"
+        );
+    }
+    // No syntax trees are needed for coordinates.
+    let locations = &review::describe(root, &[], &rename, reply)["locations"];
+    ensure!(
+        reply["review"]["locations"] == *locations,
+        "wrong edit locations"
+    );
+    Ok(())
+}
+
 // Resolve on the same fresh index generation used to validate the LSP reply.
 pub(super) fn resolve(graph: &graph::Graph<'_>, q: &Value) -> Result<Value> {
     ensure!(
@@ -316,6 +353,7 @@ pub(super) fn apply(
     tx.commit()?;
     let mut answer =
         json!({"changed":docs.keys().collect::<Vec<_>>(), "verification":verify(root, &rename)});
+    answer["verification"]["plan_id"] = json!(hash(token.as_bytes()));
     report(root, home, modules, status, &rename, new, &mut answer);
     Ok(answer)
 }

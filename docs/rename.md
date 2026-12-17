@@ -3,7 +3,7 @@
 Use two calls for a symbol rename, regardless of the number of replacements. Start in a trusted, recoverable checkout with a [configured language server](architecture.md#providers). No preliminary search or coordinate lookup is needed when you know the symbol and, for ambiguous names, its declaration file.
 
 1. Preview by name. Review the replacement sites, warnings and residual candidates. JSON reports `outcome: "approval_required"` for a usable plan. If the provider is unavailable, the outcome is `unavailable` and there is no token.
-2. Only after approval, run `astlynx rename "$root" --apply TOKEN_FROM_PREVIEW --json`. A successful `outcome: "verified"` means every changed file matched the approved bytes. Apply performs this check itself.
+2. Only after approval, run `astlynx rename "$root" --apply TOKEN_FROM_PREVIEW --json`. A successful `outcome: "verified"` means every changed file matched the approved bytes. Apply performs this check itself. The client matches the returned `verification.plan_id` against the BLAKE3 digest of the submitted token. A missing or mismatched identifier requires inspecting the files before retrying.
 
 ```sh
 root="$(git rev-parse --show-toplevel)"
@@ -11,7 +11,7 @@ astlynx rename "$root" persist store --preview --from orders.ts
 astlynx rename "$root" persist store --preview --from orders.ts --json
 ```
 
-Choose one preview format. The text preview lists every replacement grouped by file, with 1-based line and UTF-16 column. Each replacement covers the exact old identifier and uses the same new name. Review these sites and warnings before approving that token. Start with JSON if you need the raw WorkspaceEdit. A new preview may produce a different plan.
+Before exposing the token, the client validates the recorded WorkspaceEdit, original file digests and displayed coordinates against the saved plan. Choose one preview format. The text preview lists every replacement grouped by file, with 1-based line and UTF-16 column. Each replacement covers the exact old identifier and uses the same new name. Review these sites and warnings before approving that token. Start with JSON if you need the raw WorkspaceEdit. A new preview may produce a different plan.
 
 The `review` object records pre-edit locations, edit category hints, and counts of collected residuals. The selected definition counts as a declaration. Import and call hints depend on available syntax, and other sites are grouped as other. Unresolved reference counts remain unknown (null). Text shows up to ten residual examples.
 

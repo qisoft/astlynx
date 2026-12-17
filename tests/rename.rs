@@ -508,6 +508,9 @@ fn incomplete_or_contradictory_verification_fails_cli_and_mcp() {
     replies.push(json!({"outcome":"failed","changed":[f.root.join("bad.ts")],
         "verification":{"matches_plan":true,"failed":[]},
         "summary":{"old_name":"old","new_name":"updated","edits":1,"files":[{"path":"bad.ts","edits":1}]}}));
+    replies.push(json!({"changed":[f.root.join("bad.ts")],
+        "verification":{"matches_plan":true,"failed":[],"plan_id":blake3::hash("b".repeat(64).as_bytes()).to_hex().as_str()},
+        "summary":{"old_name":"old","new_name":"updated","edits":1,"files":[{"path":"bad.ts","edits":1}]}}));
     replies.push(json!({"changed":[],"verification":{"matches_plan":true,"failed":[]}}));
     let count = replies.len();
     let responder = stale_daemon(&f, replies);
@@ -543,6 +546,9 @@ fn malformed_symbol_previews_never_expose_approval_tokens() {
         ("/summary/old_name", json!("other")),
         ("/token", json!("bad")),
         ("/result", json!({})),
+        ("/result", json!({"changes":{"a.ts":[]}})),
+        ("/review/locations/a.ts/1", json!("bogus")),
+        ("/review/locations/a.ts/1", json!("1:14")),
         ("/review/locations", Value::Null),
     ] {
         let mut bad = plan.clone();
