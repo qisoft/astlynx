@@ -174,14 +174,14 @@ impl Ledger {
                         "workspace changed during preview"
                     );
                     rename::preview(
-                        &tx,
+                        tx,
                         &self.home,
                         &root,
                         &status["generation"],
                         strv(q, "new_name"),
+                        &modules,
                         &mut v,
                     )?;
-                    tx.commit()?;
                 }
                 return Ok(v);
             }
