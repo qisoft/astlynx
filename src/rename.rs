@@ -222,6 +222,9 @@ pub(super) fn preview(
         );
         answer["definition"] =
             json!({"path":request["file"], "line":request["line"], "column":request["column"]});
+    } else if request["format"] == "agent" {
+        answer["position"] =
+            json!({"path":request["file"], "line":request["line"], "column":request["column"]});
     }
     let mut hashes = BTreeMap::new();
     for (path, doc) in &rename.documents {
@@ -256,6 +259,10 @@ pub(super) fn preview(
     let bytes = serde_json::to_vec(&plan)?;
     let token = hash(&bytes);
     fs::write(home.join(&token), bytes)?;
+    if request["format"] == "agent" {
+        // Keep the full WorkspaceEdit in the plan, off the agent response wire.
+        answer.as_object_mut().unwrap().remove("result");
+    }
     answer["token"] = json!(token);
     Ok(())
 }
@@ -317,6 +324,15 @@ pub(super) fn apply(
     let mut answer =
         json!({"changed":docs.keys().collect::<Vec<_>>(), "verification":verify(root, &rename)});
     report(root, home, modules, status, &rename, new, &mut answer);
+    if q["format"] == "agent" {
+        for (path, doc) in docs {
+            let file = path.strip_prefix(root).unwrap().to_str().unwrap();
+            let sites: Vec<_> = review::coordinates(doc)
+                .map(|(line, column)| format!("{line}:{column}"))
+                .collect();
+            answer["review"]["locations"][file] = json!(sites);
+        }
+    }
     Ok(answer)
 }
 
