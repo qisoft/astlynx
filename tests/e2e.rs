@@ -13,6 +13,8 @@ mod agent;
 mod context;
 #[path = "cases/cross_check.rs"]
 mod cross_check;
+#[path = "cases/edit.rs"]
+mod edit;
 #[path = "cases/find.rs"]
 mod find;
 #[path = "cases/graph.rs"]

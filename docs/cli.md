@@ -25,6 +25,7 @@ The trace links handle on line 3 to submit on line 2 and persist on line 1. The 
 
 | Command after `astlynx` | Result |
 |---|---|
+| `edit ROOT JSON_ARRAY`, `edit ROOT -` | [Preview exact identifier edits](edits.md) at explicit positions across files, then use `apply ROOT TOKEN` after review |
 | `batch ROOT JSON_ARRAY`, `batch ROOT -` | Read multiple parser queries on one generation, inline or from stdin |
 | `find ROOT NAME --task TASK [--from FILE]` | [Definitions, calls and references](find.md) with source excerpts for locate, references, impact or read-only rename discovery |
 | `route ROOT NAME --task TASK` | [Adaptive search](route.md) for location, references, impact or read-only rename analysis |
@@ -357,4 +358,4 @@ In T3 Code, add the same stdio command and argument through its MCP server manag
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"astlynx","arguments":{"op":"effects","root":"/absolute/path/to/checkout","name":"handle"}}}
 ```
 
-Use an absolute root in every tool call. For LSP add `file`, `line`, `column`, `method` and optionally `provider`. For a rename preview use `new_name` with either `name` and optional declaration `file`, or `file`, `line` and `column`. Review all sites and warnings. Only after approval, send `op: "apply"` with the same `root` and returned `token`. A successful `outcome: "verified"` confirms the approved bytes across all changed files. A preview token is a freshness check, not an authorization boundary. Give filesystem access only to trusted clients.
+Use an absolute root in every tool call. Use unique JSON keys and keep each MCP request within 1 MiB including the newline. For an [explicit edit preview](edits.md), use `op` set to `edit` and supply the `edits` array. For LSP add `file`, `line`, `column`, `method` and optionally `provider`. For a rename preview use `new_name` with either `name` and optional declaration `file`, or `file`, `line` and `column`. Review all sites and warnings. Only after approval, send `op: "apply"` with the same `root` and returned `token`. A successful `outcome: "verified"` confirms the approved bytes across all changed files. A preview token is a freshness check, not an authorization boundary. Give filesystem access only to trusted clients.

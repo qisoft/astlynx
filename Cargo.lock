@@ -65,7 +65,7 @@ checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "astlynx"
-version = "0.9.15"
+version = "0.9.17"
 dependencies = [
  "anyhow",
  "base64",
@@ -84,6 +84,7 @@ dependencies = [
  "oxc_resolver",
  "oxc_semantic",
  "oxc_span",
+ "oxc_syntax",
  "rusqlite",
  "serde",
  "serde_json",
