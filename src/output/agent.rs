@@ -4,6 +4,34 @@ use super::{field, rows, token_budget, Options};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fmt::Write};
 
+pub(super) fn scoped_file(q: &Value) -> Option<String> {
+    let file = q["file"].as_str()?;
+    let root = std::path::Path::new(q["root"].as_str()?)
+        .canonicalize()
+        .ok()?;
+    let path = root.join(file).canonicalize().ok()?;
+    Some(path.strip_prefix(root).ok()?.to_str()?.to_owned())
+}
+
+// Check the original page before the budget fitter drops auxiliary sections.
+pub(super) fn warn_scope(v: &mut Value, file: &str) {
+    let warning = if rows(&v["skipped"]).iter().any(|path| path == file) {
+        "Selected file was skipped."
+    } else if rows(&v["partial_extraction"])
+        .iter()
+        .any(|gap| gap["path"] == file)
+    {
+        "Selected file has partial extraction."
+    } else {
+        return;
+    };
+    if let Some(warnings) = v["warnings"].as_array_mut() {
+        warnings.push(json!(warning));
+    } else {
+        v["warnings"] = json!([warning]);
+    }
+}
+
 pub(super) fn render(mut v: Value, options: &Options) -> String {
     if v.get("item_kind").is_some() {
         // Route can return three independently limited pages. Keep the primary

@@ -53,6 +53,7 @@ pub struct View {
     op: String,
     text: bool,
     agent: bool,
+    agent_file: Option<String>,
     options: Options,
 }
 
@@ -207,6 +208,7 @@ impl View {
             op: op.into(),
             text,
             agent,
+            agent_file: if agent { agent::scoped_file(q) } else { None },
             options,
         };
         // Keep display options local. In particular route validates its wire fields strictly.
@@ -232,6 +234,9 @@ impl View {
     pub fn render(&self, mut v: Value) -> String {
         let o = &self.options;
         if self.agent {
+            if let Some(file) = &self.agent_file {
+                agent::warn_scope(&mut v, file);
+            }
             return agent::render(v, o);
         }
         if v.get("items").is_some() {

@@ -231,6 +231,13 @@ fn mcp_matches_cli_and_rejects_unsupported_views() {
             .unwrap()
             .contains(&json!("agent"))
     );
+    let mut check_agent = |op: &str, args: Value, flags: &[&str]| {
+        let reply = request("tools/call", args);
+        assert_eq!(reply["isError"], false, "{reply}");
+        let body = reply["content"][0]["text"].as_str().unwrap();
+        assert_eq!(report(&s, op, flags), format!("{body}\n"));
+        body.to_owned()
+    };
     for op in [
         "route",
         "find",
@@ -252,10 +259,7 @@ fn mcp_matches_cli_and_rejects_unsupported_views() {
             args["task"] = json!("locate");
             flags.extend(["--task", "locate"]);
         }
-        let reply = request("tools/call", args);
-        assert_eq!(reply["isError"], false, "{reply}");
-        let body = reply["content"][0]["text"].as_str().unwrap();
-        assert_eq!(report(&s, op, &flags), format!("{body}\n"));
+        let body = check_agent(op, args, &flags);
         assert!(body.len() < 512 && body.contains("inferred"));
         if op == "route" {
             assert!(
@@ -267,31 +271,37 @@ fn mcp_matches_cli_and_rejects_unsupported_views() {
     }
     add_coverage_gaps(&s);
     let args = json!({"op":"find","root":s.root,"name":"save","task":"rename"});
-    let mut compact = args.clone();
-    compact["format"] = json!("agent");
-    compact["max_tokens"] = json!(1024);
-    let reply = request("tools/call", compact);
-    let body = reply["content"][0]["text"].as_str().unwrap();
-    assert_eq!(
-        format!("{body}\n"),
-        report(
-            &s,
-            "find",
-            &[
-                "save",
-                "--task",
-                "rename",
-                "--format",
-                "agent",
-                "--max-tokens",
-                "1024"
-            ]
-        )
-    );
+    let mut agent_args = args.clone();
+    agent_args["format"] = json!("agent");
+    agent_args["max_tokens"] = json!(1024);
+    let flags = [
+        "save",
+        "--task",
+        "rename",
+        "--format",
+        "agent",
+        "--max-tokens",
+        "1024",
+    ];
+    let body = check_agent("find", agent_args.clone(), &flags);
     assert!(
-        body.contains("partial 30") && !body.contains("unrelated-"),
+        body.contains("partial 30")
+            && !body.contains("unrelated-")
+            && !body.contains("Selected file"),
         "{body}"
     );
+    for (file, warning) in [
+        ("./skipped-0.ts", "Selected file was skipped."),
+        ("unrelated-00.ts", "Selected file has partial extraction."),
+    ] {
+        agent_args["file"] = json!(file);
+        let scoped = check_agent(
+            "find",
+            agent_args.clone(),
+            &[&flags[..], &["--from", file]].concat(),
+        );
+        assert!(scoped.contains(warning) && scoped.len() <= 1024, "{scoped}");
+    }
     let details = request("tools/call", args);
     let page: Value =
         serde_json::from_str(details["content"][0]["text"].as_str().unwrap()).unwrap();
