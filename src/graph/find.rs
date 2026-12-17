@@ -147,7 +147,7 @@ impl Graph<'_> {
         }
         if task == "rename" {
             warnings
-                .push("Discovery only. Verify bindings and preserve local aliases before editing.");
+                .push("Discovery only. Verify bindings and preserve local aliases. Use rename by name for a preview, then apply the approved token.");
         }
         let mut seen = BTreeSet::new();
         items.retain(|d| seen.insert(site(d)));

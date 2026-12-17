@@ -22,7 +22,7 @@ pub mod parser;
 mod path;
 mod rename;
 pub use rename::explicit::MAX_EDITS;
-pub use rename::render as render_rename;
+pub use rename::{render as render_rename, validate_preview};
 pub mod route;
 mod scan;
 mod watch;

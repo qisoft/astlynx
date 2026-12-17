@@ -1,6 +1,9 @@
 # Reviewing a rename
 
-Run a preview in a trusted, recoverable checkout with a [configured language server](architecture.md#providers).
+Use two calls for a symbol rename, regardless of the number of replacements. Start in a trusted, recoverable checkout with a [configured language server](architecture.md#providers). No preliminary search or coordinate lookup is needed when you know the symbol and, for ambiguous names, its declaration file.
+
+1. Preview by name. Review the replacement sites, warnings and residual candidates. JSON reports `outcome: "approval_required"` for a usable plan. If the provider is unavailable, the outcome is `unavailable` and there is no token.
+2. Only after approval, run `astlynx rename "$root" --apply TOKEN_FROM_PREVIEW --json`. A successful `outcome: "verified"` means every changed file matched the approved bytes. Apply performs this check itself. The client matches the returned `verification.plan_id` against the BLAKE3 digest of the submitted token. A missing or mismatched identifier requires inspecting the files before retrying.
 
 ```sh
 root="$(git rev-parse --show-toplevel)"
@@ -8,7 +11,7 @@ astlynx rename "$root" persist store --preview --from orders.ts
 astlynx rename "$root" persist store --preview --from orders.ts --json
 ```
 
-Choose one preview format. The text preview lists every replacement grouped by file, with 1-based line and UTF-16 column. Each replacement covers the exact old identifier and uses the same new name. Review these sites and warnings before approving that token. Start with JSON if you need the raw WorkspaceEdit. A new preview may produce a different plan.
+Before exposing the token, the client validates the recorded WorkspaceEdit, original file digests and displayed coordinates against the saved plan. Choose one preview format. The text preview lists every replacement grouped by file, with 1-based line and UTF-16 column. Each replacement covers the exact old identifier and uses the same new name. Review these sites and warnings before approving that token. Start with JSON if you need the raw WorkspaceEdit. A new preview may produce a different plan.
 
 The `review` object records pre-edit locations, edit category hints, and counts of collected residuals. The selected definition counts as a declaration. Import and call hints depend on available syntax, and other sites are grouped as other. Unresolved reference counts remain unknown (null). Text shows up to ten residual examples.
 
@@ -17,7 +20,7 @@ Symbol lookup requires one exact indexed definition. Omit `--from` when the name
 The [MCP tool](cli.md#mcp) takes these arguments for the two separate calls. Send the second call only after review. Use `"format":"text"` for a compact response. JSON is the default.
 
 ```json
-{"op":"rename","root":"/absolute/project","name":"save","new_name":"store","file":"orders.ts","preview":true}
+{"op":"rename","root":"/absolute/project","name":"persist","new_name":"store","file":"orders.ts","preview":true}
 ```
 
 ```json
@@ -54,6 +57,6 @@ Apply rechecks the indexed generation and affected file hashes. Changes to unind
 
 ## Checking the result
 
-Apply consumes the token, re-reads each changed file and compares its bytes with the expected result. The JSON response retains `changed` and adds `verification.matches_plan`, `verification.failed`, `summary`, `warnings` and a fresh `residuals` scan. Use `--json` with the CLI alias for these details. On a verification mismatch the CLI exits unsuccessfully with the report on stderr, and MCP sets `isError` with the report in the error message. Inspect the reported files before taking further action. Astlynx makes no repair attempt.
+Apply consumes the token, re-reads each changed file and compares its bytes with the expected result. The JSON response retains `changed` and adds `verification.matches_plan`, `verification.failed`, `summary`, `warnings` and a fresh `residuals` scan. Use `--json` with the CLI alias for these details. If the bytes differ or verification is missing, malformed or contradictory, the CLI exits unsuccessfully and MCP sets `isError`. Check the CLI exit status or MCP `isError` before using the outcome. Files may already have changed on error. Inspect the diff before taking further action. If an outdated daemon returned an incomplete report, restart it after upgrading and preview any remaining work again. Astlynx makes no repair attempt.
 
 The new scan uses **post-edit** coordinates and searches the current checkout without excluding any spans. For example, a comment after a longer replacement moves to a later column. `residuals.applied` stays false because these candidates remain untouched. A byte match confirms the approved replacements only. Review remaining matches and run the project's checks to catch missed references or name conflicts.
