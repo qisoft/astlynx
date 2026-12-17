@@ -83,12 +83,15 @@ impl Graph<'_> {
         truncated: &mut bool,
     ) -> Result<Vec<Value>> {
         let mut refs_out = vec![];
-        // A filtered or over-limit call must never reappear as a
-        // spelling-only reference. Include raw facts for other targets.
+        // Keep unresolved external calls as weak spelling evidence in
+        // unscoped searches. Resolved sites are already present in seen.
         for kind in ["calls", "imported"] {
+            if kind == "imported" && source.is_none() {
+                continue;
+            }
             let rows = self.rows(kind, name, None, WINDOW + 1)?;
             *truncated |= rows.len() > WINDOW;
-            seen.extend(rows.iter().map(callee));
+            seen.extend(rows.iter().take(WINDOW).map(callee));
         }
         let refs = self.rows("references", name, None, WINDOW + 1)?;
         *truncated |= refs.len() > WINDOW;
@@ -162,8 +165,22 @@ impl Graph<'_> {
             let op = if impact { "impact" } else { "callers" };
             let mut calls = self.query(&json!({"op":op,"name":name,"file":q["file"]}), limit)?;
             truncated |= calls["truncated"] == true;
+            let originals = self.rows("injected_call", "", None, WINDOW + 1)?;
+            truncated |= originals.len() > WINDOW;
+            let originals: std::collections::BTreeMap<_, _> = originals
+                .iter()
+                .take(WINDOW)
+                .map(|row| (site(row), row))
+                .collect();
             for mut call in calls["items"].as_array_mut().unwrap().drain(..) {
-                let (path, line, column) = callee(&call);
+                let original = originals.get(&site(&call)).copied().unwrap_or(&call);
+                let (path, line, column) = callee(original);
+                let spelling = strv(original, "detail")
+                    .rsplit(['.', ':', '?'])
+                    .next()
+                    .unwrap()
+                    .trim()
+                    .to_owned();
                 if !seen.insert((path, line, column)) {
                     continue;
                 }
@@ -174,11 +191,6 @@ impl Graph<'_> {
                     *target = json!({"path":target["path"],"line":target["line"],"column":target["column"]});
                 }
                 // Coordinates now point at the callee, even across a newline.
-                let spelling = strv(&call, "detail")
-                    .rsplit(['.', ':', '?'])
-                    .next()
-                    .unwrap()
-                    .trim();
                 call["detail"] = json!(spelling);
                 items.push(call);
             }

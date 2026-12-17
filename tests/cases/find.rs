@@ -271,3 +271,34 @@ fn scoped_barrel_alias_uses_original_token_and_keeps_reexport() {
     assert_eq!(v["items"][1]["detail"], "resave");
     assert_eq!(sites(&v, "reference"), [("barrel.ts".into(), 1)]);
 }
+
+#[test]
+fn discovery_preserves_injected_spelling_and_external_candidates() {
+    let s = Sandbox::new();
+    s.write("store.ts", "export function save() {}");
+    let source = "import { save } from './store';\nfunction f() { const deps = {write: save}; deps.write() }";
+    s.write("consumer.ts", source);
+    s.write(
+        "external.ts",
+        "import { save } from 'external-package';\nsave()",
+    );
+    let v = find(&s, "references", &[]);
+    assert!(
+        sites(&v, "reference").contains(&("external.ts".into(), 2)),
+        "{v}"
+    );
+    let v = find(&s, "rename", &["--from", "store.ts"]);
+    let calls = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["kind"] == "call")
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 1, "{v}");
+    assert_eq!(calls[0]["detail"], "write");
+    assert_eq!(
+        calls[0]["column"],
+        source.lines().nth(1).unwrap().rfind("write").unwrap() + 1
+    );
+    assert_eq!(calls[0]["target"]["path"], "store.ts");
+}
