@@ -15,6 +15,7 @@ fn is_static(method: Node) -> bool {
 
 fn methods(body: Node, source: &str) -> Methods {
     let mut methods = Methods::new();
+    let mut dynamic = [false; 2];
     for member in body.named_children(&mut body.walk()) {
         // JS fields use "property" where TypeScript uses "name".
         let Some(id) = member
@@ -23,14 +24,38 @@ fn methods(body: Node, source: &str) -> Methods {
         else {
             continue;
         };
-        let name = raw(id, source);
-        let target = (member.kind() == "method_definition").then(|| owner_key(name, id));
+        let mut key = id;
+        if id.kind() == "computed_property_name" {
+            let Some(literal) = id
+                .named_child(0)
+                .filter(|n| n.kind() == "string" && id.named_child_count() == 1)
+            else {
+                dynamic[is_static(member) as usize] = true;
+                continue;
+            };
+            key = literal;
+        }
+        let name = raw(key, source);
+        if name.contains('\\') {
+            dynamic[is_static(member) as usize] = true;
+            continue;
+        }
+        // Quoted keys shadow plain identifiers even though the graph does
+        // not name their definitions as plain identifiers.
+        let name = if key.kind() == "string" {
+            name.trim_matches(['\'', '"'])
+        } else {
+            name
+        };
+        let target = (member.kind() == "method_definition" && id == key && key.kind() != "string")
+            .then(|| owner_key(name, id));
         // A field or a second declaration with this name makes the target ambiguous.
         methods
             .entry((is_static(member), name.to_owned()))
             .and_modify(|v| *v = None)
             .or_insert(target);
     }
+    methods.retain(|(is_static, _), _| !dynamic[*is_static as usize]);
     methods
 }
 

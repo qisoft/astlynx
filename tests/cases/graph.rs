@@ -472,3 +472,21 @@ class Shadowed {
     assert_eq!(v["items"][1]["match"], "name");
     assert_eq!(v["items"][2]["match"], "name", "{v}");
 }
+
+#[test]
+fn computed_fields_can_shadow_lexical_this() {
+    let s = Sandbox::new();
+    for (n, key) in ["['save']", "[key]", "'save'", "['other']", "static [key]"]
+        .iter()
+        .enumerate()
+    {
+        s.write(&format!("store{n}.js"), &format!("class Store {{ save() {{}} {key} = () => {{}}; run() {{ const cb = () => this.save() }} }}"));
+    }
+    let page = s.get("callers", "save");
+    let rows = page["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 5, "{page}");
+    for row in rows {
+        let strong = matches!(row["path"].as_str(), Some("store3.js" | "store4.js"));
+        assert_eq!(row["match"] == "receiver", strong, "{row}");
+    }
+}
