@@ -157,6 +157,33 @@ class ProtocolTests(unittest.TestCase):
         semantic.assert_any_call("find_symbol", "save")
         run.assert_called()
 
+    @patch.object(Tools, "run", return_value="{}")
+    def test_protocol_two_repeats_are_grouped_per_task(self, _run):
+        args = bench.parse(
+            [
+                "--trials",
+                "5",
+                "--task",
+                "locate",
+                "references",
+                "--start",
+                "cold",
+                "--naming",
+                "unique",
+            ]
+        )
+        output = io.StringIO()
+        with patch.object(bench, "parse", return_value=args), contextlib.redirect_stdout(output):
+            bench.main()
+        rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(rows[0]["protocol"], 2)
+        self.assertEqual(rows[0]["transport"], "replay")
+        for task in args.task:
+            cases = [row for row in rows if row.get("task") == task]
+            self.assertEqual(sorted(row["trial"] for row in cases[:-1]), [1, 2, 3, 4, 5])
+            self.assertEqual(cases[-1]["successes"], 5)
+            self.assertEqual(cases[-1]["attempts"], 5)
+
     @patch.dict(os.environ, {"ANTHROPIC_API_KEY": "fixture"}, clear=True)
     def test_opt_in(self):
         with contextlib.redirect_stderr(io.StringIO()):
