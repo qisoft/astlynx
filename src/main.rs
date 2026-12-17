@@ -225,6 +225,7 @@ fn mcp(home: &Path) -> Result<()> {
                 let fields = &mut tools["tools"][0]["inputSchema"]["properties"];
                 fields["verify_lsp"] = json!({"type":"boolean","description":"Verify the first ambiguous call in callers, callees or impact using a language server."});
                 fields["file"]["description"]=json!("Select the declaration file for callers, callees and impact, or the source or importer for other queries.");
+                astlynx::context::extend_schema(fields);
                 tools
             }
             "tools/call" if req["params"]["name"] == "astlynx" => {
@@ -259,6 +260,10 @@ fn main() -> Result<()> {
     if matches!(op.as_str(), "" | "--help" | "help" | "-h") {
         println!("astlynx --version\nastlynx OP ROOT [NAME] [--json] [--limit N] [--watch]\nastlynx batch ROOT JSON_ARRAY|- [--watch]\nastlynx diff|review ROOT [--base REF]\nastlynx impact|effects|tests ROOT --changed [--base REF]\nastlynx path ROOT SOURCE (TARGET | --to-effect KIND) [--from FILE]\nastlynx explain ROOT SYMBOL [--from FILE]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nastlynx model list | check SOURCE | install SOURCE | remove ID\nService: serve | stop | mcp");
         println!("{}", output::HELP);
+        println!(
+            "astlynx callers|references|impact|effects ROOT NAME [--context 0..{}] [--budget N]",
+            astlynx::context::MAX_LINES
+        );
         println!("astlynx callers|callees|impact ROOT NAME [--from FILE] [--verify-lsp]");
         println!("{}", token_budget::HELP);
         return Ok(());
@@ -314,6 +319,7 @@ fn main() -> Result<()> {
             "--provider" => q["provider"] = json!(args.next().context("command")?),
             "--verify-lsp" => q["verify_lsp"] = json!(true),
             "--summary" | "--exclude-tests" => q[a[2..].replace('-', "_")] = json!(true),
+            "--context" => q["context"] = json!(args.next().context("context")?.parse::<u64>()?),
             "--budget" | "--depth" | "--expand" => {
                 q[&a[2..]] = json!(args.next().with_context(|| a.clone())?.parse::<u64>()?)
             }

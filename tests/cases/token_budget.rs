@@ -191,3 +191,47 @@ fn budget_distinguishes_display_from_graph_limits_and_keeps_warnings() {
     assert_eq!(page["summary"]["truncated_by"], "max_tokens", "{page}");
     assert_eq!(page["summary"]["skipped"], 1);
 }
+
+#[test]
+fn bounded_context_keeps_numbered_lines_and_can_expand_one_call() {
+    let s = Sandbox::new();
+    s.write(
+        "app.ts",
+        "function run() {}\nfunction first(){ run() }\nfunction second(){ run() }\n",
+    );
+    let flags = [
+        "--context",
+        "0",
+        "--max-tokens",
+        "2048",
+        "--budget",
+        "1024",
+        "--expand",
+        "2",
+    ];
+    let result = s.query_with(&s.root, "callers", "run", &flags);
+    assert_eq!(result["items"].as_array().unwrap().len(), 1);
+    assert_eq!(result["items"][0]["rank"], 2);
+    assert_eq!(result["items"][0]["context"]["start_line"], 3);
+    let args = [&["run"][..], &flags].concat();
+    let text = report(&s, "callers", &args);
+    assert!(text.contains("3 | function second(){ run() }"), "{text}");
+    assert!(!text.contains("function first"));
+    assert!(text.len() <= 1024);
+    s.write(
+        "app.ts",
+        &format!(
+            "function run() {{}}\nfunction first(){{ run() }} // {}",
+            "🐈".repeat(500)
+        ),
+    );
+    let compact = s.query_with(
+        &s.root,
+        "callers",
+        "run",
+        &["--context", "0", "--max-tokens", "1024"],
+    );
+    assert_eq!(compact["summary"]["context_omitted"], true, "{compact}");
+    assert_eq!(compact["items"][0]["path"], "app.ts");
+    assert_eq!(compact["summary"]["truncated_by"], "max_tokens");
+}

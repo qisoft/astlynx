@@ -10,6 +10,7 @@ use std::{
 pub mod batch;
 mod bindings;
 mod changes;
+pub mod context;
 mod graph;
 mod index;
 pub mod languages;
@@ -81,6 +82,7 @@ impl Ledger {
         if op == "batch" {
             batch::validate(q)?;
         }
+        let context = context::parse(q)?;
         let watched = q["watch"] == true;
         ensure!(
             !watched || op == "batch" || batch::READS.contains(&op),
@@ -145,7 +147,7 @@ impl Ledger {
             index::refresh(self, &tx, &root, &modules, op, watched)?
         };
         let refresh_us = start.elapsed().as_micros();
-        let result = match op {
+        let mut result = match op {
             _ if changed => {
                 let mut overlay = tx.savepoint()?;
                 let result = changes::analyze(
@@ -174,14 +176,14 @@ impl Ledger {
                         "workspace changed during preview"
                     );
                     rename::preview(
-                        &tx,
+                        tx,
                         &self.home,
                         &root,
                         &status["generation"],
                         strv(q, "new_name"),
+                        &modules,
                         &mut v,
                     )?;
-                    tx.commit()?;
                 }
                 return Ok(v);
             }
@@ -211,6 +213,9 @@ impl Ledger {
                 }
             }
         };
+        if let Some(radius) = context {
+            context::attach(&tx, r, &mut result, radius)?;
+        }
         if status["refresh"] == "watch-hit" {
             // A delayed event can pair older facts with live resolver inputs.
             // Keep any new memos local to this request.
@@ -218,7 +223,6 @@ impl Ledger {
         } else {
             tx.commit()?;
         }
-        let mut result = result;
         if watched && op != "batch" {
             result["refresh"] = status["refresh"].clone();
             result["generation"] = status["generation"].clone();

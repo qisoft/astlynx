@@ -95,17 +95,7 @@ fn item_text(v: &Value) -> String {
         v["truncated"]
     );
     for r in rows(&v["items"]) {
-        let field = |key: &str| {
-            let mut out = String::new();
-            for c in r[key].as_str().unwrap_or("").chars() {
-                if c.is_control() && c != '\t' {
-                    write!(out, "{}", c.escape_default()).unwrap();
-                } else {
-                    out.push(c);
-                }
-            }
-            out
-        };
+        let field = |key: &str| crate::output::items::escaped(r[key].as_str().unwrap_or(""));
         write!(
             out,
             "\n#{} {}:{}:{} ",
@@ -126,10 +116,13 @@ fn item_text(v: &Value) -> String {
             field("detail")
         )
         .unwrap();
-        for key in ["verification", "context"] {
-            if let Some(value) = r.get(key) {
-                write!(out, "\n  {key} {value}").unwrap();
-            }
+        if r.get("context").is_some() {
+            out.push('\n');
+            crate::output::items::write_context(&mut out, r);
+            out.pop();
+        }
+        if let Some(value) = r.get("verification") {
+            write!(out, "\n  verification {value}").unwrap();
         }
     }
     for key in ["partial", "skipped", "verification_omitted"] {

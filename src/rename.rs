@@ -2,6 +2,24 @@ use crate::*;
 use anyhow::anyhow;
 use std::{collections::BTreeMap, io::Write, os::unix::fs::MetadataExt};
 use url::Url;
+
+mod residuals;
+
+struct Document {
+    before: String,
+    after: String,
+    ranges: Vec<(usize, usize)>,
+}
+
+struct Rename {
+    original: String,
+    documents: BTreeMap<PathBuf, Document>,
+}
+
+fn identifier(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '$')
+}
+
 fn offset(s: &str, pos: &Value) -> Result<usize> {
     let line = pos["line"].as_u64().context("missing line")? as usize;
     let col = pos["character"].as_u64().context("missing column")? as usize;
@@ -22,7 +40,7 @@ fn offset(s: &str, pos: &Value) -> Result<usize> {
     ensure!(units == col, "invalid offset");
     Ok(s.len())
 }
-fn files(root: &Path, edit: &Value, new: &str) -> Result<BTreeMap<PathBuf, (String, String)>> {
+fn files(root: &Path, edit: &Value, new: &str) -> Result<Rename> {
     let mut documents = BTreeMap::new();
     if let Some(map) = edit["changes"].as_object() {
         for (uri, changes) in map {
@@ -59,11 +77,7 @@ fn files(root: &Path, edit: &Value, new: &str) -> Result<BTreeMap<PathBuf, (Stri
             let b = offset(&before, &edit["range"]["end"])?;
             ensure!(a < b, "empty or invalid range");
             let old = &before[a..b];
-            ensure!(
-                old.chars()
-                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$')),
-                "non-identifier range"
-            );
+            ensure!(old.chars().all(identifier), "non-identifier range");
             ensure!(
                 original.get_or_insert_with(|| old.to_owned()) == old,
                 "inconsistent identifiers"
@@ -72,46 +86,53 @@ fn files(root: &Path, edit: &Value, new: &str) -> Result<BTreeMap<PathBuf, (Stri
         }
         ranges.sort();
         let mut end = before.len();
-        for (a, b) in ranges.into_iter().rev() {
+        for &(a, b) in ranges.iter().rev() {
             ensure!(b <= end, "overlapping edits");
             after.replace_range(a..b, new);
             end = a
         }
         ensure!(before != after, "no changes");
-        ensure!(
-            result.insert(path, (before, after)).is_none(),
-            "duplicate file"
-        );
+        let document = Document {
+            before,
+            after,
+            ranges,
+        };
+        ensure!(result.insert(path, document).is_none(), "duplicate file");
     }
-    ensure!(!result.is_empty(), "no rename edits");
-    Ok(result)
+    Ok(Rename {
+        original: original.context("no rename edits")?,
+        documents: result,
+    })
 }
 pub fn preview(
-    c: &rusqlite::Connection,
+    tx: rusqlite::Transaction<'_>,
     home: &Path,
     root: &Path,
     generation: &Value,
     new: &str,
+    modules: &[languages::Language],
     answer: &mut Value,
 ) -> Result<()> {
-    let docs = files(root, &answer["result"], new)?;
-    for (path, (source, _)) in &docs {
-        let id: String = c
+    let rename = files(root, &answer["result"], new)?;
+    let mut hashes = BTreeMap::new();
+    for (path, doc) in &rename.documents {
+        let id: String = tx
             .query_row(
                 "SELECT blob FROM files WHERE root=? AND path=?",
                 rusqlite::params![root.to_str(), path.strip_prefix(root)?.to_str()],
                 |r| r.get(0),
             )
             .context("edit outside indexed files")?;
+        let digest = hash(doc.before.as_bytes());
         ensure!(
-            id.ends_with(&hash(source.as_bytes())),
+            id.ends_with(&digest),
             "document changed while preparing edits"
         );
+        hashes.insert(path, digest);
     }
-    let hashes: BTreeMap<_, _> = docs
-        .iter()
-        .map(|(p, (s, _))| (p, hash(s.as_bytes())))
-        .collect();
+    // The advisory walk needs no database lock. Apply rechecks the generation.
+    tx.commit()?;
+    answer["residuals"] = residuals::scan(root, home, modules, &rename);
     let plan = json!({"root":root,"generation":generation,"new":new,"edit":answer["result"],"hashes":hashes});
     let bytes = serde_json::to_vec(&plan)?;
     let token = hash(&bytes);
@@ -132,9 +153,9 @@ pub fn apply(home: &Path, root: &Path, generation: &Value, token: &str) -> Resul
         plan["root"] == json!(root) && &plan["generation"] == generation,
         "stale preview or wrong root"
     );
-    let docs = files(root, &plan["edit"], strv(&plan, "new"))?;
+    let docs = files(root, &plan["edit"], strv(&plan, "new"))?.documents;
     let mut staged = vec![];
-    for (file, (before, after)) in &docs {
+    for (file, Document { before, after, .. }) in &docs {
         ensure!(
             plan["hashes"][file.to_str().context("path")?] == hash(before.as_bytes()),
             "stale file"

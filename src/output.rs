@@ -5,6 +5,7 @@ use anyhow::{ensure, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fmt::Write;
+pub(crate) mod items;
 
 pub const HELP: &str = "Effects, property and dependency views (also with --json):
   --summary  --limit 1..500  --budget 1024..1048576 (UTF-8 bytes)
@@ -119,35 +120,25 @@ impl Options {
 
 impl View {
     pub fn parse(q: &Value, text: bool) -> Result<Option<Self>> {
-        let tokens = q.get("max_tokens").is_some();
-        let text = text || (tokens && q["format"] == "text");
-        if let Some(op) = token_budget::item_query(q).filter(|_| tokens) {
-            ensure!(
-                q["changed"] != true
-                    && ["summary", "depth", "only", "exclude_tests", "confidence"]
-                        .iter()
-                        .all(|key| q.get(key).is_none()),
-                "max_tokens on items does not support --changed or effect filters"
-            );
-            return Ok(Some(Self {
-                op: op.into(),
-                text,
-                options: Options::parse(q)?,
-            }));
-        }
         let op = q["op"].as_str().unwrap_or("");
-        let requested = [
-            "summary",
-            "budget",
-            "depth",
-            "only",
-            "exclude_tests",
-            "confidence",
-            "expand",
-        ]
-        .iter()
-        .any(|k| q.get(k).is_some());
-        if q["changed"] == true
+        let tokens = q.get("max_tokens").is_some();
+        let context = astlynx::context::parse(q)?.is_some();
+        let text = text || ((context || tokens) && q["format"] == "text");
+        let page =
+            (context && op != "effects") || (tokens && token_budget::item_query(q).is_some());
+        let filters = ["summary", "depth", "only", "exclude_tests", "confidence"]
+            .iter()
+            .any(|key| q.get(key).is_some());
+        if page {
+            ensure!(
+                q["changed"] != true && !filters,
+                "item views do not support --changed or effect filters"
+            );
+            ensure!(
+                tokens || q.get("expand").is_none(),
+                "item expansion requires max_tokens"
+            );
+        } else if q["changed"] == true
             || !matches!(
                 op,
                 "effects"
@@ -161,13 +152,13 @@ impl View {
         {
             ensure!(!tokens, "max_tokens is unsupported for this operation");
             ensure!(
-                !requested,
+                !filters && q.get("budget").is_none() && q.get("expand").is_none(),
                 "output filters require an effect, property or dependency query without --changed"
             );
             return Ok(None);
         }
         let options = Options::parse(q)?;
-        if !text && options == Options::default() {
+        if !page && !text && options == Options::default() {
             return Ok(None);
         }
         if let Some(label) = &options.confidence {
@@ -201,16 +192,13 @@ impl View {
     }
 
     pub fn render(&self, mut v: Value) -> String {
-        if let Some(max) = self.options.max_tokens.filter(|_| v.get("items").is_some()) {
-            return token_budget::items(
-                v,
-                self.text,
-                max,
-                self.options.budget,
-                self.options.expand,
-            );
-        }
         let o = &self.options;
+        if v.get("items").is_some() {
+            return match o.max_tokens {
+                Some(max) => token_budget::items(v, self.text, max, o.budget, o.expand),
+                None => items::render(v, self.text, o.budget),
+            };
+        }
         let limit = o.limit.unwrap_or(if o.summary { 4 } else { 8 });
         let effects = v["effects"].as_array_mut().unwrap();
         let total = effects.len();
@@ -316,7 +304,7 @@ impl View {
                 field(n, "package"),
                 field(n, "version"),
                 field(n, "name"),
-                field(n, "path"),
+                items::escaped(field(n, "path")),
                 n["line"]
             )
             .unwrap();
@@ -325,7 +313,7 @@ impl View {
                 write!(
                     out,
                     " → {}:{}",
-                    original["path"].as_str().unwrap_or(src),
+                    items::escaped(original["path"].as_str().unwrap_or(src)),
                     original["line"]
                 )
                 .unwrap();
@@ -358,7 +346,13 @@ impl View {
                 }
             }
             for step in rows(&e["chain"]).iter().chain(e.get("site")) {
-                write!(line, " → {}:{}", field(step, "path"), step["line"]).unwrap();
+                write!(
+                    line,
+                    " → {}:{}",
+                    items::escaped(field(step, "path")),
+                    step["line"]
+                )
+                .unwrap();
                 if let Some(via) = step["via"].as_str() {
                     write!(line, " {} / {}", field(step, "from"), via).unwrap();
                 }
@@ -368,6 +362,7 @@ impl View {
                 write!(line, " ({})", field(e, "reason")).unwrap();
             }
             writeln!(out, "{}", line.replace(['\r', '\n'], " ")).unwrap();
+            items::write_context(&mut out, e);
         }
         for (key, p) in v["properties"].as_object().unwrap() {
             if !matches!(self.op.as_str(), "effects" | "dependency") && self.op != *key {
