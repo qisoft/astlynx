@@ -4,6 +4,7 @@ use anyhow::{ensure, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fmt::Write;
+mod items;
 
 pub const HELP: &str = "Effects, property and dependency views (also with --json):
   --summary  --limit 1..500  --budget 1024..1048576 (UTF-8 bytes)
@@ -95,6 +96,9 @@ fn priority(op: &str, e: &Value) -> u8 {
 impl View {
     pub fn parse(q: &Value, text: bool) -> Result<Option<Self>> {
         let op = q["op"].as_str().unwrap_or("");
+        let context = astlynx::context::parse(q)?.is_some();
+        let text = text || (context && q["format"] == "text");
+        let page = context && op != "effects";
         let requested = [
             "summary",
             "budget",
@@ -105,8 +109,10 @@ impl View {
             "expand",
         ]
         .iter()
-        .any(|k| q.get(k).is_some());
-        if q["changed"] == true
+        .any(|k| q.get(k).is_some() && !(page && *k == "budget"));
+        if page {
+            ensure!(!requested, "effect filters unsupported for {op}");
+        } else if q["changed"] == true
             || !matches!(
                 op,
                 "effects"
@@ -140,7 +146,7 @@ impl View {
                 );
             }
         }
-        if !text && options == Options::default() {
+        if !page && !text && options == Options::default() {
             return Ok(None);
         }
         if let Some(label) = &options.confidence {
@@ -175,6 +181,9 @@ impl View {
 
     pub fn render(&self, mut v: Value) -> String {
         let o = &self.options;
+        if v.get("items").is_some() {
+            return items::render(v, self.text, o.budget);
+        }
         let limit = o.limit.unwrap_or(if o.summary { 4 } else { 8 });
         let effects = v["effects"].as_array_mut().unwrap();
         let total = effects.len();
@@ -359,6 +368,7 @@ impl View {
                 write!(line, " ({})", field(e, "reason")).unwrap();
             }
             writeln!(out, "{}", line.replace(['\r', '\n'], " ")).unwrap();
+            items::write_context(&mut out, e);
         }
         for (key, p) in v["properties"].as_object().unwrap() {
             if !matches!(self.op.as_str(), "effects" | "dependency") && self.op != *key {

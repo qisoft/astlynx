@@ -7,6 +7,8 @@ use std::{
     process::{Command, Stdio},
 };
 use tempfile::{tempdir, TempDir};
+#[path = "cases/context.rs"]
+mod context;
 #[path = "cases/graph.rs"]
 mod graph;
 
