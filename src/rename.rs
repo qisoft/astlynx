@@ -3,6 +3,7 @@ use anyhow::anyhow;
 use std::{collections::BTreeMap, io::Write, os::unix::fs::MetadataExt};
 use url::Url;
 
+pub(crate) mod explicit;
 mod residuals;
 mod review;
 
@@ -223,9 +224,25 @@ pub(super) fn preview(
         answer["definition"] =
             json!({"path":request["file"], "line":request["line"], "column":request["column"]});
     }
+    let hashes = indexed_hashes(&tx, root, &rename, request.get("name").is_some())?;
+    // The advisory walk needs no database lock. Apply rechecks the generation.
+    tx.commit()?;
+    report(root, home, modules, status, &rename, new, answer);
+    answer["review"] = review::describe(root, modules, &rename, answer);
+    let plan = json!({"root":root,"generation":generation,"new":new,"edit":answer["result"],"hashes":hashes});
+    answer["token"] = json!(save_plan(home, &plan)?);
+    Ok(())
+}
+
+fn indexed_hashes<'a>(
+    tx: &rusqlite::Transaction<'_>,
+    root: &Path,
+    rename: &'a Rename,
+    check_boundaries: bool,
+) -> Result<BTreeMap<&'a PathBuf, String>> {
     let mut hashes = BTreeMap::new();
     for (path, doc) in &rename.documents {
-        if request.get("name").is_some() {
+        if check_boundaries {
             ensure!(
                 doc.ranges
                     .iter()
@@ -248,16 +265,16 @@ pub(super) fn preview(
         );
         hashes.insert(path, digest);
     }
-    // The advisory walk needs no database lock. Apply rechecks the generation.
-    tx.commit()?;
-    report(root, home, modules, status, &rename, new, answer);
-    answer["review"] = review::describe(root, modules, &rename, answer);
-    let plan = json!({"root":root,"generation":generation,"new":new,"edit":answer["result"],"hashes":hashes});
-    let bytes = serde_json::to_vec(&plan)?;
+    Ok(hashes)
+}
+
+fn save_plan(home: &Path, plan: &Value) -> Result<String> {
+    let bytes = serde_json::to_vec(plan)?;
     let token = hash(&bytes);
-    fs::write(home.join(&token), bytes)?;
-    answer["token"] = json!(token);
-    Ok(())
+    let mut tmp = tempfile::NamedTempFile::new_in(home)?;
+    tmp.write_all(&bytes)?;
+    tmp.persist(home.join(&token))?;
+    Ok(token)
 }
 pub(super) fn apply(
     tx: rusqlite::Transaction<'_>,
@@ -288,15 +305,21 @@ pub(super) fn apply(
         plan["root"] == json!(root) && &plan["generation"] == generation,
         "stale preview or wrong root"
     );
-    let new = strv(&plan, "new");
-    let rename = files(root, &plan["edit"], new)?;
+    let (rename, new) = if let Some(edits) = plan.get("edits") {
+        explicit::prepare(root, home, edits)?
+    } else {
+        let new = strv(&plan, "new");
+        (files(root, &plan["edit"], new)?, new)
+    };
     let docs = &rename.documents;
-    let mut staged = vec![];
-    for (file, Document { before, after, .. }) in docs {
+    for (file, doc) in docs {
         ensure!(
-            plan["hashes"][file.to_str().context("path")?] == hash(before.as_bytes()),
+            plan["hashes"][file.to_str().context("path")?] == hash(doc.before.as_bytes()),
             "stale file"
         );
+    }
+    let mut staged = vec![];
+    for (file, Document { before, after, .. }) in docs {
         let mut tmp = tempfile::NamedTempFile::new_in(file.parent().unwrap())?;
         tmp.write_all(after.as_bytes())?;
         tmp.as_file()
@@ -305,7 +328,7 @@ pub(super) fn apply(
     }
     for (_, file, before) in &staged {
         ensure!(
-            fs::read_to_string(file)? == **before,
+            residuals::read(file, before.len(), before.len())? == before.as_bytes(),
             "concurrent modification"
         )
     }

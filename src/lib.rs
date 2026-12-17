@@ -21,6 +21,7 @@ mod packages;
 pub mod parser;
 mod path;
 mod rename;
+pub use rename::explicit::MAX_EDITS;
 pub use rename::render as render_rename;
 pub mod route;
 mod scan;
@@ -68,7 +69,7 @@ impl Ledger {
         handles::validate(q)?;
         let exclusive = matches!(
             strv(q, "op"),
-            "compact" | "clean" | "apply" | "rename" | "index" | "verify"
+            "compact" | "clean" | "edit" | "apply" | "rename" | "index" | "verify"
         );
         // WAL readers can share a snapshot. A competing writer can invalidate a
         // deferred transaction before promotion. Retry once with a writer lock.
@@ -86,6 +87,10 @@ impl Ledger {
     }
     fn execute(&self, q: &Value, exclusive: bool) -> Result<Value> {
         let op = strv(q, "op");
+        ensure!(
+            op == "edit" || q.get("edits").is_none(),
+            "edits require op edit"
+        );
         if op == "batch" {
             batch::validate(q)?;
         }
@@ -175,7 +180,9 @@ impl Ledger {
         let (status, paths) = if op == "dependency" {
             (json!({"skipped":[]}), Arc::default())
         } else {
-            let mode = if q["save_result"] == true || saved.is_some() {
+            let mode = if op == "edit" {
+                "verify"
+            } else if q["save_result"] == true || saved.is_some() {
                 "handle"
             } else {
                 op
@@ -210,6 +217,9 @@ impl Ledger {
                 result
             }
             "status" | "index" | "verify" => status.clone(),
+            "edit" => {
+                return rename::explicit::preview(tx, &self.home, &root, &status, q, &modules)
+            }
             "apply" => return rename::apply(tx, &self.home, &root, &status, q, &modules),
             "rename" => {
                 let graph = graph::Graph {
