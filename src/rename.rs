@@ -104,18 +104,126 @@ fn files(root: &Path, edit: &Value, new: &str) -> Result<Rename> {
         documents: result,
     })
 }
-pub fn preview(
+// Resolve on the same fresh index generation used to validate the LSP reply.
+pub(super) fn resolve(graph: &graph::Graph<'_>, q: &Value) -> Result<Value> {
+    ensure!(
+        q.get("token").is_none() && q.get("apply").is_none(),
+        "use apply with an approved token"
+    );
+    if q.get("name").is_none() {
+        ensure!(
+            q.get("preview").is_none()
+                && q["line"].as_u64().is_some_and(|n| n > 0)
+                && q["column"].as_u64().is_some_and(|n| n > 0),
+            "expected name or file and positive line and column"
+        );
+        return Ok(q.clone());
+    }
+    ensure!(
+        q.get("line").is_none()
+            && q.get("column").is_none()
+            && (q.get("preview").is_none() || q["preview"] == true),
+        "expected a symbol preview without coordinates"
+    );
+    ensure!(
+        q.get("file").is_none() || !strv(q, "file").is_empty(),
+        "expected a declaration file"
+    );
+    let name = strv(q, "name");
+    ensure!(
+        !name.is_empty() && name.chars().all(identifier),
+        "expected an identifier"
+    );
+    ensure!(
+        !strv(q, "new_name").is_empty() && q["new_name"] != name,
+        "expected a different new_name"
+    );
+    let mut request = q.clone();
+    request["op"] = json!("definitions");
+    let defs = graph.query(&request, 1)?;
+    ensure!(
+        defs["truncated"] == false,
+        "ambiguous definition for {name}; narrow with --from or use file, line and column"
+    );
+    let site = &defs["items"][0];
+    let file = site["path"]
+        .as_str()
+        .with_context(|| format!("no indexed definition for {name}"))?;
+    let path = Path::new(graph.root).join(file);
+    ensure!(
+        path.canonicalize()? == path && path.metadata()?.nlink() == 1,
+        "unsafe definition path"
+    );
+    let text = fs::read_to_string(path)?;
+    let row = site["line"].as_u64().context("missing definition line")? as usize;
+    let byte = site["column"]
+        .as_u64()
+        .context("missing definition column")? as usize
+        - 1;
+    let line = text
+        .split('\n')
+        .nth(row - 1)
+        .context("definition line changed")?;
+    let prefix = line.get(..byte).context("invalid definition column")?;
+    ensure!(
+        line[byte..]
+            .strip_prefix(name)
+            .is_some_and(|rest| !rest.starts_with(identifier))
+            && !prefix.ends_with(identifier),
+        "definition changed or truncated"
+    );
+    request["op"] = json!("rename");
+    request["file"] = json!(file);
+    request["line"] = json!(row);
+    request["column"] = json!(prefix.encode_utf16().count() + 1);
+    Ok(request)
+}
+
+pub(super) fn preview(
     tx: rusqlite::Transaction<'_>,
     home: &Path,
     root: &Path,
-    generation: &Value,
-    new: &str,
+    status: &Value,
+    request: &Value,
     modules: &[languages::Language],
     answer: &mut Value,
 ) -> Result<()> {
+    let new = strv(request, "new_name");
+    let generation = &status["generation"];
     let rename = files(root, &answer["result"], new)?;
+    if let Some(name) = request.get("name") {
+        let path = root.join(strv(request, "file"));
+        let doc = rename
+            .documents
+            .get(&path)
+            .context("rename omitted the definition file")?;
+        let pos = json!({
+            "line":request["line"].as_u64().context("missing definition line")? - 1,
+            "character":request["column"].as_u64().context("missing definition column")? - 1
+        });
+        let start = offset(&doc.before, &pos)?;
+        ensure!(
+            *name == rename.original
+                && doc
+                    .ranges
+                    .binary_search(&(start, start + rename.original.len()))
+                    .is_ok(),
+            "rename did not include the selected definition"
+        );
+        answer["definition"] =
+            json!({"path":request["file"], "line":request["line"], "column":request["column"]});
+    }
     let mut hashes = BTreeMap::new();
     for (path, doc) in &rename.documents {
+        if request.get("name").is_some() {
+            ensure!(
+                doc.ranges
+                    .iter()
+                    .all(|&(a, b)| !doc.before[..a].ends_with(identifier)
+                        && !doc.before[b..].starts_with(identifier)),
+                "partial identifier edit refused"
+            );
+        }
         let id: String = tx
             .query_row(
                 "SELECT blob FROM files WHERE root=? AND path=?",
@@ -132,7 +240,7 @@ pub fn preview(
     }
     // The advisory walk needs no database lock. Apply rechecks the generation.
     tx.commit()?;
-    answer["residuals"] = residuals::scan(root, home, modules, &rename);
+    report(root, home, modules, status, &rename, new, answer);
     let plan = json!({"root":root,"generation":generation,"new":new,"edit":answer["result"],"hashes":hashes});
     let bytes = serde_json::to_vec(&plan)?;
     let token = hash(&bytes);
@@ -140,7 +248,23 @@ pub fn preview(
     answer["token"] = json!(token);
     Ok(())
 }
-pub fn apply(home: &Path, root: &Path, generation: &Value, token: &str) -> Result<Value> {
+pub(super) fn apply(
+    tx: rusqlite::Transaction<'_>,
+    home: &Path,
+    root: &Path,
+    status: &Value,
+    q: &Value,
+    modules: &[languages::Language],
+) -> Result<Value> {
+    ensure!(
+        q.as_object()
+            .unwrap()
+            .keys()
+            .all(|k| matches!(k.as_str(), "op" | "root" | "token" | "format")),
+        "apply accepts only an approved token"
+    );
+    let generation = &status["generation"];
+    let token = strv(q, "token");
     ensure!(
         token.len() == 64 && token.bytes().all(|c| c.is_ascii_hexdigit()),
         "invalid token"
@@ -153,9 +277,11 @@ pub fn apply(home: &Path, root: &Path, generation: &Value, token: &str) -> Resul
         plan["root"] == json!(root) && &plan["generation"] == generation,
         "stale preview or wrong root"
     );
-    let docs = files(root, &plan["edit"], strv(&plan, "new"))?.documents;
+    let new = strv(&plan, "new");
+    let rename = files(root, &plan["edit"], new)?;
+    let docs = &rename.documents;
     let mut staged = vec![];
-    for (file, Document { before, after, .. }) in &docs {
+    for (file, Document { before, after, .. }) in docs {
         ensure!(
             plan["hashes"][file.to_str().context("path")?] == hash(before.as_bytes()),
             "stale file"
@@ -176,5 +302,162 @@ pub fn apply(home: &Path, root: &Path, generation: &Value, token: &str) -> Resul
         tmp.persist(file)?;
     }
     fs::remove_file(path)?;
-    Ok(json!({"changed":docs.keys().collect::<Vec<_>>()}))
+    tx.commit()?;
+    let mut answer =
+        json!({"changed":docs.keys().collect::<Vec<_>>(), "verification":verify(root, &rename)});
+    report(root, home, modules, status, &rename, new, &mut answer);
+    Ok(answer)
+}
+
+fn verify(root: &Path, rename: &Rename) -> Value {
+    let mut failed = vec![];
+    for (path, doc) in &rename.documents {
+        let actual = residuals::read(path, usize::MAX, doc.after.len());
+        let reason = match actual {
+            Ok(bytes) if bytes == doc.after.as_bytes() => continue,
+            Ok(_) => "contents differ",
+            Err(_) => "unsafe or unreadable file",
+        };
+        failed.push(json!({"path":path.strip_prefix(root).unwrap(),"reason":reason}));
+    }
+    json!({"matches_plan":failed.is_empty(),"failed":failed,"basis":"Re-read changed files and compared bytes with the approved edit."})
+}
+
+fn report(
+    root: &Path,
+    home: &Path,
+    modules: &[languages::Language],
+    status: &Value,
+    rename: &Rename,
+    new: &str,
+    answer: &mut Value,
+) {
+    let applied = answer.get("verification").is_some();
+    let residuals = residuals::scan(root, home, modules, rename, applied);
+    let mut warnings = vec!["Semantic coverage is unknown. Review remaining matches manually."];
+    if applied && answer["verification"]["matches_plan"] != true {
+        warnings.push("Verification failed after writing. Inspect the diff immediately.");
+    }
+    if status["skipped"] != json!([]) {
+        answer["skipped"] = status["skipped"].clone();
+        warnings.push("The index skipped files.");
+    }
+    if residuals["truncated"] == true || residuals["skipped"] != 0 {
+        warnings.push("Residual scan truncated or skipped files.");
+    }
+    let files: Vec<_> = rename
+        .documents
+        .iter()
+        .map(|(p, d)| json!({"path":p.strip_prefix(root).unwrap(),"edits":d.ranges.len()}))
+        .collect();
+    let edits: usize = rename.documents.values().map(|d| d.ranges.len()).sum();
+    answer["summary"] =
+        json!({"old_name":rename.original,"new_name":new,"edits":edits,"files":files});
+    answer["residuals"] = residuals;
+    answer["warnings"] = json!(warnings);
+}
+
+pub fn render(answer: &Value) -> String {
+    use std::fmt::Write;
+    let summary = &answer["summary"];
+    let Some(files) = summary["files"].as_array() else {
+        return answer.to_string();
+    };
+    let mut out = format!(
+        "{} → {} · {} edits in {} files",
+        strv(summary, "old_name"),
+        strv(summary, "new_name"),
+        summary["edits"],
+        files.len()
+    );
+    if let Some(site) = answer.get("definition") {
+        let _ = write!(
+            out,
+            "\nDefinition {}:{}:{}",
+            site["path"], site["line"], site["column"]
+        );
+    }
+    for file in files.iter().take(20) {
+        let _ = write!(out, "\n  {} · {}", file["path"], file["edits"]);
+    }
+    if files.len() > 20 {
+        out.push_str("\n  … more files in JSON");
+    }
+    if let Some(check) = answer.get("verification") {
+        let _ = write!(
+            out,
+            "\nWritten files match approved edits: {}",
+            check["matches_plan"]
+        );
+        if check["matches_plan"] != true {
+            let _ = write!(out, " {}", check["failed"]);
+        }
+    }
+    let hits = answer["residuals"]["hits"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let _ = write!(
+        out,
+        "\nRemaining candidates shown: {} of {} collected",
+        hits.len().min(10),
+        hits.len()
+    );
+    for hit in hits.iter().take(10) {
+        let _ = write!(
+            out,
+            "\n  {}:{}:{} {}",
+            hit["path"],
+            hit["line"],
+            hit["column"],
+            strv(hit, "context")
+        );
+    }
+    for warning in answer["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        let _ = write!(out, "\nWarning: {warning}");
+    }
+    if let Some(token) = answer["token"].as_str() {
+        let _ = write!(
+            out,
+            "\nReview the full WorkspaceEdit in JSON before applying.\nToken: {token}"
+        );
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verification_reports_divergence_without_repairing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("source.txt");
+        let rename = Rename {
+            original: "old".into(),
+            documents: BTreeMap::from([(
+                path.clone(),
+                Document {
+                    before: "old".into(),
+                    after: "new".into(),
+                    ranges: vec![(0, 3)],
+                },
+            )]),
+        };
+        fs::write(&path, "old again").unwrap();
+        let check = verify(&root, &rename);
+        assert_eq!(check["matches_plan"], false);
+        assert_eq!(check["failed"][0]["path"], "source.txt");
+        let scan = residuals::scan(&root, &root.join("state"), &[], &rename, true);
+        assert_eq!(scan["hits"][0]["column"], 1);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old again");
+        fs::remove_file(&path).unwrap();
+        assert_eq!(verify(&root, &rename)["matches_plan"], false);
+    }
 }

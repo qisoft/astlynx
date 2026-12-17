@@ -19,6 +19,7 @@ mod packages;
 pub mod parser;
 mod path;
 mod rename;
+pub use rename::render as render_rename;
 pub mod route;
 mod scan;
 mod watch;
@@ -172,10 +173,19 @@ impl Ledger {
                 result
             }
             "status" | "index" | "verify" => status.clone(),
-            "apply" => rename::apply(&self.home, &root, &status["generation"], strv(q, "token"))?,
+            "apply" => return rename::apply(tx, &self.home, &root, &status, q, &modules),
             "rename" => {
+                let graph = graph::Graph {
+                    row_time: Default::default(),
+                    modules: &modules,
+                    paths,
+                    c: &tx,
+                    root: r,
+                    config: Value::Null,
+                };
+                let request = rename::resolve(&graph, q)?;
                 tx.commit()?;
-                let mut v = lsp::run(&self.home, &root, q, &modules)?;
+                let mut v = lsp::run(&self.home, &root, &request, &modules)?;
                 if v.get("result").is_some() {
                     let tx =
                         c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -184,15 +194,7 @@ impl Ledger {
                         fresh["generation"] == status["generation"],
                         "workspace changed during preview"
                     );
-                    rename::preview(
-                        tx,
-                        &self.home,
-                        &root,
-                        &status["generation"],
-                        strv(q, "new_name"),
-                        &modules,
-                        &mut v,
-                    )?;
+                    rename::preview(tx, &self.home, &root, &status, &request, &modules, &mut v)?;
                 }
                 return Ok(v);
             }

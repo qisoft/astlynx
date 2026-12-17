@@ -168,13 +168,25 @@ fn call(home: &Path, q: Value) -> Result<Value> {
     if let Some(msg) = resp["error"].as_str() {
         bail!("{msg}")
     }
+    // Older daemons ignore the symbol and default missing coordinates to 1:1.
+    // Never expose a positional token as approval for a symbol request.
+    if q["op"] == "rename" && q.get("name").is_some() && resp["ok"].get("token").is_some() {
+        ensure!(
+            resp["ok"]["definition"].is_object() && resp["ok"]["summary"]["old_name"] == q["name"],
+            "daemon did not confirm the requested definition; restart Astlynx after upgrading"
+        );
+    }
     Ok(resp["ok"].clone())
 }
 fn mcp_output(home: &Path, q: Value) -> Result<String> {
     let view = output::View::parse(&q, false)?;
     let trace_text = matches!(q["op"].as_str(), Some("path" | "explain")) && q["format"] == "text";
     let route_text = q["op"] == "route" && q["format"] == "text";
+    let rename_text = matches!(q["op"].as_str(), Some("rename" | "apply")) && q["format"] == "text";
     let v = call(home, q)?;
+    if rename_text {
+        return Ok(astlynx::render_rename(&v));
+    }
     if route_text {
         return Ok(route::render(&v));
     }
@@ -207,7 +219,7 @@ fn mcp(home: &Path) -> Result<()> {
             "tools/list" => {
                 let mut tools = json!({"tools":[{
                     "name":"astlynx",
-                    "description":"Local code queries. Always supply absolute root. Batch runs read-only parser queries on one generation. Watch opts into potentially stale parser reads for up to five seconds. Compact rewrites the shared database for all roots. Optional file selects a definition for definitions, effects and property queries. Use name for symbol queries. For Git changes use diff or review, or set changed=true on impact, effects or tests. Optional base defaults to HEAD. Path takes source name and either target or to_effect. Path and explain accept file for source scope and format text for readable output. Dependency: module, exported name, optional importer file and require flag. LSP: file, method, 1-based line and UTF-16 column. Rename returns preview only. Apply writes files using approved token.",
+                    "description":"Local code queries. Always supply absolute root. Batch runs read-only parser queries on one generation. Watch opts into potentially stale parser reads for up to five seconds. Compact rewrites the shared database for all roots. Optional file selects a definition for definitions, effects and property queries. Use name for symbol queries. For Git changes use diff or review, or set changed=true on impact, effects or tests. Optional base defaults to HEAD. Path takes source name and either target or to_effect. Path and explain accept file for source scope and format text for readable output. Dependency: module, exported name, optional importer file and require flag. LSP: file, method, 1-based line and UTF-16 column. Rename previews new_name at file/line/column or by name with optional file. Review edits, residuals and warnings. Only apply with the approved token writes files and verifies the result.",
                     "inputSchema":{"type":"object","required":["root","op"],"properties":{
                         "root":{"type":"string"},
                         "op":{"type":"string","enum":OPS.split_whitespace().collect::<Vec<_>>()},
@@ -227,6 +239,7 @@ fn mcp(home: &Path) -> Result<()> {
                 }]});
                 output::extend_schema(&mut tools["tools"][0]["inputSchema"]["properties"]);
                 let fields = &mut tools["tools"][0]["inputSchema"]["properties"];
+                fields["preview"] = json!({"type":"boolean","const":true,"description":"Optional for rename by name. Rename always previews. Use op apply with the reviewed token to write."});
                 fields["task"] = json!({"type":"string","enum":route::TASKS,"description":"Required with name for route. Rename analysis is read-only. verify_lsp opts into checking one ambiguous call."});
                 fields["verify_lsp"] = json!({"type":"boolean","description":"Verify the first ambiguous call in callers, callees or impact using a language server."});
                 fields["file"]["description"]=json!("Select the declaration file for callers, callees and impact, or the source or importer for other queries.");
@@ -263,7 +276,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if matches!(op.as_str(), "" | "--help" | "help" | "-h") {
-        println!("astlynx --version\nastlynx OP ROOT [NAME] [--json] [--limit N] [--watch]\nastlynx batch ROOT JSON_ARRAY|- [--watch]\nastlynx diff|review ROOT [--base REF]\nastlynx impact|effects|tests ROOT --changed [--base REF]\nastlynx path ROOT SOURCE (TARGET | --to-effect KIND) [--from FILE]\nastlynx explain ROOT SYMBOL [--from FILE]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nastlynx model list | check SOURCE | install SOURCE | remove ID\nService: serve | stop | mcp");
+        println!("astlynx --version\nastlynx OP ROOT [NAME] [--json] [--limit N] [--watch]\nastlynx batch ROOT JSON_ARRAY|- [--watch]\nastlynx diff|review ROOT [--base REF]\nastlynx impact|effects|tests ROOT --changed [--base REF]\nastlynx path ROOT SOURCE (TARGET | --to-effect KIND) [--from FILE]\nastlynx explain ROOT SYMBOL [--from FILE]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nastlynx rename ROOT NAME NEW_NAME --preview [--from FILE]\nastlynx rename ROOT --apply TOKEN\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nastlynx model list | check SOURCE | install SOURCE | remove ID\nService: serve | stop | mcp");
         println!("astlynx route ROOT NAME --task locate|references|impact|rename [--verify-lsp]");
         println!("{}", output::HELP);
         println!(
@@ -313,7 +326,21 @@ fn main() -> Result<()> {
             "--changed" => q["changed"] = json!(true),
             "--json" => as_json = true,
             "--watch" => q["watch"] = json!(true),
-            "--from" => q["file"] = json!(args.next().context("source or importer path")?),
+            "--preview" if op == "rename" => {
+                ensure!(q.get("preview").is_none(), "expected one --preview");
+                q["preview"] = json!(true);
+            }
+            "--apply" if op == "rename" => {
+                ensure!(q.get("token").is_none(), "expected one --apply");
+                q["token"] = json!(args.next().context("approval token required")?);
+            }
+            "--from" => {
+                ensure!(
+                    op != "rename" || q.get("file").is_none(),
+                    "expected one --from"
+                );
+                q["file"] = json!(args.next().context("source or importer path")?);
+            }
             "--to-effect" => {
                 ensure!(
                     op == "path" && q.get("to_effect").is_none(),
@@ -372,7 +399,26 @@ fn main() -> Result<()> {
             q["module"] = json!(values[0]);
             q["name"] = json!(values[1]);
         }
+        "rename" if q.get("token").is_some() => {
+            ensure!(
+                values.is_empty() && q.as_object().unwrap().len() == 3,
+                "expected rename ROOT --apply TOKEN"
+            );
+            q["op"] = json!("apply");
+        }
+        "rename" if q["preview"] == true => {
+            ensure!(
+                values.len() == 2,
+                "expected rename ROOT NAME NEW_NAME --preview [--from FILE]"
+            );
+            q["name"] = json!(values[0]);
+            q["new_name"] = json!(values[1]);
+        }
         "lsp" | "rename" => {
+            ensure!(
+                op != "rename" || q.get("file").is_none(),
+                "--from requires --preview"
+            );
             ensure!(
                 values.len() == 4,
                 "expected FILE LINE COLUMN METHOD/NEW_NAME"
@@ -382,9 +428,13 @@ fn main() -> Result<()> {
             q["column"] = json!(values[2].parse::<usize>()?);
             q[if op == "rename" { "new_name" } else { "method" }] = json!(values[3]);
         }
-        "apply" => q["token"] = json!(values.first().context("token")?),
+        "apply" => {
+            ensure!(values.len() == 1, "expected apply ROOT TOKEN");
+            q["token"] = json!(values[0]);
+        }
         _ => q["name"] = json!(values.first().cloned().unwrap_or_default()),
     }
+    let rename_text = op == "rename" && (q["preview"] == true || q["op"] == "apply");
     let view = output::View::parse(&q, !as_json)?;
     let v = call(&dir, q)?;
     if let Some(view) = view {
@@ -392,6 +442,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if !as_json {
+        if rename_text {
+            println!("{}", astlynx::render_rename(&v));
+            return Ok(());
+        }
         if op == "route" {
             println!("{}", route::render(&v));
             return Ok(());
