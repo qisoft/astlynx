@@ -1,6 +1,6 @@
 # Verified agent benchmark
 
-Measure a model's entire sequence of searches, reads and manual edits through a final checked answer. This complements the retrieval checks in [benchmarks.md](benchmarks.md). There are no live model results or tool recommendations here.
+Measure a model's entire sequence of searches, reads and edits through a final checked answer. This complements the retrieval checks in [benchmarks.md](benchmarks.md). There are no live model results or tool recommendations here.
 
 ## Run offline
 
@@ -28,7 +28,7 @@ python3 scripts/agent_benchmark.py --regime adaptive > adaptive.jsonl
 
 The context axis changes Astlynx references, callers and impact only. Plain omits the flag, 0 requests the matching line, and 2 requests two lines on each side. Definitions and routing retain their original format. A separate disposable probe checks for the expected source line and nearby declaration in references output. Older binaries may silently ignore trailing arguments. An unsupported comparison fails preflight. Run rg and agent-lsp baselines separately from context experiments. Inspect the call trace to see whether a model actually used a context-bearing query.
 
-## Protocol
+## Protocol 2
 
 Each attempt starts a new conversation and a private TypeScript fixture with its own home, index and broker. The order function has either a unique declaration (`archiveOrder`) or a name shared with a theme function (`save`). Both include an aliased import, a comment and a string. The same fixture and task prompt apply to every provider and regime within a naming condition.
 
@@ -41,7 +41,17 @@ Each attempt starts a new conversation and a private TypeScript fixture with its
 
 Location lists use unique 1-based file and line pairs in any order. Extra or missing sites, duplicates and edits on read-only tasks fail. Rename must preserve the alias, homonyms and text. The verifier never executes generated source. It deliberately rejects even equivalent formatting changes.
 
-All regimes allow the same full-file numbered read. Only rename tasks allow single-line identifier replacement on fixture files. The agent sends one JSON array per turn. For example, `["read","orders.ts"]` returns the file and `["done",["orders.ts:2"]]` submits a location. Each action result becomes the next user message. The harness enforces these navigation permissions.
+### Task correctness and response format
+
+Protocol 2 records the task outcome separately from strict formatting. Each turn still requires exactly one JSON action. A Markdown code block with an optional JSON language tag, or a stray closing fence, is accepted and counted in `fenced_turns`. Prose, multiple actions and invalid tool arguments still fail. The adapter never runs a second request to repair formatting.
+
+For rename, the model must submit `["done",[]]` for full protocol compliance. A list of strings in place of the empty list is treated as an advisory report. The pass criterion for a valid submission is the exact final bytes of all files. A nonempty list sets `rename_report_mismatch` even if the files are correct. A missing submission, a malformed payload or an incomplete edit cannot pass. The independent `files_exact` diagnostic is also recorded on failed rename attempts, including a turn limit reached after the final edit. It is null if the files cannot be checked.
+
+The summary reports `pass_at_1` for task success and `strict_pass_at_1` for passes that also used bare JSON throughout and the required rename payload. `exact_renames` counts exact file outcomes regardless of submission. `rename_report_mismatches` counts submitted rename payloads differing from the empty list. Keep protocol versions separate when comparing results. Strict scoring on new turns cannot reproduce a run that would have stopped earlier.
+
+### Tool access
+
+All regimes allow the same full-file numbered read. Manual rename tasks allow single-line identifier replacement on fixture files. The agent sends one JSON array per turn. For example, `["read","orders.ts"]` returns the file and `["done",["orders.ts:2"]]` submits a location. Each action result becomes the next user message. The harness enforces these navigation permissions.
 
 | Regime | Navigation |
 | --- | --- |
@@ -52,32 +62,77 @@ All regimes allow the same full-file numbered read. Only rename tasks allow sing
 | astlynx-first | Require an Astlynx search before other navigation or completion, then free choice |
 | adaptive | Require `astlynx route ROOT NAME --task TASK --json` once as the first search, then free choice informed by its output |
 
-Astlynx-first and adaptive require their initial search before any read, edit or submission. Routing uses the original target and one of locate, references, impact or rename. Its recommendation is advisory. No regime allows native rename, arbitrary file paths, shell commands, provider tools or arbitrary MCP calls. Only trusted local binaries should be on PATH. Tool processes receive a minimal environment without provider credentials. The harness does not provide an OS sandbox.
+Astlynx-first and adaptive require their initial search before any read, edit or submission. Routing uses the original target and one of locate, references, impact or rename. Its recommendation is advisory. The default manual mode denies native rename. All modes deny arbitrary file paths, shell commands, provider tools and arbitrary MCP calls. Only trusted local binaries should be on PATH. Tool processes receive a minimal environment without provider credentials. The harness does not provide an OS sandbox.
 
 Cold starts initialize tools on demand. Warm starts issue one unmeasured target search in each available family (rg, definitions, find_symbol) before the first turn and discard the results. The LSP session opens entry.ts on initialization and closes after an edit so future queries see disk state. Each attempt stops its private daemons. Warm means one prior query. Neither complete indexing nor an OS disk cache state is guaranteed. Provider prompt caches are independent of this axis.
 
-## Opt in to a paid run
+### Compare manual and native rename
 
-The adapters use the [OpenAI Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create) with a user-selected Codex model and the [Anthropic Messages API](https://platform.claude.com/docs/en/api/messages/create) with a Claude model. They measure the same custom loop, without the provider CLIs' native prompts, permissions or tooling. Network requests require an explicit provider, `--live`, `--model` and the corresponding environment variable (`OPENAI_API_KEY` or `ANTHROPIC_API_KEY`). Supply credentials through your environment and set CODEX_MODEL and CLAUDE_MODEL to pinned API model IDs. Live runs send synthetic code, tool output and conversation history to the selected provider and can incur charges.
+Use matched conditions with a configured TypeScript language server. These examples replay five independent trials per naming condition without calling a model.
 
 ```sh
-# Paid examples. Run only with an authorized budget and a route-capable build.
-set -- --regime rg agent-lsp astlynx free astlynx-first adaptive --seed 11 --trials 1 --turns 20
-python3 scripts/agent_benchmark.py --live --provider codex --model "$CODEX_MODEL" "$@" > codex.jsonl
-python3 scripts/agent_benchmark.py --live --provider claude --model "$CLAUDE_MODEL" "$@" > claude.jsonl
+for mode in manual native; do
+  python3 scripts/agent_benchmark.py --regime astlynx --task rename --start cold \
+    --rename-mode "$mode" --trials 5 > "rename-$mode.jsonl"
+done
 ```
 
-The examples schedule 96 independent attempts per provider, up to 1,920 requests each. Narrow the matrix with `--task rename --naming ambiguous --start cold` or reduce the regimes before a pilot. Each request caps output at 4,096 tokens. There are no automated retries. A malformed response, denied action, wrong answer, exhausted turn budget or infrastructure error fails that attempt. Infrastructure errors, cleanup errors and failed replays also produce a nonzero process exit.
+Native mode is a separate Astlynx condition for the disposable fixture. It replaces manual edits with `["preview",file,line,column]` and `["apply"]`. The harness fixes the replacement to `persistOrder`, returns the [preview](rename.md) without its token and accepts only the latest local token once. A separate probe checks preview availability before the run. Both modes use the same byte oracle and submission rules. Keep the two modes separate in reports. Neither gives the model access to a provider's own editing tools.
 
-Record the Git revision, exact binary and tool versions, machine, model IDs, pricing assumptions and JSONL files together. Use identical arguments across providers. The seed shuffles the Cartesian product in a reproducible order within a Python version. It does not fix model sampling, network delays, service load or cache hits. Repeated trials start fresh and count independently toward pass@1.
+## Opt in to live decisions
+
+Use a dedicated benchmark login and a trusted machine. Network decisions require `--live`, a provider and a model. They send the task and tool results to that provider and can consume quota or incur charges. Use only generated fixtures or explicitly selected public snapshots. Never send private code, local configuration or credentials in a prompt or tool result.
+
+```sh
+# Authorized subscription runs only. Set both model IDs first.
+set -- --live --transport cli --regime rg astlynx --task references impact \
+  --start cold --naming ambiguous --trials 5 --turns 12 --seed 11
+python3 scripts/agent_benchmark.py --provider codex --model "$CODEX_MODEL" "$@" > codex.jsonl
+python3 scripts/agent_benchmark.py --provider claude --model "$CLAUDE_MODEL" "$@" > claude.jsonl
+```
+
+Each example schedules 20 attempts with up to 240 decisions. One CLI process handles the entire conversation for an attempt. Only the task and then each new tool result go over stdin. The provider can still process the growing context on each turn. The next attempt gets a new process and session. The harness never retries or repairs an answer. CLI-internal retries and caching are outside its control. A malformed response, denied action, wrong answer, exhausted turn budget or infrastructure error fails the attempt. Infrastructure errors, cleanup errors and failed replays also produce a nonzero process exit.
+
+* Codex uses an ephemeral, read-only `codex app-server` thread over stdio with approvals set to never. The temporary Codex home links only the CLI's file-based `auth.json` login from `CODEX_HOME` (default `~/.codex`). It requires a ChatGPT account. Shell, web search, hooks, plugins, memories and multi-agent features are disabled. The adapter rejects tool items and server requests.
+* Claude uses `claude -p` with streaming JSON, safe and restricted modes, an empty tools list, strict MCP configuration, no slash commands and no session persistence. It checks for a claude.ai login and rejects unexpected tools, permission denials, extra turns and session changes.
+* Both run with low effort in an empty temporary working directory without API key environment variables. The harness discards stderr. Managed host policies may still apply. The local protocol checks used Codex CLI 0.178.0 and Claude Code 2.1.350 with simulated responses. Pin CLI versions and check compatibility before comparing results.
+* The original `--transport api` option remains the default for live providers. It uses the [OpenAI Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create) or [Anthropic Messages API](https://platform.claude.com/docs/en/api/messages/create), requires `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` and sends the full conversation on each request with a 4,096-token output cap. Keep API and subscription runs separate.
+
+## Reuse the Python adapter on public cases
+
+Put `scripts` on `PYTHONPATH`. The built-in command always generates synthetic data. A separate driver can call `public_attempt` once per case, regime and trial. The caller must explicitly select a public repository and pinned revision, validate a clean snapshot against them, and restrict all reads and searches to approved public files. These labels record the caller's selection. The adapter cannot establish public visibility. Reject symlinks, secrets, generated files, private dependencies and paths outside the snapshot. Never run source from the snapshot. Use a fresh overlay or disposable copy for edits. Never apply the synthetic rename implementation to a real checkout.
+
+```python
+import agent_benchmark as bench
+
+# argv comes from the operator, including --live, --transport cli,
+# --provider, --model and --trials 5. The driver supplies the case and tools.
+args = bench.parse(argv)
+rows = []
+for trial in range(1, args.trials + 1):
+    with open_case(case) as tools:
+        row = bench.public_attempt(
+            tools, args, public_repo=case.repo, commit=case.sha, case_id=case.id,
+            trial=trial, start="warm", task_prompt=case.prompt,
+            verifier=tools.verify, exact=tools.exact if tools.task == "rename" else None,
+        )
+        rows.append(row)
+summary = bench.summarize(rows)
+```
+
+`open_case` is the driver's context manager. It owns setup and cleanup. Provide a `benchmark_tools.Tools` subclass or equivalent with `root`, `name`, `task`, `regime`, `context`, `first` (pending mandatory search or None), `rename_mode` for rename tasks, `warm()` and `invoke(op, *params) -> str`. Enforce allowed actions and cap returned text there. Use a stable case ID, an `owner/repo` label and a 40-character lowercase commit SHA. The verifier takes `(root, name, task, answer)` and returns a boolean. For rename, `exact()` independently checks all final bytes even without a submission. A pass requires both checks. Include the action syntax and scope in the prompt. No provider monkey-patching is needed.
+
+For a custom loop, `benchmark_session.session(provider, model, live=True)` is a context manager for one CLI attempt. Only enter it after checking the operator's live opt-in and dataset. Call the yielded function as `decide(new_text, record, rates)` with a fresh `record = benchmark_providers.usage(provider, {})` and optional rates (pass `None` if unknown). It updates the record and returns raw decision text. Keep the record on failure. Use `bench.decode_action` for protocol 2 parsing.
+
+For comparisons use at least ten distinct cases **per repository** and at least five independent trials per case and condition. The default one trial is a smoke check. Vary symbols and task types. Pin oracles before running, shuffle matched jobs with a recorded seed and flush each attempt to JSONL. Record revisions, machine, versions, requested and reported models, limits, warm-up, truncation, rates and seed. Compare like conditions per case and report the full distribution of outcomes. Repetition measures variation on a task. It does not increase the number of distinct tasks.
 
 ## Read the JSONL
 
-* The config row records the protocol and requested options. Attempt rows include the task, trial, conditions, status, submitted answer when available, ordered tool actions and per-request provider usage. The script flushes each attempt immediately.
-* Summary rows group by regime, naming, start and context across selected tasks and trials. Use the attempt records or select one task for task-specific comparisons. `pass_at_1` divides verified passes by all attempts. Inspect `statuses` for infrastructure failures before comparing runs.
-* `successful_attempts` and `all_attempts` sum usage separately. `tokens_per_success` is the mean over passes. `tokens_per_success_including_failures` divides the full spend by the number of passes. Both ratios are null without a pass.
-* Input includes cached tokens. OpenAI reports inclusive input. For Claude the harness adds reported base input, cache reads and cache creation. Output uses the reported completion counter. Missing counters propagate null through dependent totals, including interrupted requests. Known per-turn usage remains available. A live attempt that fails before its first model request contributes zero tokens and cost. Replay has no token or price data. No byte or character estimates are used.
-* `cost_usd` uses reported usage cost when present. Optional `--rates INPUT READ WRITE OUTPUT` supplies effective USD per million tokens for ordinary input, cache reads, cache writes and output. With unreported writes, equal input and write rates allow calculation if inclusive input and reads are known. Estimates omit pricing tiers, credits and ancillary fees. Leave rates unset when unknown.
-* `reads` counts completed explicit file reads, including repeats. `tool_calls` counts attempted actions excluding done. Internal indexing, warm-up, verification and file access inside tools do not count as reads. `model_calls` includes failed requests. Wall time in `elapsed_ms` covers the decision loop through verification, including lazy startup, excluding setup, warm-up and final cleanup.
+* The config row records the protocol and requested options. Attempt rows include the trial, conditions, status, submitted answer when available, ordered actions and provider usage. Summary rows group by task, regime, naming, start and context. `pass_at_1` divides verified passes by all attempts. Inspect `statuses` for infrastructure failures.
+* `all_attempts` and `successful_attempts` sum provider usage. `tokens_per_success` averages passes alone. **`per_success_including_failures` divides the full spend by verified passes**, including failed attempts in the numerator. It covers model and cache tokens, cost, tool bytes and estimates, reads, calls and elapsed time. Its `total_tokens` equals `tokens_per_success_including_failures`. Ratios are null without a pass.
+* Input includes cached tokens. Claude input sums base input, cache reads and creation. `uncached_input_tokens` subtracts cache reads from inclusive input and includes writes. Reasoning tokens, when reported, are a subset of output. Keep cache and reasoning breakdowns separate from totals. Missing counters propagate null through dependent totals, including interrupted requests. Known per-turn usage remains available. Interrupted Codex turns retain provisional counters under `observed_usage` only. A live attempt failing before any decision contributes zero model usage. Replay has no provider usage.
+* `tool_outputs` records each completed result after truncation or empty-result substitution, including a final result at the turn limit. `tool_output_bytes` sums UTF-8 bytes. `tool_output_tokens_estimate` sums bytes divided by four, rounded up per result. The same heuristic applies to the initial prompt and to each request's visible history, including prior assistant actions. `overhead_tokens_estimate` subtracts summed visible history estimates from reported inclusive input. It mixes hidden instructions, framing, history management and estimation error and can be negative. Never add these estimates to provider counters or interpret them as billed usage.
+* `cost_usd` uses reported usage cost when present. For the Claude CLI, consecutive session cost counters are differenced to avoid double counting. Optional `--rates INPUT READ WRITE OUTPUT` supplies effective USD per million tokens for ordinary input, cache reads, cache writes and output. With unreported writes, equal input and write rates allow calculation if inclusive input and reads are known. Estimates omit pricing tiers, credits and ancillary fees. Subscription charges cannot be inferred from API prices. Leave rates unset when unknown.
+* `reads` counts completed explicit file reads, including repeats. `tool_calls` counts attempted actions excluding done. Internal indexing, warm-up, verification and file access inside tools do not count as reads. `model_calls` counts attempted decisions, including failed requests. `elapsed_ms` covers the decision loop, CLI startup and shutdown, lazy tool startup and verification, excluding fixture setup, warm-up and final tool cleanup.
 
 The small closed corpus isolates naming and presentation effects. A model can solve it by reading every file. Avoid extrapolating its results to larger repositories, other languages, native coding agents or production workloads.

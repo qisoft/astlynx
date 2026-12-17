@@ -12,6 +12,8 @@ METRICS = (
     "total_tokens",
     "cache_read_tokens",
     "cache_write_tokens",
+    "uncached_input_tokens",
+    "reasoning_tokens",
     "cost_usd",
 )
 
@@ -28,9 +30,10 @@ def usage(provider, data, rates=None):
     if not isinstance(raw, dict):
         raise TypeError("invalid usage")
     details = raw.get("input_tokens_details", {})
-    if not isinstance(details, dict):
+    output_details = raw.get("output_tokens_details", {})
+    if not isinstance(details, dict) or not isinstance(output_details, dict):
         raise TypeError("invalid input details")
-    for counters in (raw, details):
+    for counters in (raw, details, output_details):
         for key, value in counters.items():
             if (
                 key.endswith("_tokens")
@@ -47,6 +50,12 @@ def usage(provider, data, rates=None):
         read = details.get("cached_tokens")
         write = details.get("cache_write_tokens")
 
+    uncached = inputs - read if None not in (inputs, read) else None
+    if uncached is not None and uncached < (write or 0):
+        raise ValueError("cache exceeds input")
+    reasoning = output_details.get(
+        "thinking_tokens" if provider == "claude" else "reasoning_tokens"
+    )
     total = raw.get("total_tokens")
     if total is None:
         total = complete_sum([inputs, outputs])
@@ -64,7 +73,7 @@ def usage(provider, data, rates=None):
                 + (write or 0) * (creation - normal)
                 + outputs * generation
             ) / 1e6
-    return dict(zip(METRICS, (inputs, outputs, total, read, write, cost)))
+    return dict(zip(METRICS, (inputs, outputs, total, read, write, uncached, reasoning, cost)))
 
 
 def request(provider, model, messages):

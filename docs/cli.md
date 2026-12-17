@@ -26,6 +26,7 @@ The trace links handle on line 3 to submit on line 2 and persist on line 1. The 
 | Command after `astlynx` | Result |
 |---|---|
 | `batch ROOT JSON_ARRAY`, `batch ROOT -` | Read multiple parser queries on one generation, inline or from stdin |
+| `find ROOT NAME --task TASK [--from FILE]` | [Definitions, calls and references](find.md) with source excerpts for locate, references, impact or read-only rename discovery |
 | `route ROOT NAME --task TASK` | [Adaptive search](route.md) for location, references, impact or read-only rename analysis |
 | `symbols ROOT [NAME]`, `definitions ROOT NAME`, `references ROOT NAME` | Declaration and identifier candidates |
 | `symbols ROOT [NAME] --save-result`, `definitions ROOT NAME --save-result` | [Save a declaration page](handles.md) for reuse in the same absolute root |
