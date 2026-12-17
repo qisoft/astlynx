@@ -1,10 +1,11 @@
 //! Client-side views over a complete daemon response. Filters never alter the
 //! traversal, property assessments, or memoized evidence.
+use crate::token_budget;
 use anyhow::{ensure, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fmt::Write;
-mod items;
+pub(crate) mod items;
 
 pub const HELP: &str = "Effects, property and dependency views (also with --json):
   --summary  --limit 1..500  --budget 1024..1048576 (UTF-8 bytes)
@@ -16,6 +17,7 @@ const MIN_BYTES: usize = 1024;
 const MAX_BYTES: usize = 1 << 20;
 
 pub fn extend_schema(properties: &mut Value) {
+    properties["max_tokens"] = token_budget::schema();
     properties.as_object_mut().unwrap().extend(json!({
         "summary":{"type":"boolean","description":"Compact effects, property or dependency report. Defaults to four examples."},
         "budget":{"type":"integer","minimum":MIN_BYTES,"maximum":MAX_BYTES,"description":"UTF-8 bytes of result text, excluding JSON-RPC framing"},
@@ -23,7 +25,7 @@ pub fn extend_schema(properties: &mut Value) {
         "only":{"type":"string","description":"Comma-separated exact effect kinds"},
         "exclude_tests":{"type":"boolean","description":"Hide effects with test paths in their chain or site"},
         "confidence":{"type":"string","enum":CONFIDENCE,"description":"Exact effect evidence label"},
-        "expand":{"type":"integer","minimum":1,"maximum":500,"description":"Show one ranked effect with its full chain, 1-based before limit"},
+        "expand":{"type":"integer","minimum":1,"maximum":500,"description":"Show one ranked effect with its full chain, or one item on the max_tokens page (1-based)"},
         "limit":{"type":"integer","description":"Rows per section. For effects, properties and dependencies, 1..500 selects compact output."}
     }).as_object().unwrap().clone());
 }
@@ -33,6 +35,7 @@ pub fn extend_schema(properties: &mut Value) {
 struct Options {
     summary: bool,
     budget: Option<usize>,
+    max_tokens: Option<usize>,
     limit: Option<usize>,
     depth: Option<usize>,
     expand: Option<usize>,
@@ -93,46 +96,11 @@ fn priority(op: &str, e: &Value) -> u8 {
     }
 }
 
-impl View {
-    pub fn parse(q: &Value, text: bool) -> Result<Option<Self>> {
-        let op = q["op"].as_str().unwrap_or("");
-        let context = astlynx::context::parse(q)?.is_some();
-        let text = text || (context && q["format"] == "text");
-        let page = context && op != "effects";
-        let requested = [
-            "summary",
-            "budget",
-            "depth",
-            "only",
-            "exclude_tests",
-            "confidence",
-            "expand",
-        ]
-        .iter()
-        .any(|k| q.get(k).is_some() && !(page && *k == "budget"));
-        if page {
-            ensure!(!requested, "effect filters unsupported for {op}");
-        } else if q["changed"] == true
-            || !matches!(
-                op,
-                "effects"
-                    | "dependency"
-                    | "purity"
-                    | "determinism"
-                    | "idempotence"
-                    | "transactions"
-                    | "invariants"
-            )
-        {
-            ensure!(
-                !requested,
-                "output filters require an effect, property or dependency query without --changed"
-            );
-            return Ok(None);
-        }
-        let options: Options = serde_json::from_value(q.clone())?;
+impl Options {
+    fn parse(q: &Value) -> Result<Self> {
         for (key, min, max) in [
             ("budget", MIN_BYTES, MAX_BYTES),
+            ("max_tokens", token_budget::MIN, token_budget::MAX),
             ("limit", 1, 500),
             ("depth", 0, 32),
             ("expand", 1, 500),
@@ -146,6 +114,50 @@ impl View {
                 );
             }
         }
+        Ok(serde_json::from_value(q.clone())?)
+    }
+}
+
+impl View {
+    pub fn parse(q: &Value, text: bool) -> Result<Option<Self>> {
+        let op = q["op"].as_str().unwrap_or("");
+        let tokens = q.get("max_tokens").is_some();
+        let context = astlynx::context::parse(q)?.is_some();
+        let text = text || ((context || tokens) && q["format"] == "text");
+        let page =
+            (context && op != "effects") || (tokens && token_budget::item_query(q).is_some());
+        let filters = ["summary", "depth", "only", "exclude_tests", "confidence"]
+            .iter()
+            .any(|key| q.get(key).is_some());
+        if page {
+            ensure!(
+                q["changed"] != true && !filters,
+                "item views do not support --changed or effect filters"
+            );
+            ensure!(
+                tokens || q.get("expand").is_none(),
+                "item expansion requires max_tokens"
+            );
+        } else if q["changed"] == true
+            || !matches!(
+                op,
+                "effects"
+                    | "dependency"
+                    | "purity"
+                    | "determinism"
+                    | "idempotence"
+                    | "transactions"
+                    | "invariants"
+            )
+        {
+            ensure!(!tokens, "max_tokens is unsupported for this operation");
+            ensure!(
+                !filters && q.get("budget").is_none() && q.get("expand").is_none(),
+                "output filters require an effect, property or dependency query without --changed"
+            );
+            return Ok(None);
+        }
+        let options = Options::parse(q)?;
         if !page && !text && options == Options::default() {
             return Ok(None);
         }
@@ -182,7 +194,10 @@ impl View {
     pub fn render(&self, mut v: Value) -> String {
         let o = &self.options;
         if v.get("items").is_some() {
-            return items::render(v, self.text, o.budget);
+            return match o.max_tokens {
+                Some(max) => token_budget::items(v, self.text, max, o.budget, o.expand),
+                None => items::render(v, self.text, o.budget),
+            };
         }
         let limit = o.limit.unwrap_or(if o.summary { 4 } else { 8 });
         let effects = v["effects"].as_array_mut().unwrap();
@@ -236,42 +251,15 @@ impl View {
                 .unwrap()
                 .retain(|_, value| !value.is_null());
         }
-        self.fit_budget(v)
-    }
-
-    fn fit_budget(&self, mut v: Value) -> String {
-        let full = self.serialize(&mut v);
-        let Some(max) = self.options.budget.filter(|&max| full.len() >= max) else {
-            return full;
-        };
-        // Reserve a byte for the CLI newline. Find a fitting prefix of whole
-        // rows in logarithmic passes, keeping actionable effects first.
-        v["summary"]["budget_truncated"] = json!(true);
-        let sections = ["effects", "libraries", "skipped"];
-        let mut high: usize = sections.iter().map(|k| rows(&v[k]).len()).sum();
-        let mut low = 0;
-        let mut best = None;
-        while low <= high {
-            let count = (low + high) / 2;
-            let mut page = v.clone();
-            let mut keep = count;
-            for key in sections {
-                if let Some(list) = page.get_mut(key).and_then(Value::as_array_mut) {
-                    list.truncate(keep);
-                    keep -= list.len();
-                }
-            }
-            let rendered = self.serialize(&mut page);
-            if rendered.len() < max {
-                best = Some(rendered);
-                low = count + 1;
-            } else if count == 0 {
-                return minimal(&page, self.text);
-            } else {
-                high = count - 1;
-            }
-        }
-        best.unwrap()
+        token_budget::fit(
+            v,
+            o.max_tokens,
+            o.budget,
+            self.text,
+            &["effects", "libraries", "skipped"],
+            |page| self.serialize(page),
+            minimal,
+        )
     }
 
     fn serialize(&self, v: &mut Value) -> String {
@@ -406,14 +394,18 @@ fn field<'a>(v: &'a Value, k: &str) -> &'a str {
 
 // Even a single name or declared contract can exceed the budget. Only
 // fixed property keys, counters and the analysis warning survive here.
-fn minimal(v: &Value, text: bool) -> String {
-    let risks: Vec<_> = v["properties"]
+pub fn risk_names(v: &Value) -> Vec<&str> {
+    v["properties"]
         .as_object()
         .unwrap()
         .iter()
         .filter(|(_, p)| !p["risk"].is_null())
-        .map(|(key, _)| key)
-        .collect();
+        .map(|(key, _)| key.as_str())
+        .collect()
+}
+
+fn minimal(v: &Value, text: bool) -> String {
+    let risks = risk_names(v);
     let s = &v["summary"];
     if text {
         format!("{} effects · {} unknown · {} omitted · traversal truncated={} · budget truncated=true · {} skipped files · {} partial libraries\nRisks {risks:?} · possible conflicts {}\n{}",s["total"],s["unknown"],s["omitted"],v["truncated"],s["skipped"],s["partial_libraries"],v["possible_conflicts"],field(v,"scope"))

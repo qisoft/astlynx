@@ -3,7 +3,7 @@ use super::{field, rows};
 use serde_json::{json, Value};
 use std::fmt::Write;
 
-pub(super) fn escaped(value: &str) -> String {
+pub(crate) fn escaped(value: &str) -> String {
     let mut out = String::new();
     for ch in value.chars() {
         if ch.is_control() && ch != '\t' {
@@ -15,7 +15,7 @@ pub(super) fn escaped(value: &str) -> String {
     out
 }
 
-pub(super) fn write_context(out: &mut String, row: &Value) {
+pub(crate) fn write_context(out: &mut String, row: &Value) {
     let Some(context) = row.get("context") else {
         return;
     };

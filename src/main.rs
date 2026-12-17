@@ -19,6 +19,7 @@ use std::{
     time::Duration,
 };
 mod output;
+mod token_budget;
 
 const OPS:&str="batch languages index status verify clean compact doctor symbols definitions references types implementations imports callers callees impact diagnostics diff review tests path explain effects purity determinism idempotence transactions invariants dependency lsp rename apply route";
 fn home() -> Result<PathBuf> {
@@ -270,6 +271,7 @@ fn main() -> Result<()> {
             astlynx::context::MAX_LINES
         );
         println!("astlynx callers|callees|impact ROOT NAME [--from FILE] [--verify-lsp]");
+        println!("{}", token_budget::HELP);
         return Ok(());
     }
     let dir = home()?;
@@ -321,6 +323,9 @@ fn main() -> Result<()> {
             }
             "--require" => q["require"] = json!(true),
             "--limit" => q["limit"] = json!(args.next().context("limit")?.parse::<u64>()?),
+            "--max-tokens" => {
+                q["max_tokens"] = json!(args.next().context("--max-tokens")?.parse::<u64>()?)
+            }
             "--provider" => q["provider"] = json!(args.next().context("command")?),
             "--verify-lsp" => q["verify_lsp"] = json!(true),
             "--summary" | "--exclude-tests" => q[a[2..].replace('-', "_")] = json!(true),
