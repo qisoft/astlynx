@@ -9,6 +9,8 @@ use std::{
 use tempfile::{tempdir, TempDir};
 #[path = "cases/graph.rs"]
 mod graph;
+#[path = "cases/token_budget.rs"]
+mod token_budget;
 
 struct Sandbox {
     dir: TempDir,
