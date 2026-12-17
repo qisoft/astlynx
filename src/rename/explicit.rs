@@ -76,7 +76,32 @@ fn document(before: String, sites: &mut [Site<'_>]) -> Result<Document> {
     })
 }
 
-pub(super) fn prepare<'a>(root: &Path, home: &Path, edits: &'a Value) -> Result<(Rename, &'a str)> {
+fn check_identifiers(language: &languages::Language, doc: &Document) -> Result<()> {
+    let tree = language.tree(&doc.before)?;
+    for &(start, end) in &doc.ranges {
+        let node = tree
+            .root_node()
+            .descendant_for_byte_range(start, end)
+            .context("missing syntax")?;
+        ensure!(
+            node.byte_range() == (start..end)
+                && node.child_count() == 0
+                && (node.kind() == "identifier"
+                    || node.kind().ends_with("_identifier")
+                    || node.kind() == "shorthand_property_identifier_pattern")
+                && !doc.before[end..].starts_with("\\u"),
+            "expected one complete identifier token"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn prepare<'a>(
+    root: &Path,
+    home: &Path,
+    modules: &[languages::Language],
+    edits: &'a Value,
+) -> Result<(Rename, &'a str)> {
     let list = edits.as_array().context("edits array required")?;
     ensure!(
         (1..=MAX_EDITS).contains(&list.len()),
@@ -135,6 +160,8 @@ pub(super) fn prepare<'a>(root: &Path, home: &Path, edits: &'a Value) -> Result<
         );
         let doc = document(String::from_utf8(bytes)?, &mut sites)
             .with_context(|| format!("invalid edit in {file}"))?;
+        let language = languages::for_path(modules, file).context("unrecognized edit language")?;
+        check_identifiers(language, &doc).with_context(|| format!("invalid edit in {file}"))?;
         documents.insert(path, doc);
     }
     Ok((
@@ -164,7 +191,7 @@ pub(crate) fn preview(
         "edit only previews explicit sites; use apply with the reviewed token"
     );
     let edits = &q["edits"];
-    let (rename, new) = prepare(root, home, edits)?;
+    let (rename, new) = prepare(root, home, modules, edits)?;
     let hashes = indexed_hashes(&tx, root, &rename, false)?;
     tx.commit()?;
     let mut answer = json!({"edits": edits});

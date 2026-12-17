@@ -190,6 +190,19 @@ fn rejects_partial_invalid_mixed_duplicate_and_unbounded_edits() {
 }
 
 #[test]
+fn rejects_text_and_partial_escaped_identifiers() {
+    let s = Sandbox::new();
+    let source = "old();\n\"old\";\n// old\nold\\u0061();\n/old/;\n";
+    s.write("a.ts", source);
+    for (line, col) in [(2, 2), (3, 4), (4, 1), (5, 2)] {
+        let edits = json!([site("a.ts", 1, 1), site("a.ts", line, col)]);
+        rejected(&s, "edit", &edits.to_string());
+        mcp(&s, json!({"op":"edit","edits":edits}), true);
+    }
+    assert_eq!(fs::read_to_string(s.root.join("a.ts")).unwrap(), source);
+}
+
+#[test]
 fn rejects_aliases_escapes_and_unsafe_or_unindexed_files() {
     let s = Sandbox::new();
     s.write("a.ts", "old()");

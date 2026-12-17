@@ -306,7 +306,7 @@ pub(super) fn apply(
         "stale preview or wrong root"
     );
     let (rename, new) = if let Some(edits) = plan.get("edits") {
-        explicit::prepare(root, home, edits)?
+        explicit::prepare(root, home, modules, edits)?
     } else {
         let new = strv(&plan, "new");
         (files(root, &plan["edit"], new)?, new)
@@ -332,7 +332,12 @@ pub(super) fn apply(
             "concurrent modification"
         )
     }
-    for (tmp, file, _) in staged {
+    for (tmp, file, before) in staged {
+        // Other targets may have changed since the all-files preflight.
+        ensure!(
+            residuals::read(file, before.len(), before.len())? == before.as_bytes(),
+            "concurrent modification during apply, inspect previously written files"
+        );
         tmp.persist(file)?;
     }
     fs::remove_file(path)?;
