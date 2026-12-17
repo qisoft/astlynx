@@ -73,7 +73,7 @@ pub(crate) fn plan(root: &Path, modules: &[languages::Language], q: &Value) -> R
     match task {
         "impact" => Ok(Plan::Graph("impact requires transitive callers")),
         "rename" => Ok(Plan::Graph(
-            "read-only rename analysis needs definitions, references and callers",
+            "read-only rename analysis uses definitions, references and callers. Preview with rename by name, then apply the approved token",
         )),
         _ if q["verify_lsp"] == true => Ok(Plan::Graph("requested verification needs call sites")),
         _ => probe(root, modules, name, task, limit as usize),

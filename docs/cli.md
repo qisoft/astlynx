@@ -28,6 +28,8 @@ The trace links handle on line 3 to submit on line 2 and persist on line 1. The 
 | `batch ROOT JSON_ARRAY`, `batch ROOT -` | Read multiple parser queries on one generation, inline or from stdin |
 | `find ROOT NAME --task TASK [--from FILE]` | [Definitions, calls and references](find.md) with source excerpts for locate, references, impact or read-only rename discovery |
 | `route ROOT NAME --task TASK` | [Adaptive search](route.md) for location, references, impact or read-only rename analysis |
+| `rename ROOT NAME NEW_NAME --preview [--from FILE]` | [Preview all replacements by symbol](rename.md) with a language server |
+| `rename ROOT --apply TOKEN`, `apply ROOT TOKEN` | Write an approved plan and verify every changed file automatically |
 | `symbols ROOT [NAME]`, `definitions ROOT NAME`, `references ROOT NAME` | Declaration and identifier candidates |
 | `symbols ROOT [NAME] --save-result`, `definitions ROOT NAME --save-result` | [Save a declaration page](handles.md) for reuse in the same absolute root |
 | `expand ROOT HANDLE [N]`, `impact ROOT --handle HANDLE [--item N]`, `rename ROOT --handle HANDLE [--item N] NEW_NAME` | Show source, check impact or preview a rename for one saved declaration |
@@ -350,4 +352,4 @@ In T3 Code, add the same stdio command and argument through its MCP server manag
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"astlynx","arguments":{"op":"effects","root":"/absolute/path/to/checkout","name":"handle"}}}
 ```
 
-Use an absolute root in every tool call. For LSP add `file`, `line`, `column`, `method` and optionally `provider`. For a rename preview use `new_name` with either `name` and optional declaration `file`, or `file`, `line` and `column`. Only `apply` with the returned `token` writes source. A preview token is a freshness check, not an authorization boundary. Give filesystem access only to trusted clients.
+Use an absolute root in every tool call. For LSP add `file`, `line`, `column`, `method` and optionally `provider`. For a rename preview use `new_name` with either `name` and optional declaration `file`, or `file`, `line` and `column`. Review all sites and warnings. Only after approval, send `op: "apply"` with the same `root` and returned `token`. A successful `outcome: "verified"` confirms the approved bytes across all changed files. A preview token is a freshness check, not an authorization boundary. Give filesystem access only to trusted clients.
