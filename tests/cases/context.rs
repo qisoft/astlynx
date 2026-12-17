@@ -329,6 +329,25 @@ fn auto_shares_alias_imports_and_calls_without_changing_matches() {
         assert_eq!(text.matches("save as write").count(), 1, "{text}");
         assert_eq!(text.matches(repeated).count(), 1, "{text}");
         assert!(!text.contains("unrelated"));
+        let agent = [name, "--context", "auto", "--format", "agent"];
+        let grouped = report(&s, op, &agent);
+        assert!(grouped.contains("see window at line 5"), "{grouped}");
+        assert_eq!(grouped.matches("save as write").count(), 1, "{grouped}");
+        let single = report(
+            &s,
+            op,
+            &[
+                &agent[..],
+                &["--expand", &(first + 2).to_string(), "--max-tokens", "2048"],
+            ]
+            .concat(),
+        );
+        assert!(
+            single.contains("save as write")
+                && single.contains(repeated)
+                && !single.contains("see window"),
+            "{single}"
+        );
         let one = s.query_with(
             &s.root,
             op,

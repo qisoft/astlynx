@@ -1,6 +1,6 @@
 {
   "name": "astlynx",
-  "version": "0.9.6",
+  "version": "0.9.8",
   "description": "Local multi-worktree code intelligence and effect traces",
   "license": "MIT",
   "repository": "git+https://github.com/qisoft/astlynx.git",

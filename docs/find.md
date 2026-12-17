@@ -10,7 +10,7 @@ astlynx find "$root" save --task impact --from orders.ts --limit 12
 astlynx find "$root" save --task rename --from orders.ts --max-tokens 4096 --json
 ```
 
-For MCP, call the `astlynx` tool with an absolute root. It returns JSON by default. Set `format` to `text` for the CLI view.
+For MCP, call the `astlynx` tool with an absolute root. It returns JSON by default. Set `format` to `text` for the CLI view or `agent` for compact grouped results. Use `--format agent --expand N` (MCP `format` and `expand`) to show one original rank, including its resolved target when available.
 
 ```json
 {"op":"find","root":"/absolute/path/to/checkout","name":"save","task":"references","file":"orders.ts"}
