@@ -15,7 +15,7 @@ astlynx definitions "$root" persist --save-result
 
 id=R7de140a19233beef  # use the handle from your search
 astlynx expand "$root" "$id" 2 --context 3
-astlynx impact "$root" --handle "$id" --item 2 --limit 10
+astlynx impact "$root" --handle "$id" --item 2 --limit 10 --cross-check
 astlynx rename "$root" --handle "$id" --item 2 persistUser
 ```
 
@@ -28,7 +28,8 @@ a narrower scope such as `definitions ROOT NAME --from FILE` if needed.
   The default is two surrounding lines on each side. Use `--context 0` for
   just the declaration line.
 - `impact` runs the existing inferred graph query scoped to the saved file
-  and name. If that file contains multiple declarations with the same name,
+  and name. With `--cross-check`, the text scan uses the saved symbol name.
+  If that file contains multiple declarations with the same name,
   the graph cannot separate them and the request fails.
 - `rename` requests an [LSP preview](rename.md) at the saved declaration.
   Astlynx converts the byte column to UTF-16 and checks that the provider

@@ -86,6 +86,31 @@ fn reuse_a_selected_declaration_without_guessing() {
         s.query_with(&s.root, "impact", "run", &["--from", "b.ts"])
     );
     assert_eq!(impact["items"][0]["path"], "b.ts");
+    let checked = report(
+        &s,
+        "impact",
+        &[
+            "--handle",
+            id,
+            "--item",
+            "2",
+            "--cross-check",
+            "--context",
+            "auto",
+            "--format",
+            "agent",
+            "--max-tokens",
+            "1024",
+        ],
+    );
+    assert!(
+        checked.len() <= 1024
+            && checked.contains("Cross-check")
+            && checked.contains("[exact]")
+            && checked.contains("b.ts")
+            && checked.contains("function b()"),
+        "{checked}"
+    );
     rejected(&s, "impact", &["--handle", id], "ambiguous");
     rejected(&s, "rename", &["--handle", id, "newRun"], "ambiguous");
     rejected(&s, "expand", &[id, "3"], "outside");
@@ -191,7 +216,7 @@ fn mcp_and_cli_share_handles_and_reject_mixed_targets() {
     for q in [
         json!({"root":s.root,"op":"definitions","name":"run","save_result":true}),
         json!({"root":s.root,"op":"expand","handle":id,"context":0,"format":"text"}),
-        json!({"root":s.root,"op":"impact","handle":id}),
+        json!({"root":s.root,"op":"impact","handle":id,"cross_check":true}),
         json!({"root":s.root,"op":"impact","handle":id,"name":"run"}),
         json!({"root":s.root,"op":"impact","handle":id,"target":"other"}),
         json!({"root":s.root,"op":"expand","handle":id,"to_effect":"db.write"}),
@@ -237,4 +262,5 @@ fn mcp_and_cli_share_handles_and_reject_mixed_targets() {
         "{text}"
     );
     assert_eq!(payload(3)["items"][0]["line"], 2);
+    assert_eq!(payload(3)["cross_check"]["exact"], 1);
 }

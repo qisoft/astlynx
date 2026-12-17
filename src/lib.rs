@@ -11,6 +11,7 @@ pub mod batch;
 mod bindings;
 mod changes;
 pub mod context;
+mod cross_check;
 mod graph;
 pub mod handles;
 mod index;
@@ -132,6 +133,8 @@ impl Ledger {
             .get("handle")
             .map(|_| self.handles.select(r, q))
             .transpose()?;
+        let target = saved.as_ref().map_or(q, |(_, item)| item);
+        let check = cross_check::requested(q, strv(target, "name"))?;
         let modules = self.languages.snapshot(&self.home, &self.modules)?;
         if op == "languages" {
             return languages::manage(&self.home, "list", "");
@@ -265,6 +268,9 @@ impl Ledger {
                     } else {
                         graph.query(q, limit)?
                     };
+                    if check {
+                        cross_check::attach(&graph, q, &status, &mut page, limit)?;
+                    }
                     if let Some(mode) = context {
                         context::attach(&graph, &mut page, mode)?;
                     }
@@ -292,7 +298,9 @@ impl Ledger {
                 result["incomplete"] = json!(true);
             }
         }
-        if q["verify_lsp"] == true && matches!(op, "callers" | "callees" | "impact") {
+        if check {
+            cross_check::verification(&self.home, &root, &modules, q, &mut result);
+        } else if q["verify_lsp"] == true && matches!(op, "callers" | "callees" | "impact") {
             graph::verify_call(&self.home, &root, &modules, q, &mut result);
         }
         if op == "route" && q["verify_lsp"] == true {
