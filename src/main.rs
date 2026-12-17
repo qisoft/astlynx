@@ -21,7 +21,7 @@ use std::{
 mod output;
 mod token_budget;
 
-const OPS:&str="batch languages index status verify clean compact doctor symbols definitions references types implementations imports callers callees impact diagnostics diff review tests path explain effects purity determinism idempotence transactions invariants dependency lsp rename apply route";
+const OPS:&str="batch languages index status verify clean compact doctor symbols definitions references types implementations imports callers callees impact diagnostics diff review tests path explain effects purity determinism idempotence transactions invariants dependency lsp rename apply route find";
 fn home() -> Result<PathBuf> {
     let p =
         if let Some(path) = env::var_os("ASTLYNX_HOME").or_else(|| env::var_os("SEMLEDGER_HOME")) {
@@ -246,9 +246,9 @@ fn mcp(home: &Path) -> Result<()> {
                 output::extend_schema(&mut tools["tools"][0]["inputSchema"]["properties"]);
                 let fields = &mut tools["tools"][0]["inputSchema"]["properties"];
                 fields["preview"] = json!({"type":"boolean","const":true,"description":"Optional for rename by name. Rename always previews. Use op apply with the reviewed token to write."});
-                fields["task"] = json!({"type":"string","enum":route::TASKS,"description":"Required with name for route. Rename analysis is read-only. verify_lsp opts into checking one ambiguous call."});
+                fields["task"] = json!({"type":"string","enum":route::TASKS,"description":"Required with name for find or route. Find returns definitions, call sites and evidence in one read. Rename discovery is read-only. Only route supports verify_lsp here."});
                 fields["verify_lsp"] = json!({"type":"boolean","description":"Verify the first ambiguous call in callers, callees or impact using a language server."});
-                fields["file"]["description"]=json!("Select the declaration file for callers, callees and impact, or the source or importer for other queries.");
+                fields["file"]["description"]=json!("Select the declaration file for callers, callees, impact and find, or the source or importer for other queries.");
                 astlynx::context::extend_schema(fields);
                 tools
             }
@@ -283,6 +283,7 @@ fn main() -> Result<()> {
     }
     if matches!(op.as_str(), "" | "--help" | "help" | "-h") {
         println!("astlynx --version\nastlynx OP ROOT [NAME] [--json] [--limit N] [--watch]\nastlynx batch ROOT JSON_ARRAY|- [--watch]\nastlynx diff|review ROOT [--base REF]\nastlynx impact|effects|tests ROOT --changed [--base REF]\nastlynx path ROOT SOURCE (TARGET | --to-effect KIND) [--from FILE]\nastlynx explain ROOT SYMBOL [--from FILE]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nastlynx rename ROOT NAME NEW_NAME --preview [--from FILE]\nastlynx rename ROOT --apply TOKEN\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nastlynx model list | check SOURCE | install SOURCE | remove ID\nService: serve | stop | mcp");
+        println!("astlynx find ROOT NAME --task locate|references|impact|rename [--from FILE] [--budget N] [--max-tokens N]");
         println!("astlynx route ROOT NAME --task locate|references|impact|rename [--verify-lsp]");
         println!("{}", output::HELP);
         println!(
@@ -324,7 +325,7 @@ fn main() -> Result<()> {
     let mut values = vec![];
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--task" if op == "route" => {
+            "--task" if matches!(op.as_str(), "route" | "find") => {
                 ensure!(q.get("task").is_none(), "expected one --task");
                 q["task"] = json!(args.next().context("task required")?);
             }
@@ -372,9 +373,10 @@ fn main() -> Result<()> {
             _ => values.push(a),
         }
     }
+    let rename_text = op == "rename" && (q["preview"] == true || q.get("token").is_some());
     match op.as_str() {
-        "route" => {
-            ensure!(values.len() == 1, "expected route ROOT NAME --task TASK");
+        "route" | "find" => {
+            ensure!(values.len() == 1, "expected {op} ROOT NAME --task TASK");
             q["name"] = json!(values[0]);
         }
         "batch" => {
@@ -440,7 +442,6 @@ fn main() -> Result<()> {
         }
         _ => q["name"] = json!(values.first().cloned().unwrap_or_default()),
     }
-    let rename_text = op == "rename" && (q["preview"] == true || q["op"] == "apply");
     let view = output::View::parse(&q, !as_json)?;
     let v = call(&dir, q)?;
     if let Some(view) = view {
