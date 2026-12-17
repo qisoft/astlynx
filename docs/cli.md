@@ -49,6 +49,8 @@ The trace links handle on line 3 to submit on line 2 and persist on line 1. The 
 
 For TypeScript and TSX, Astlynx checks Tree-sitter recovery sites with Oxc. When Oxc accepts the file, the sites appear under `partial_extraction` in the diagnostics response. They indicate potentially missing graph facts. Use LSP diagnostics to check types.
 
+For individual `callers`, `references`, `impact` and `effects` symbol queries, use [source context](context.md) to include the matching expression (`--context auto`) or a fixed number of lines on each side (`--context 0` through `--context 10`). MCP accepts `"context":"auto"` or an integer.
+
 Use `--json` for machine output and `--limit N` for row queries (default 40, maximum 500). Parser coordinates are 1-based lines and **byte** columns. Names are exact and case sensitive. Homonyms, overloads, shadowing and dynamic dispatch require semantic checking.
 
 ## Agent format
@@ -190,13 +192,26 @@ Local JS/TS imports can resolve a runtime `.js` specifier to a TypeScript file. 
 astlynx callers "$root" execute --from src/lib.rs --limit 5
 astlynx callees "$root" execute --from src/lib.rs --json
 astlynx impact "$root" refresh --from src/index.rs --limit 15
+astlynx impact "$root" refresh --from src/index.rs --depth 2 --scope src/ --json
+```
+
+For symbol impact, `--depth N` stops traversal after 1–32 hops. Direct callers have depth 1. At depth 2 you also see callers of those callers. Omitting the flag keeps the usual traversal and page limits. The requested depth alone does not set `truncated`.
+
+Use `--scope DIR` to restrict caller sites at **every hop**, before the scan and result limits. A caller outside the directory cannot bridge to a caller inside it. The starting definition selected by `--from` can be outside the directory. Binding still considers declarations across the project. Supply an existing project-relative directory with optional trailing slash. Absolute paths, parent components and symlinks are rejected.
+
+Either flag adds `depth` and `parent` to impact rows. A direct site's parent is `null` (shown as `root` in text). Otherwise the parent is the one-based row number of the call site that led to this one, using the original page for `--expand`. Breadth-first traversal expands each caller declaration once, so multiple routes share the first shortest route. Omitting both flags preserves the original response shape. These options apply to symbol impact only and cannot be combined with `--changed`.
+
+MCP accepts the same options on the `astlynx` tool. For example, send the following arguments.
+
+```json
+{"op":"impact","root":"/absolute/path/to/checkout","name":"refresh","file":"src/index.rs","depth":2,"scope":"src/","limit":15}
 ```
 
 Each call site has a `match` label. Stronger syntax matches come first and include a `target` declaration with its path, owner and position. Only three labels drive transitive impact.
 
 - `import` follows a resolved local import.
 - `local` selects a unique same-file declaration for an unqualified call.
-- `receiver` matches a containing class, an explicit type, a Rust impl receiver or a module qualifier.
+- `receiver` matches a containing class, an explicit type, a Rust impl receiver or a module qualifier. JavaScript and TypeScript arrows inside a class method inherit its `this` binding. The call site retains the named callback as its owner. Ordinary nested functions have their own `this`.
 
 A bare call with one eligible declaration elsewhere in the language family is marked `unique`. Other spelling candidates use `name`. Both remain visible for direct searches and stop traversal. With no indexed definition and no file scope, spelling searches cover all families. Callees also show `unresolved-import` sites. Dynamic dispatch, shadowing and inferred variable types can leave calls ambiguous. The graph inspects up to 4,096 facts per lookup and 32,768 per query, setting `truncated` when a scan or daemon page limit cuts results short. For [token-limited output](token-budget.md), check `summary.budget_truncated` separately. A warning-only result reports `truncated_by` at the top level.
 
@@ -264,14 +279,16 @@ astlynx doctor "$root"
 astlynx lsp "$root" orders.ts 2 21 definition
 astlynx lsp "$root" orders.ts 1 11 references
 astlynx lsp "$root" orders.ts 1 1 diagnostics
+astlynx rename "$root" persist store --preview --from orders.ts --json
+# Alternatively, start from a known position.
 astlynx rename "$root" orders.ts 1 11 store --json
 # Review the complete WorkspaceEdit before choosing to write.
-# astlynx apply "$root" TOKEN_FROM_PREVIEW
+# astlynx rename "$root" --apply TOKEN_FROM_PREVIEW
 ```
 
 Inputs use 1-based line and UTF-16 column. Raw LSP ranges are zero-based UTF-16. Methods include definition, references, implementation, typeDefinition, hover, documentSymbol and diagnostics. Pass `--provider COMMAND` to select a configured provider. Server availability and capabilities vary. A structured `unavailable` response is distinct from an empty result.
 
-Rename checks prepareRename when advertised, limits edits to ordinary indexed files and checks hashes again at apply time. Use a recoverable working tree. Each replacement is atomic per file. A crash or competing writer can leave a partial multi-file change. Review diffs and run project checks. No parser-based write fallback is provided.
+See [reviewing a rename](rename.md) for unique definition lookup, grouped previews and automatic verification. The existing `apply ROOT TOKEN` command accepts the same token. Rename checks prepareRename when advertised, limits edits to ordinary indexed files and checks hashes again at apply time. Use a recoverable working tree. Each replacement is atomic per file. A crash or competing writer can leave a partial multi-file change. Review diffs and run project checks. No parser-based write fallback is provided.
 
 ## MCP
 
@@ -295,4 +312,4 @@ In T3 Code, add the same stdio command and argument through its MCP server manag
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"astlynx","arguments":{"op":"effects","root":"/absolute/path/to/checkout","name":"handle"}}}
 ```
 
-Use an absolute root in every tool call. For LSP add `file`, `line`, `column`, `method` and optionally `provider`. For rename use `new_name`. Only `apply` with the returned `token` writes source. A preview token is a freshness check, not an authorization boundary. Give filesystem access only to trusted clients.
+Use an absolute root in every tool call. For LSP add `file`, `line`, `column`, `method` and optionally `provider`. For a rename preview use `new_name` with either `name` and optional declaration `file`, or `file`, `line` and `column`. Only `apply` with the returned `token` writes source. A preview token is a freshness check, not an authorization boundary. Give filesystem access only to trusted clients.

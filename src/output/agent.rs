@@ -85,7 +85,13 @@ fn write_groups(out: &mut String, items: &[Value], show_names: bool, expanded: b
     for (path, group) in paths {
         write!(out, "\n{path:?}").unwrap();
         for row in group {
-            write!(out, "\n #{} {}:{}", row["rank"], row["line"], row["column"]).unwrap();
+            let label = super::items::impact_label(row, row["rank"].as_u64().unwrap() as usize);
+            if label.is_empty() {
+                write!(out, "\n #{} ", row["rank"]).unwrap();
+            } else {
+                write!(out, "\n {label}").unwrap();
+            }
+            write!(out, "{}:{}", row["line"], row["column"]).unwrap();
             if let Some(kind) = row["kind"].as_str() {
                 write!(out, " {kind}").unwrap();
             }
@@ -123,26 +129,37 @@ fn write_groups(out: &mut String, items: &[Value], show_names: bool, expanded: b
                 write_metadata(out, "LSP", check);
             }
             if let Some(context) = row.get("context") {
-                if let Some(reason) = context["unavailable"].as_str() {
-                    write!(out, "\n  context unavailable ({reason})").unwrap();
+                if let Some(import) = context.get("import") {
+                    write_window(out, import);
                 }
-                if context["clipped"] == true {
-                    out.push_str(" [clipped]");
-                }
-                let start = context["start_line"].as_u64().unwrap_or(1);
-                for (offset, line) in rows(&context["lines"]).iter().enumerate() {
-                    write!(out, "\n  {} | \"", start + offset as u64).unwrap();
-                    for ch in line.as_str().unwrap_or("").chars() {
-                        if ch == '\t' {
-                            out.push(ch);
-                        } else {
-                            out.extend(ch.escape_debug());
-                        }
-                    }
-                    out.push('"');
-                }
+                write_window(out, context);
             }
         }
+    }
+}
+
+fn write_window(out: &mut String, context: &Value) {
+    if let Some(line) = context["shared"].as_u64() {
+        write!(out, "\n  see window at line {line}").unwrap();
+        return;
+    }
+    if let Some(reason) = context["unavailable"].as_str() {
+        write!(out, "\n  context unavailable ({reason})").unwrap();
+    }
+    if context["clipped"] == true {
+        out.push_str(" [clipped]");
+    }
+    let start = context["start_line"].as_u64().unwrap_or(1);
+    for (offset, line) in rows(&context["lines"]).iter().enumerate() {
+        write!(out, "\n  {} | \"", start + offset as u64).unwrap();
+        for ch in line.as_str().unwrap_or("").chars() {
+            if ch == '\t' {
+                out.push(ch);
+            } else {
+                out.extend(ch.escape_debug());
+            }
+        }
+        out.push('"');
     }
 }
 

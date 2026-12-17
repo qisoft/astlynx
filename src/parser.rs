@@ -1,3 +1,4 @@
+mod receiver;
 use crate::languages::{Language as Dialect, Syntax};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
@@ -25,6 +26,8 @@ pub struct Fact {
     pub col: usize,
     pub detail: String,
 }
+pub(crate) const DETAIL_LIMIT: usize = 320;
+
 fn raw<'a>(n: Node, s: &'a str) -> &'a str {
     &s[n.byte_range()]
 }
@@ -68,7 +71,7 @@ fn fact(kind: &'static str, name: &str, node: Node, detail: &str, owner: &str) -
         owner: owner.into(),
         line: p.row + 1,
         col: p.column + 1,
-        detail: detail.chars().take(320).collect(),
+        detail: detail.chars().take(DETAIL_LIMIT).collect(),
     }
 }
 fn owner_key(name: &str, node: Node) -> String {
@@ -211,6 +214,7 @@ pub(crate) fn extract(root: Node, s: &str, m: &Dialect, scope: &str) -> Result<V
         syntax: &m.package.syntax,
         meta: &m.package.meta,
         captures,
+        classes: receiver::Classes::default(),
         out: &mut out,
         owners: analyzer.map(|_| &mut owners),
     };
@@ -226,6 +230,7 @@ struct Visitor<'a> {
     syntax: &'a Syntax,
     meta: &'a crate::languages::Manifest,
     captures: Captures,
+    classes: receiver::Classes,
     out: &'a mut Vec<Fact>,
     owners: Option<&'a mut Vec<(std::ops::Range<usize>, String)>>,
 }
@@ -293,6 +298,11 @@ impl Visitor<'_> {
                 .or_else(|| field("type"));
             let expr = f.map_or("?", |v| raw(v, s));
             add("calls", last(expr), f.unwrap_or(n), expr);
+            if self.meta.family == "ecmascript" && expr.starts_with("this") {
+                if let Some(target) = self.classes.target(n, s) {
+                    add("this_target", last(expr), f.unwrap_or(n), target);
+                }
+            }
         }
         if m.references.iter().any(|v| v == k)
             && !self.captures.definitions.contains(&n.id())

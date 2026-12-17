@@ -54,7 +54,7 @@ fn reuse_a_selected_declaration_without_guessing() {
             "--format",
             "agent",
             "--context",
-            "0",
+            "auto",
             "--max-tokens",
             "1024",
         ],

@@ -298,7 +298,12 @@ impl Package {
                 models: Arc::default(),
                 id: id.into(),
                 extensions: ext.to_vec(),
-                key: format!("{}:{}", id, p.key),
+                // Include receiver extraction in both file stamps and blob IDs.
+                key: if m.family == "ecmascript" {
+                    format!("{id}:this-v1:{}", p.key)
+                } else {
+                    format!("{id}:{}", p.key)
+                },
                 validator: validator.into(),
                 grammar: grammar.into(),
                 asset,
