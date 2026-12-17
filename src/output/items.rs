@@ -41,7 +41,9 @@ fn serialize(v: &Value, text: bool) -> String {
         writeln!(out, "Result: {id}").unwrap();
     }
     for (i, row) in rows(&v["items"]).iter().enumerate() {
-        if v.get("handle").is_some() {
+        if let Some(rank) = row["rank"].as_u64() {
+            write!(out, "#{} ", rank).unwrap();
+        } else if v.get("handle").is_some() {
             write!(out, "#{} ", i + 1).unwrap();
         }
         if let Some(reason) = row["match"].as_str() {

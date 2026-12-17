@@ -50,7 +50,9 @@ pub fn items(
         .any(|r| r.get("verification").is_some());
     let items = v["items"].as_array_mut().unwrap();
     for (i, row) in items.iter_mut().enumerate() {
-        row["rank"] = json!(i + 1);
+        if row.get("rank").is_none() {
+            row["rank"] = json!(i + 1);
+        }
     }
     if let Some(rank) = expand {
         items.retain(|row| row["rank"] == rank);

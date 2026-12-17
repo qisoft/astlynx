@@ -60,6 +60,11 @@ daemon restart.
 Saving and reusing a handle both rescan and hash indexed sources. If the
 workspace generation differs, repeat the search. This includes changes in
 other indexed files, resolver configuration or the Git baseline. Normal
-index exclusions and skipped files still apply. Handles cannot be combined
+index exclusions and skipped files still apply. Bun lockfiles (bun.lock and
+bun.lockb) participate in the project configuration fingerprint. Changes
+only inside excluded dependency directories such as node_modules do not
+invalidate a saved declaration. A handle does not cache library contents
+or an LSP binding. After changing installed dependencies in place, repeat
+the search and review a fresh preview. Handles cannot be combined
 with `--watch`, `--changed` or another target. Names at the parser's
 180-character limit may be truncated and cannot drive impact or rename.

@@ -184,7 +184,8 @@ impl Ledger {
         let q = resolved.as_ref().unwrap_or(q);
         let mut result = match op {
             "expand" => {
-                let (_, item) = saved.context("result handle required")?;
+                let (_, mut item) = saved.context("result handle required")?;
+                item["rank"] = json!(q["item"].as_u64().unwrap_or(1));
                 json!({"evidence":"inferred","basis":"saved declaration; no binding guarantee",
                     "items":[item],"truncated":false})
             }

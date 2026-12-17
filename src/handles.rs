@@ -14,7 +14,8 @@ const MAX_PAGES: usize = 64;
 const MAX_PAGE_BYTES: usize = 128 * 1024;
 const TTL: Duration = Duration::from_secs(600);
 
-pub const HELP: &str = "astlynx symbols|definitions ABS_ROOT [NAME] --save-result
+pub const HELP: &str = "astlynx symbols ABS_ROOT [NAME] --save-result
+astlynx definitions ABS_ROOT NAME --save-result
 astlynx expand ABS_ROOT HANDLE [N] [--context 0..10]
 astlynx impact ABS_ROOT --handle HANDLE [--item N]
 astlynx rename ABS_ROOT --handle HANDLE [--item N] NEW_NAME (preview only)";
@@ -51,9 +52,17 @@ pub fn validate(q: &Value) -> Result<()> {
     ensure!(
         q["watch"] != true
             && q["changed"] != true
-            && ["name", "file", "line", "column", "token"]
-                .iter()
-                .all(|key| q.get(key).is_none()),
+            && [
+                "name",
+                "file",
+                "line",
+                "column",
+                "token",
+                "target",
+                "to_effect"
+            ]
+            .iter()
+            .all(|key| q.get(key).is_none()),
         "handle cannot be combined with watch, changed, token or another target"
     );
     let id = strv(q, "handle");
@@ -165,7 +174,7 @@ pub(crate) fn resolve(c: &Connection, root: &str, q: &Value, row: &Value) -> Res
     let path = strv(row, "path");
     let name = strv(row, "name");
     ensure!(
-        !name.is_empty() && name.chars().count() < 180,
+        !name.is_empty() && name.chars().count() < crate::parser::NAME_LIMIT,
         "empty or potentially truncated declaration name"
     );
     let mut resolved = q.clone();

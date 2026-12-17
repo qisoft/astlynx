@@ -38,6 +38,12 @@ fn reuse_a_selected_declaration_without_guessing() {
     }
     let expanded = s.query_with(&s.root, "expand", id, &["2"]);
     assert_eq!(expanded["items"][0]["path"], "b.ts");
+    assert_eq!(expanded["items"][0]["rank"], 2);
+    let limited = s.query_with(&s.root, "expand", id, &["2", "--max-tokens", "1024"]);
+    assert_eq!(limited["items"][0]["rank"], 2);
+    for args in [vec![id, "2"], vec![id, "2", "--max-tokens", "1024"]] {
+        assert!(report(&s, "expand", &args).contains("#2 b.ts"));
+    }
     assert_eq!(
         expanded["items"][0]["context"]["lines"][1],
         "function b() { run() }"
@@ -116,6 +122,12 @@ fn handles_require_the_same_daemon_root_and_generation() {
             .success());
     }
     assert!(report(&s, "expand", &[id]).contains("1 | function run()"));
+    for lock in ["bun.lock", "bun.lockb", "package-lock.json"] {
+        s.write(lock, "old");
+        let page = save();
+        s.write(lock, "new");
+        rejected(&s, "expand", &[page["handle"].as_str().unwrap()], "stale");
+    }
     s.write("new.ts", "run()");
     rejected(&s, "expand", &[id], "stale");
     rejected(&s, "impact", &["--handle", id], "stale");
@@ -154,6 +166,8 @@ fn mcp_and_cli_share_handles_and_reject_mixed_targets() {
         json!({"root":s.root,"op":"expand","handle":id,"context":0,"format":"text"}),
         json!({"root":s.root,"op":"impact","handle":id}),
         json!({"root":s.root,"op":"impact","handle":id,"name":"run"}),
+        json!({"root":s.root,"op":"impact","handle":id,"target":"other"}),
+        json!({"root":s.root,"op":"expand","handle":id,"to_effect":"db.write"}),
         json!({"root":s.root,"op":"rename","handle":id,"file":"a.ts","new_name":"changed"}),
         json!({"root":s.root,"op":"apply","handle":id,"token":"a".repeat(64)}),
         json!({"root":s.root,"op":"expand","handle":id,"item":null}),
@@ -182,7 +196,7 @@ fn mcp_and_cli_share_handles_and_reject_mixed_targets() {
         .as_array()
         .unwrap()
         .contains(&json!("expand")));
-    assert_eq!(replies.len(), 10);
+    assert_eq!(replies.len(), 12);
     for (i, r) in replies.iter().enumerate().skip(1) {
         assert_eq!(r["isError"], i > 3, "{r}");
     }
