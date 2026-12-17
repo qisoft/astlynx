@@ -351,7 +351,9 @@ for line in sys.stdin:
 
     def test_public_adapter_and_utf8_accounting(self):
         with bench.project("unused", "rg", "locate", "save", "plain") as tools:
-            tools.invoke = Mock(return_value="éabc")
+            # U+00E9 encodes as two UTF-8 bytes.
+            payload = "\u00e9abc"
+            tools.invoke = Mock(return_value=payload)
 
             def run(ok):
                 decide = Mock(side_effect=['["read","orders.ts"]', '["done",[]]'])
@@ -367,7 +369,7 @@ for line in sys.stdin:
                         task_prompt="public task",
                         verifier=lambda root, name, task, answer: ok,
                     )
-                self.assertEqual(decide.call_args.args[0], "éabc")
+                self.assertEqual(decide.call_args.args[0], payload)
                 self.assertEqual(row["tool_outputs"], [{"bytes": 5, "tokens_estimate": 2}])
                 self.assertEqual(row["case_id"], "find")
                 return row
