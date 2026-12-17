@@ -7,6 +7,8 @@ use std::{
     process::{Command, Stdio},
 };
 use tempfile::{tempdir, TempDir};
+#[path = "cases/agent.rs"]
+mod agent;
 #[path = "cases/context.rs"]
 mod context;
 #[path = "cases/cross_check.rs"]

@@ -49,6 +49,30 @@ For TypeScript and TSX, Astlynx checks Tree-sitter recovery sites with Oxc. When
 
 Use `--json` for machine output and `--limit N` for row queries (default 40, maximum 500). Parser coordinates are 1-based lines and **byte** columns. Names are exact and case sensitive. Homonyms, overloads, shadowing and dynamic dispatch require semantic checking.
 
+## Agent format
+
+Use `--format agent` for compact text grouped by relative path. The CLI keeps its usual output unless you request this view. For machine-readable data use `--json` on its own. MCP defaults to JSON and accepts `"format":"agent"`.
+
+```sh
+astlynx references "$root" persist --format agent
+astlynx impact "$root" persist --format agent --max-tokens 1024
+astlynx impact "$root" persist --format agent --expand 1 --context 1
+astlynx route "$root" persist --task references --format agent --budget 2048
+```
+
+```json
+{"op":"callers","root":"/absolute/path/to/checkout","name":"persist","format":"agent","expand":1}
+```
+
+The view supports `references`, `definitions`, `callers`, `callees`, `impact`, `symbols`, `types`, `implementations`, `imports`, `diagnostics`, `find` and `route`. It excludes Git change reports. Existing file scope, context and verification rules still apply.
+
+- The header gives the evidence, any shared name and the number shown over the page total. Each `#N line:column` keeps its original rank even when sorting paths changes display order. A repeated detail such as a signature appears as `=#N`, pointing to the displayed row that carries it.
+- Repeat the query with the same scope and limit plus `--expand N` (MCP `expand`) for one row, including its detail and any resolved target. No token cap is required. Ranks can change after edits. An out-of-page rank shows zero rows.
+- [Route](route.md) ranks primary hits first, then supplemental definitions and callers. Each section has its own limit of up to 500, so route accepts ranks through 1500. [Find](find.md) preserves definition, call and reference ranks through 1500 as well. A lexical `declaration?` is a hint. Check strategy, ambiguity and match labels before relying on any result.
+- `truncated` flags a search or page limit. Check skipped paths, partial extraction, scan and coverage warnings separately. [Output budgets](token-budget.md) retain whole ranked rows and report their own truncation. A hidden LSP check sets `verification_omitted`. Very small caps may leave only an incomplete-evidence warning.
+
+Grouping saves the most space when many matches share paths or signatures. One hit can take more space than ordinary CLI text. To compare all three views on a local fixture, run `cargo test --locked --test e2e agent::compare_complete_cli_payloads -- --nocapture`. The test measures UTF-8 bytes including the final newline. It does not estimate model token use.
+
 ## Batch queries
 
 Pass a JSON array or use `-` to read it from stdin. Output is always JSON.

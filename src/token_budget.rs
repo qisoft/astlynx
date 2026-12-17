@@ -8,11 +8,11 @@ pub const MIN: usize = 128;
 pub const MAX: usize = 1 << 20;
 pub const HELP: &str = "Find, parser reads and dependency (without --changed):
   --max-tokens 128..1048576 (conservative UTF-8 byte bound)
-  --expand N selects one ranked effect or one item from the bounded query page (except find)";
+  --expand N selects one ranked effect or one item from the bounded query page (find requires --format agent)";
 
 pub fn schema() -> Value {
     json!({"type":"integer","minimum":MIN,"maximum":MAX,
-        "description":"Find, parser reads and dependency without changed. Upper bound for byte-level BPE via UTF-8 bytes of decoded output. Use expand for one ranked result outside find."})
+        "description":"Find, parser reads and dependency without changed. Upper bound for byte-level BPE via UTF-8 bytes of decoded output. Use expand for one ranked result. Find expansion requires agent format."})
 }
 
 pub fn item_query(q: &Value) -> Option<&str> {
@@ -38,11 +38,28 @@ fn rows(v: &Value) -> &[Value] {
 }
 
 pub fn items(
-    mut v: Value,
+    v: Value,
     text: bool,
     max: Option<usize>,
     bytes: Option<usize>,
     expand: Option<usize>,
+) -> String {
+    ranked_items(v, text, max, bytes, expand, |page| {
+        if text {
+            item_text(page)
+        } else {
+            page.to_string()
+        }
+    })
+}
+
+pub fn ranked_items(
+    mut v: Value,
+    text: bool,
+    tokens: Option<usize>,
+    bytes: Option<usize>,
+    expand: Option<usize>,
+    serialize: impl Fn(&Value) -> String,
 ) -> String {
     let count = rows(&v["items"]).len();
     let checked = rows(&v["items"])
@@ -59,7 +76,7 @@ pub fn items(
         "partial":rows(&v["partial_extraction"]).len(), "budget_truncated":false});
     fit(
         v,
-        max,
+        tokens,
         bytes,
         text,
         &["items", "possible_misses", "partial_extraction", "skipped"],
@@ -76,15 +93,13 @@ pub fn items(
                 page["cross_check"]["samples_omitted"] =
                     json!(n as usize - rows(&page["possible_misses"]).len());
             }
-            if text {
-                item_text(page)
-            } else {
-                page.to_string()
-            }
+            serialize(page)
         },
         |page, _| {
-            if text && page.get("cross_check").is_some() {
-                return item_text(page);
+            // Keep text warnings in text. If even an empty page is too large,
+            // fit falls through to the fixed-size incomplete-evidence notice.
+            if text {
+                return serialize(page);
             }
             let mut summary = page["summary"].clone();
             if page.get("cross_check").is_some() {
@@ -97,14 +112,7 @@ pub fn items(
     )
 }
 
-fn item_text(v: &Value) -> String {
-    let s = &v["summary"];
-    let mut out = format!(
-        "inferred · {} · {} omitted · traversal truncated={}",
-        v["basis"].as_str().unwrap_or("syntax candidates"),
-        s["omitted"],
-        v["truncated"]
-    );
+pub(crate) fn write_cross_check(out: &mut String, v: &Value) {
     if let Some(c) = v.get("cross_check") {
         write!(
             out,
@@ -126,6 +134,17 @@ fn item_text(v: &Value) -> String {
             write!(out, "\n? {path}:{}:{}{hint}", r["line"], r["column"]).unwrap();
         }
     }
+}
+
+fn item_text(v: &Value) -> String {
+    let s = &v["summary"];
+    let mut out = format!(
+        "inferred · {} · {} omitted · traversal truncated={}",
+        v["basis"].as_str().unwrap_or("syntax candidates"),
+        s["omitted"],
+        v["truncated"]
+    );
+    write_cross_check(&mut out, v);
     for r in rows(&v["items"]) {
         let field = |key: &str| crate::output::items::escaped(r[key].as_str().unwrap_or(""));
         write!(
@@ -215,7 +234,9 @@ pub fn fit(
         "budget"
     };
     v["summary"]["budget_truncated"] = json!(true);
-    let report_limit = tokens.is_some() || v.get("cross_check").is_some();
+    // Byte-only ranked item views use the same excerpt policy as token limits.
+    // Preserve the existing byte-only effects renderer and its own notices.
+    let report_limit = tokens.is_some() || v["items"].is_array();
     let dropped = report_limit && remove_context(&mut v);
     if report_limit {
         v["summary"]["truncated_by"] = json!(reason);
@@ -328,6 +349,8 @@ fn tiny(v: &Value, text: bool, reason: &str, max: usize) -> String {
     if v["properties"].is_object() {
         add("risks", &json!(crate::output::risk_names(v)));
     }
+    add("scan_incomplete", &v["scan_incomplete"]);
+    add("incomplete", &v["incomplete"]);
     add("truncated", &v["truncated"]);
     add("coverage_truncated", &v["coverage_truncated"]);
     for key in [

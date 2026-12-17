@@ -11,6 +11,26 @@ fn same_line_receivers_aliases_and_transitive_edges() {
         "import {save as invoke} from './a'; function go(){invoke()}",
     );
     s.write("c.ts", "function run(){ '🌲'; obj\n  .save(); obj.save() }");
+    let agent = report(
+        &s,
+        "impact",
+        &[
+            "save",
+            "--cross-check",
+            "--format",
+            "agent",
+            "--context",
+            "0",
+            "--max-tokens",
+            "2048",
+        ],
+    );
+    assert!(
+        agent.contains("Cross-check")
+            && agent.contains("completeness unknown")
+            && agent.contains("[exact]"),
+        "{agent}"
+    );
     let plain = s.get("impact", "save");
     assert!(plain.get("cross_check").is_none());
     let v = s.query_with(&s.root, "impact", "save", CHECK);
