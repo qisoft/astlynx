@@ -3,6 +3,18 @@ use super::{field, rows};
 use serde_json::{json, Value};
 use std::fmt::Write;
 
+pub(super) fn escaped(value: &str) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        if ch.is_control() && ch != '\t' {
+            write!(out, "{}", ch.escape_default()).unwrap();
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 pub(super) fn write_context(out: &mut String, row: &Value) {
     let Some(context) = row.get("context") else {
         return;
@@ -15,13 +27,7 @@ pub(super) fn write_context(out: &mut String, row: &Value) {
     for (offset, line) in rows(&context["lines"]).iter().enumerate() {
         let line = line.as_str().unwrap_or_default();
         write!(out, "  {} | ", start + offset as u64).unwrap();
-        for ch in line.chars() {
-            if ch.is_control() && ch != '\t' {
-                write!(out, "{}", ch.escape_default()).unwrap();
-            } else {
-                out.push(ch);
-            }
-        }
+        out.push_str(&escaped(line));
         out.push('\n');
     }
 }
@@ -38,11 +44,11 @@ fn serialize(v: &Value, text: bool) -> String {
         writeln!(
             out,
             "{}:{}:{} {} {}",
-            field(row, "path"),
+            escaped(field(row, "path")),
             row["line"],
             row["column"],
-            field(row, "name"),
-            field(row, "owner")
+            escaped(field(row, "name")),
+            escaped(field(row, "owner"))
         )
         .unwrap();
         write_context(&mut out, row);

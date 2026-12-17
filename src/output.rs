@@ -316,7 +316,7 @@ impl View {
                 field(n, "package"),
                 field(n, "version"),
                 field(n, "name"),
-                field(n, "path"),
+                items::escaped(field(n, "path")),
                 n["line"]
             )
             .unwrap();
@@ -325,7 +325,7 @@ impl View {
                 write!(
                     out,
                     " → {}:{}",
-                    original["path"].as_str().unwrap_or(src),
+                    items::escaped(original["path"].as_str().unwrap_or(src)),
                     original["line"]
                 )
                 .unwrap();
@@ -358,7 +358,13 @@ impl View {
                 }
             }
             for step in rows(&e["chain"]).iter().chain(e.get("site")) {
-                write!(line, " → {}:{}", field(step, "path"), step["line"]).unwrap();
+                write!(
+                    line,
+                    " → {}:{}",
+                    items::escaped(field(step, "path")),
+                    step["line"]
+                )
+                .unwrap();
                 if let Some(via) = step["via"].as_str() {
                     write!(line, " {} / {}", field(step, "from"), via).unwrap();
                 }

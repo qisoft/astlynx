@@ -24,7 +24,7 @@ Each JSON item or effect gains a `context` object. For example, a match on line 
 {"start_line":42,"lines":["  save(order.id); // persist the new order"]}
 ```
 
-Line numbers start at 1. Lines preserve spaces and omit LF or CRLF terminators. Text output escapes control characters other than tabs. Inspect `items[].line` for callers, references and impact. Effects use the explicit `site` or the last step of `chain`. Compact effects retain the same source window. A declaration contract points to its declaration. Source context leaves evidence, traversal limits and uncertainty unchanged.
+Line numbers start at 1. Lines preserve spaces and omit LF or CRLF terminators. Text output escapes control characters other than tabs. A multiline call retains its starting coordinates. The window centers on the final line of the callee expression. Effects use the explicit `site` or the last step of `chain`. Compact effects retain the same source window. A declaration contract points to its declaration. Source context leaves evidence, traversal limits and uncertainty unchanged.
 
 The daemon checks regular project files against the indexed content digest, including on watch hits. It skips unsafe paths, symlink redirects, missing or changed files, and sites outside the project index such as library code. In those cases the row stays visible with a reason such as `{"unavailable":"stale source"}`. Run again without `--watch` to refresh stale facts. Source lines can contain comments, credentials or other sensitive values. Review them before sharing.
 

@@ -265,3 +265,21 @@ fn unavailable_source_keeps_the_match_and_unknown_evidence() {
             .success());
     }
 }
+
+#[test]
+fn context_tracks_multiline_call_and_escapes_paths() {
+    let s = Sandbox::new();
+    s.write("odd\u{1b}[1m.ts", "function start() { obj\n  .run(); }\n");
+    for (op, name) in [("callers", "run"), ("impact", "run"), ("effects", "start")] {
+        let v = s.query_with(&s.root, op, name, &["--context", "0"]);
+        let key = if op == "effects" { "effects" } else { "items" };
+        assert_eq!(
+            v[key][0]["context"],
+            json!({"start_line":2,"lines":["  .run(); }"]}),
+            "{v}"
+        );
+        let text = report(&s, op, &[name, "--context", "0"]);
+        assert!(text.contains("2 |   .run(); }"), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text}");
+    }
+}

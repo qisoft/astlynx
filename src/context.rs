@@ -108,6 +108,15 @@ fn site(row: &Value) -> &Value {
         .unwrap_or(row)
 }
 
+// Call facts point at the receiver. Keep their original coordinates,
+// but center the window on the final line of a multiline callee.
+fn match_line(row: &Value) -> usize {
+    let site = site(row);
+    let line = site["line"].as_u64().unwrap_or(0) as usize;
+    let expression = site["via"].as_str().unwrap_or_else(|| strv(site, "detail"));
+    line + expression.matches('\n').count()
+}
+
 pub(crate) fn attach(c: &Connection, root: &str, result: &mut Value, radius: usize) -> Result<()> {
     let key = if result.get("items").is_some() {
         "items"
@@ -142,7 +151,7 @@ pub(crate) fn attach(c: &Connection, root: &str, result: &mut Value, radius: usi
             .map_err(|e| *e)
             .map(|s| s.lines().collect::<Vec<_>>());
         for row in rows {
-            let line = site(row)["line"].as_u64().unwrap_or(0) as usize;
+            let line = match_line(row);
             row["context"] = match &lines {
                 Ok(lines) => window(lines, line, radius, &mut output_left),
                 Err(reason) => Err(*reason),

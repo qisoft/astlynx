@@ -222,9 +222,9 @@ fn mcp(home: &Path) -> Result<()> {
                 }]});
                 output::extend_schema(&mut tools["tools"][0]["inputSchema"]["properties"]);
                 let fields = &mut tools["tools"][0]["inputSchema"]["properties"];
-                astlynx::context::extend_schema(fields);
                 fields["verify_lsp"] = json!({"type":"boolean","description":"Verify the first ambiguous call in callers, callees or impact using a language server."});
                 fields["file"]["description"]=json!("Select the declaration file for callers, callees and impact, or the source or importer for other queries.");
+                astlynx::context::extend_schema(fields);
                 tools
             }
             "tools/call" if req["params"]["name"] == "astlynx" => {
