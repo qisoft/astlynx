@@ -18,6 +18,7 @@ mod packages;
 pub mod parser;
 mod path;
 mod rename;
+pub mod route;
 mod scan;
 mod watch;
 fn hash(data: &[u8]) -> String {
@@ -123,6 +124,14 @@ impl Ledger {
         if op == "lsp" {
             return lsp::run(&self.home, &root, q, &modules);
         }
+        let route_reason = if op == "route" {
+            match route::plan(&root, &modules, q)? {
+                route::Plan::Lexical(answer) => return Ok(answer),
+                route::Plan::Graph(reason) => Some(reason),
+            }
+        } else {
+            None
+        };
         let mut c = index::open(&self.home)?;
         if op == "compact" {
             return index::compact(&c);
@@ -202,7 +211,9 @@ impl Ledger {
                         read_json(&path, json!({}))?
                     },
                 };
-                if op == "batch" {
+                if let Some(reason) = route_reason {
+                    route::graph_result(&graph, q, reason)?
+                } else if op == "batch" {
                     batch::run(&graph, q, &status, refresh_us)?
                 } else if op == "dependency" {
                     graph.dependency(q)?
@@ -231,6 +242,14 @@ impl Ledger {
         }
         if q["verify_lsp"] == true && matches!(op, "callers" | "callees" | "impact") {
             graph::verify_call(&self.home, &root, &modules, q, &mut result);
+        }
+        if op == "route" && q["verify_lsp"] == true {
+            let sites = if q["task"] == "impact" {
+                &mut result
+            } else {
+                &mut result["calls"]
+            };
+            graph::verify_call(&self.home, &root, &modules, q, sites);
         }
         Ok(result)
     }
