@@ -37,4 +37,11 @@ For a call to `store(7)` after `import { save as store } from './orders'`, the i
 
 `--limit` accepts 1–500, default 40, independently for definitions, graph sites including callbacks, other references and coverage gaps. Reference classification looks at up to 4,096 rows per fact kind and checks up to 128 files with up to 64 imports, aliases and re-exports each. Check `truncated`, `incomplete`, `partial_extraction`, `coverage_truncated` and `skipped` before inferring absence.
 
+For example, an [agent result](cli.md#agent-format) with `2/2`, `partial 30` and `coverage_truncated` shows both ranked sites and reports the first 30 extraction gaps. More gaps exist, so the index may have missed uses. Inspect the same page in JSON before deciding which files to check.
+
+```sh
+astlynx find "$root" save --task rename --format agent --limit 30 --budget 1024
+astlynx find "$root" save --task rename --json --limit 30
+```
+
 Use [output bounds](token-budget.md) with `--max-tokens` or `--budget` (MCP `max_tokens` or `budget`). Check `summary.budget_truncated` and `summary.omitted` for display cuts. A tight cap may leave only a warning. Increase the bound to see more evidence.

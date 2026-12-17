@@ -260,6 +260,9 @@ pub(super) fn preview(
         );
         answer["definition"] =
             json!({"path":request["file"], "line":request["line"], "column":request["column"]});
+    } else if request["format"] == "agent" {
+        answer["position"] =
+            json!({"path":request["file"], "line":request["line"], "column":request["column"]});
     }
     let hashes = indexed_hashes(&tx, root, &rename, request.get("name").is_some())?;
     // The advisory walk needs no database lock. Apply rechecks the generation.
@@ -267,6 +270,8 @@ pub(super) fn preview(
     report(root, home, modules, status, &rename, new, answer);
     answer["review"] = review::describe(root, modules, &rename, answer);
     let plan = json!({"root":root,"generation":generation,"new":new,"edit":answer["result"],"hashes":hashes});
+    // The local client validates the full edit against the saved plan before
+    // rendering a compact preview. Only the renderer may omit the raw edit.
     answer["token"] = json!(save_plan(home, &plan)?);
     Ok(())
 }
@@ -383,6 +388,15 @@ pub(super) fn apply(
         json!({"changed":docs.keys().collect::<Vec<_>>(), "verification":verify(root, &rename)});
     answer["verification"]["plan_id"] = json!(hash(token.as_bytes()));
     report(root, home, modules, status, &rename, new, &mut answer);
+    if q["format"] == "agent" {
+        for (path, doc) in docs {
+            let file = path.strip_prefix(root).unwrap().to_str().unwrap();
+            let sites: Vec<_> = review::coordinates(doc)
+                .map(|(line, column)| format!("{line}:{column}"))
+                .collect();
+            answer["review"]["locations"][file] = json!(sites);
+        }
+    }
     Ok(answer)
 }
 

@@ -48,7 +48,7 @@ The daemon checks regular project files against the indexed content digest, incl
 
 Each query reads at most 64 distinct files once each for context, up to 2 MiB per file and 8 MiB total. A window allows 4 KiB of source text. Successful JSON window values together use at most 64 KiB, excluding field names and unavailable markers. These limits apply before client-side effects filtering and ranking. A window that exceeds a limit gets an unavailable marker.
 
-Use `--budget` or MCP `budget` for a cap on the entire result (1,024–1,048,576 UTF-8 bytes including the CLI newline, excluding JSON-RPC framing). Item pages that exceed the cap drop skipped paths and then whole rows from the end. They report `budget_truncated`, `omitted` and `skipped_omitted` separately from traversal `truncated`. Effects use the existing [compact report counters](cli.md).
+Use `--budget` or MCP `budget` for a cap on the entire result (1,024–1,048,576 UTF-8 bytes including the CLI newline, excluding JSON-RPC framing). In the [agent format](cli.md#agent-format), skipped paths always appear as a count, so there is no separate `skipped_omitted` counter. Other item pages that exceed the cap drop skipped paths and then whole rows from the end. They report `budget_truncated`, `omitted` and `skipped_omitted` separately from traversal `truncated`. Effects use the existing [compact report counters](cli.md).
 
 ## Reproduce the client read comparison
 
