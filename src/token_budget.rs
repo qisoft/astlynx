@@ -95,7 +95,17 @@ fn item_text(v: &Value) -> String {
         v["truncated"]
     );
     for r in rows(&v["items"]) {
-        let field = |key: &str| r[key].as_str().unwrap_or("");
+        let field = |key: &str| {
+            let mut out = String::new();
+            for c in r[key].as_str().unwrap_or("").chars() {
+                if c.is_control() && c != '\t' {
+                    write!(out, "{}", c.escape_default()).unwrap();
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        };
         write!(
             out,
             "\n#{} {}:{}:{} ",
@@ -126,6 +136,9 @@ fn item_text(v: &Value) -> String {
         if let Some(n) = s.get(key).filter(|n| **n != 0) {
             write!(out, "\n{key} {n}").unwrap();
         }
+    }
+    for path in rows(&v["skipped"]) {
+        write!(out, "\n  skipped {path}").unwrap();
     }
     if v["coverage_truncated"] == true {
         out.push_str("\nCoverage truncated");

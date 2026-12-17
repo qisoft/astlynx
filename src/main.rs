@@ -258,9 +258,9 @@ fn main() -> Result<()> {
     }
     if matches!(op.as_str(), "" | "--help" | "help" | "-h") {
         println!("astlynx --version\nastlynx OP ROOT [NAME] [--json] [--limit N] [--watch]\nastlynx batch ROOT JSON_ARRAY|- [--watch]\nastlynx diff|review ROOT [--base REF]\nastlynx impact|effects|tests ROOT --changed [--base REF]\nastlynx path ROOT SOURCE (TARGET | --to-effect KIND) [--from FILE]\nastlynx explain ROOT SYMBOL [--from FILE]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nastlynx model list | check SOURCE | install SOURCE | remove ID\nService: serve | stop | mcp");
-        println!("{}", token_budget::HELP);
         println!("{}", output::HELP);
         println!("astlynx callers|callees|impact ROOT NAME [--from FILE] [--verify-lsp]");
+        println!("{}", token_budget::HELP);
         return Ok(());
     }
     let dir = home()?;
@@ -294,9 +294,6 @@ fn main() -> Result<()> {
     let mut values = vec![];
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--max-tokens" => {
-                q["max_tokens"] = json!(args.next().context("--max-tokens")?.parse::<u64>()?)
-            }
             "--base" => q["base"] = json!(args.next().context("base revision")?),
             "--changed" => q["changed"] = json!(true),
             "--json" => as_json = true,
@@ -311,6 +308,9 @@ fn main() -> Result<()> {
             }
             "--require" => q["require"] = json!(true),
             "--limit" => q["limit"] = json!(args.next().context("limit")?.parse::<u64>()?),
+            "--max-tokens" => {
+                q["max_tokens"] = json!(args.next().context("--max-tokens")?.parse::<u64>()?)
+            }
             "--provider" => q["provider"] = json!(args.next().context("command")?),
             "--verify-lsp" => q["verify_lsp"] = json!(true),
             "--summary" | "--exclude-tests" => q[a[2..].replace('-', "_")] = json!(true),

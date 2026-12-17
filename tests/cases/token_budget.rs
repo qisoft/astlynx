@@ -178,3 +178,16 @@ fn mcp_checks_bounds_formats_and_protects_controls() {
     drop(input);
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn budget_distinguishes_display_from_graph_limits_and_keeps_warnings() {
+    let s = Sandbox::new();
+    s.write("app.ts", "function run(){}\nfunction useIt(){ run() }");
+    fs::write(s.root.join("skipped.ts"), [255]).unwrap();
+    let text = report(&s, "callers", &["run", "--max-tokens", "4096"]);
+    assert!(text.contains("skipped.ts"), "{text}");
+    let page = s.query_with(&s.root, "callers", "run", &["--max-tokens", "320"]);
+    assert_eq!(page["truncated"], false, "{page}");
+    assert_eq!(page["summary"]["truncated_by"], "max_tokens", "{page}");
+    assert_eq!(page["summary"]["skipped"], 1);
+}
