@@ -24,6 +24,7 @@ while True:
     if msg['method'] == 'initialize':
         result = {'capabilities': {'renameProvider': {'prepareProvider': True}}}
     elif msg['method'] == 'textDocument/prepareRename':
+        assert msg['params']['position'] == {'line':0, 'character':12}
         result = {'defaultBehavior': True}
     elif msg['method'] == 'textDocument/rename':
         def edit(col):
@@ -32,6 +33,8 @@ while True:
                     'newText': msg['params']['newName']}
         result = {'documentChanges': [{'textDocument': msg['params']['textDocument'],
                                        'edits': [edit(18), edit(12)]}]}
+        if msg['params']['newName'] == 'omitDefinition':
+            result['documentChanges'][0]['edits'] = [edit(18)]
         extra = pathlib.Path('extra.ts')
         if extra.exists():
             result = {'changes': {msg['params']['textDocument']['uri']: [edit(18), edit(12)],
@@ -75,6 +78,37 @@ impl Fixture {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_astlynx"));
         cmd.env("ASTLYNX_HOME", &self.home);
         cmd
+    }
+    fn rename(&self, args: &[&str]) -> Output {
+        self.cmd()
+            .arg("rename")
+            .arg(&self.root)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+    fn mcp(&self, mut args: Value, error: bool) -> Value {
+        args["root"] = json!(self.root);
+        let mut child = self
+            .cmd()
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"astlynx","arguments":args
+        }});
+        writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
+        let reply: Value =
+            serde_json::from_slice(&child.wait_with_output().unwrap().stdout).unwrap();
+        assert_eq!(reply["result"]["isError"], error, "{reply}");
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        if error || args["format"] == "text" {
+            json!(text)
+        } else {
+            serde_json::from_str(text).unwrap()
+        }
     }
     fn preview(&self) -> Value {
         let out = self
@@ -139,21 +173,7 @@ fn cli_and_mcp_keep_lexical_hits_out_of_the_plan() {
     let plan: Value = serde_json::from_slice(&fs::read(f.home.join(token)).unwrap()).unwrap();
     assert_eq!(plan["edit"], preview["result"]);
     assert!(plan.get("residuals").is_none());
-    let mut child = f
-        .cmd()
-        .arg("mcp")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
-        "name":"astlynx","arguments":{"root":f.root,"op":"rename","file":"a.ts",
-            "line":1,"column":13,"new_name":"updated","provider":"python3"}
-    }});
-    writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
-    let reply: Value = serde_json::from_slice(&child.wait_with_output().unwrap().stdout).unwrap();
-    let mcp: Value =
-        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let mcp = f.mcp(json!({"op":"rename","file":"a.ts","line":1,"column":13,"new_name":"updated","provider":"python3"}), false);
     assert_eq!(mcp["residuals"], *report);
     assert_eq!(mcp["token"], token);
     assert_eq!(fs::read_to_string(f.root.join("a.ts")).unwrap(), SOURCE);
@@ -248,4 +268,206 @@ fn tracked_edit_document_is_scanned_even_if_ignored() {
     assert_eq!(residuals["scanned"], 1);
     assert_eq!(residuals["hits"][3]["context"], "dynamic_access");
     assert_eq!(residuals["hits"][3]["path"], "a.ts");
+}
+
+fn success(out: Output) -> Value {
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn scoped_symbol_preview_and_cli_apply_verify_live_contents() {
+    let f = Fixture::new();
+    fs::write(f.root.join("extra.ts"), "old();").unwrap();
+    fs::write(f.root.join("other.ts"), "const old = 1;").unwrap();
+    let args = [
+        "old",
+        "updated",
+        "--preview",
+        "--from",
+        "a.ts",
+        "--provider",
+        "python3",
+        "--json",
+    ];
+    let v = success(f.rename(&args));
+    assert_eq!(v["definition"], json!({"path":"a.ts","line":1,"column":13}));
+    assert_eq!(
+        v["summary"],
+        json!({"old_name":"old","new_name":"updated","edits":3,
+        "files":[{"path":"a.ts","edits":2},{"path":"extra.ts","edits":1}]})
+    );
+    assert_eq!(
+        v["review"]["categories"],
+        json!({"declarations":1,"imports":0,"calls":1,"other":1})
+    );
+    assert_eq!(v["review"]["locations"]["a.ts"], json!(["1:13", "1:19"]));
+    assert_eq!(v["review"]["residual_counts"]["comment"], 1);
+    assert_eq!(v["token"], f.preview()["token"]);
+    let token = v["token"].as_str().unwrap();
+    let text = String::from_utf8(f.rename(&args[..args.len() - 1]).stdout).unwrap();
+    for piece in [
+        "old → updated",
+        "extra.ts",
+        "1:13 1:19",
+        "unresolved references unknown",
+        "Warning",
+        "comment",
+        token,
+    ] {
+        assert!(text.contains(piece), "{text}");
+    }
+    assert_eq!(fs::read_to_string(f.root.join("a.ts")).unwrap(), SOURCE);
+    fs::write(f.root.join("notes.md"), "old").unwrap();
+    let applied = success(f.rename(&["--apply", token, "--json"]));
+    assert_eq!(applied["verification"]["matches_plan"], true);
+    assert_eq!(applied["summary"], v["summary"]);
+    assert_eq!(applied["residuals"]["hits"][0]["column"], 35);
+    assert_eq!(applied["residuals"]["hits"][3]["path"], "notes.md");
+    assert_eq!(applied["residuals"]["hits"][4]["path"], "other.ts");
+    assert_eq!(applied["residuals"]["applied"], false);
+    assert_eq!(
+        fs::read_to_string(f.root.join("extra.ts")).unwrap(),
+        "updated();"
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("other.ts")).unwrap(),
+        "const old = 1;"
+    );
+    assert_eq!(fs::read_to_string(f.root.join("notes.md")).unwrap(), "old");
+    assert!(!f.rename(&["--apply", token]).status.success());
+}
+
+#[test]
+fn mcp_symbol_preview_and_apply_require_separate_approval() {
+    let f = Fixture::new();
+    let mut request = json!({"op":"rename","name":"old","new_name":"updated","preview":true,"provider":"python3"});
+    let preview = f.mcp(request.clone(), false);
+    let token = &preview["token"];
+    assert_eq!(preview["definition"]["column"], 13);
+    request["format"] = json!("text");
+    assert!(f
+        .mcp(request.clone(), false)
+        .as_str()
+        .unwrap()
+        .contains(token.as_str().unwrap()));
+    request["line"] = json!(1);
+    f.mcp(request, true);
+    f.mcp(json!({"op":"rename","token":token}), true);
+    f.mcp(json!({"op":"apply","token":token,"new_name":"other"}), true);
+    assert_eq!(fs::read_to_string(f.root.join("a.ts")).unwrap(), SOURCE);
+    let applied = f.mcp(json!({"op":"apply","token":token}), false);
+    assert_eq!(applied["verification"]["matches_plan"], true);
+    assert_eq!(applied["residuals"]["hits"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        fs::read_to_string(f.root.join("a.ts")).unwrap(),
+        SOURCE.replacen("old", "updated", 2)
+    );
+}
+
+#[test]
+fn rejects_missing_ambiguous_misdirected_and_stale_renames() {
+    let f = Fixture::new();
+    let fail = |args: &[&str], message: &str| {
+        let out = f.rename(args);
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(message), "{err}");
+    };
+    fail(&["missing", "new", "--preview"], "no indexed definition");
+    fail(
+        &[
+            "old",
+            "omitDefinition",
+            "--preview",
+            "--provider",
+            "python3",
+        ],
+        "selected definition",
+    );
+    let unavailable =
+        success(f.rename(&["old", "new", "--preview", "--provider", "missing", "--json"]));
+    assert!(unavailable.get("token").is_none() && unavailable["unavailable"].is_array());
+    let preview = success(f.rename(&["old", "updated", "--preview", "--json"]));
+    let token = preview["token"].as_str().unwrap();
+    fail(&["--apply", token, "--preview"], "expected rename");
+    fail(&["old", "other", "--apply", token], "expected rename");
+    fail(&["--apply", "../other"], "invalid token");
+    let wrong = f.home.join("another-root");
+    fs::create_dir(&wrong).unwrap();
+    let out = f
+        .cmd()
+        .arg("rename")
+        .arg(wrong)
+        .args(["--apply", token])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("wrong root"));
+    let plan = f.home.join(token);
+    let bytes = fs::read(&plan).unwrap();
+    fs::write(&plan, b"{}").unwrap();
+    fail(&["--apply", token], "invalid plan");
+    fs::write(&plan, bytes).unwrap();
+    fs::write(
+        f.root.join("b.ts"),
+        "const old = 1; function nested(){const old = 2;}",
+    )
+    .unwrap();
+    fail(
+        &["old", "updated", "--preview", "--limit", "1"],
+        "ambiguous definition",
+    );
+    fail(
+        &["old", "updated", "--preview", "--from", "b.ts"],
+        "ambiguous definition",
+    );
+    fail(&["--apply", token], "stale preview");
+    fs::write(f.root.join("extra.ts"), "older();").unwrap();
+    fail(
+        &[
+            "old",
+            "updated",
+            "--preview",
+            "--from",
+            "a.ts",
+            "--provider",
+            "python3",
+        ],
+        "partial identifier",
+    );
+    assert_eq!(fs::read_to_string(f.root.join("a.ts")).unwrap(), SOURCE);
+}
+
+#[test]
+fn post_write_mismatch_fails_cli_and_mcp() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixListener;
+    let f = Fixture::new();
+    let socket = UnixListener::bind(f.home.join("sock")).unwrap();
+    let responder = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = socket.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["op"], "apply");
+            writeln!(
+                stream,
+                "{}",
+                json!({"ok":{"verification":{"matches_plan":false,"failed":[{"path":"bad.ts"}]}}})
+            )
+            .unwrap();
+        }
+    });
+    let token = "a".repeat(64);
+    let response = f.rename(&["--apply", &token, "--json"]);
+    assert!(!response.status.success());
+    assert!(String::from_utf8_lossy(&response.stderr).contains("bad.ts"));
+    let err = f.mcp(json!({"op":"apply","token":token}), true);
+    assert!(err.as_str().unwrap().contains("bad.ts"));
+    responder.join().unwrap();
 }

@@ -1,4 +1,4 @@
-//! Advisory only. All positions refer to the unmodified preview source.
+//! Advisory only. Preview uses validated snapshots. Verification reads the current checkout.
 use super::{identifier, Rename};
 use crate::{index::IGNORED, languages, *};
 use std::io::Read;
@@ -31,7 +31,7 @@ fn excluded(name: &str) -> bool {
         })
 }
 
-fn read(path: &Path, remaining: usize) -> Result<Vec<u8>> {
+pub(super) fn read(path: &Path, max_file: usize, remaining: usize) -> Result<Vec<u8>> {
     ensure!(path.canonicalize()? == path, "unsafe path");
     let file = fs::OpenOptions::new()
         .read(true)
@@ -39,11 +39,11 @@ fn read(path: &Path, remaining: usize) -> Result<Vec<u8>> {
         .open(path)?;
     let meta = file.metadata()?;
     ensure!(
-        meta.is_file() && meta.nlink() == 1 && meta.len() <= MAX_FILE as u64,
+        meta.is_file() && meta.nlink() == 1 && meta.len() <= max_file as u64,
         "unsafe or large file"
     );
     let mut source = Vec::new();
-    file.take(remaining.min(MAX_FILE) as u64 + 1)
+    file.take(remaining.min(max_file) as u64 + 1)
         .read_to_end(&mut source)?;
     Ok(source)
 }
@@ -123,6 +123,7 @@ pub(super) fn scan(
     home: &Path,
     modules: &[languages::Language],
     rename: &Rename,
+    applied: bool,
 ) -> Value {
     let home = home.canonicalize().unwrap_or_else(|_| home.to_owned());
     let data_dir = home.clone();
@@ -139,7 +140,7 @@ pub(super) fn scan(
     let mut hits = vec![];
     let (mut scanned, mut skipped, mut bytes) = (0, 0, 0);
     let mut limit = None;
-    // Scan validated snapshots first. Git may track a document that a
+    // Scan edited paths first. Git may track a document that a
     // later ignore rule hides from the advisory walk.
     enum Candidate<'a> {
         Edited(&'a Path),
@@ -196,10 +197,10 @@ pub(super) fn scan(
             continue;
         }
         let owned;
-        let (source, ranges) = if let Some(doc) = rename.documents.get(path) {
+        let (source, ranges) = if let Some(doc) = rename.documents.get(path).filter(|_| !applied) {
             (doc.before.as_bytes(), doc.ranges.as_slice())
         } else {
-            let Ok(s) = read(path, MAX_BYTES - bytes) else {
+            let Ok(s) = read(path, MAX_FILE, MAX_BYTES - bytes) else {
                 skipped += 1;
                 continue;
             };
@@ -231,7 +232,7 @@ pub(super) fn scan(
         "identifier_truncated": rename.original.chars().nth(128).is_some(),
         "ambiguous": true, "applied": false,
         "basis": "Lexical candidates in visible source, .md and .txt files. Review manually.",
-        "coordinates": "before edits, 1-based line and UTF-16 column",
+        "coordinates": if applied { "after edits, 1-based line and UTF-16 column" } else { "before edits, 1-based line and UTF-16 column" },
         "hits": hits, "scanned": scanned, "skipped": skipped,
         "truncated": limit.is_some(), "limit": limit
     })

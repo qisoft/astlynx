@@ -275,14 +275,16 @@ astlynx doctor "$root"
 astlynx lsp "$root" orders.ts 2 21 definition
 astlynx lsp "$root" orders.ts 1 11 references
 astlynx lsp "$root" orders.ts 1 1 diagnostics
+astlynx rename "$root" persist store --preview --from orders.ts --json
+# Alternatively, start from a known position.
 astlynx rename "$root" orders.ts 1 11 store --json
 # Review the complete WorkspaceEdit before choosing to write.
-# astlynx apply "$root" TOKEN_FROM_PREVIEW
+# astlynx rename "$root" --apply TOKEN_FROM_PREVIEW
 ```
 
 Inputs use 1-based line and UTF-16 column. Raw LSP ranges are zero-based UTF-16. Methods include definition, references, implementation, typeDefinition, hover, documentSymbol and diagnostics. Pass `--provider COMMAND` to select a configured provider. Server availability and capabilities vary. A structured `unavailable` response is distinct from an empty result.
 
-Rename checks prepareRename when advertised, limits edits to ordinary indexed files and checks hashes again at apply time. Use a recoverable working tree. Each replacement is atomic per file. A crash or competing writer can leave a partial multi-file change. Review diffs and run project checks. No parser-based write fallback is provided.
+See [reviewing a rename](rename.md) for unique definition lookup, grouped previews and automatic verification. The existing `apply ROOT TOKEN` command accepts the same token. Rename checks prepareRename when advertised, limits edits to ordinary indexed files and checks hashes again at apply time. Use a recoverable working tree. Each replacement is atomic per file. A crash or competing writer can leave a partial multi-file change. Review diffs and run project checks. No parser-based write fallback is provided.
 
 ## MCP
 
@@ -306,4 +308,4 @@ In T3 Code, add the same stdio command and argument through its MCP server manag
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"astlynx","arguments":{"op":"effects","root":"/absolute/path/to/checkout","name":"handle"}}}
 ```
 
-Use an absolute root in every tool call. For LSP add `file`, `line`, `column`, `method` and optionally `provider`. For rename use `new_name`. Only `apply` with the returned `token` writes source. A preview token is a freshness check, not an authorization boundary. Give filesystem access only to trusted clients.
+Use an absolute root in every tool call. For LSP add `file`, `line`, `column`, `method` and optionally `provider`. For a rename preview use `new_name` with either `name` and optional declaration `file`, or `file`, `line` and `column`. Only `apply` with the returned `token` writes source. A preview token is a freshness check, not an authorization boundary. Give filesystem access only to trusted clients.
