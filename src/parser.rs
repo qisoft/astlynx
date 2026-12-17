@@ -1,3 +1,4 @@
+mod receiver;
 use crate::languages::{Language as Dialect, Syntax};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
@@ -211,6 +212,7 @@ pub(crate) fn extract(root: Node, s: &str, m: &Dialect, scope: &str) -> Result<V
         syntax: &m.package.syntax,
         meta: &m.package.meta,
         captures,
+        classes: receiver::Classes::default(),
         out: &mut out,
         owners: analyzer.map(|_| &mut owners),
     };
@@ -226,6 +228,7 @@ struct Visitor<'a> {
     syntax: &'a Syntax,
     meta: &'a crate::languages::Manifest,
     captures: Captures,
+    classes: receiver::Classes,
     out: &'a mut Vec<Fact>,
     owners: Option<&'a mut Vec<(std::ops::Range<usize>, String)>>,
 }
@@ -293,6 +296,11 @@ impl Visitor<'_> {
                 .or_else(|| field("type"));
             let expr = f.map_or("?", |v| raw(v, s));
             add("calls", last(expr), f.unwrap_or(n), expr);
+            if self.meta.family == "ecmascript" && expr.starts_with("this") {
+                if let Some(target) = self.classes.target(n, s) {
+                    add("this_target", last(expr), f.unwrap_or(n), target);
+                }
+            }
         }
         if m.references.iter().any(|v| v == k)
             && !self.captures.definitions.contains(&n.id())

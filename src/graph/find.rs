@@ -209,7 +209,7 @@ impl Graph<'_> {
         }
         let mut result = json!({"items":items, "warnings":warnings, "truncated":truncated,
             "evidence":"inferred", "basis":"Syntax candidates. Bindings and dynamic uses may be incomplete."});
-        context::attach(self.c, self.root, &mut result, 0)?;
+        context::attach(self, &mut result, context::Mode::Radius(0))?;
         let items = result["items"].as_array_mut().unwrap();
         items.iter_mut().for_each(annotate_snippet);
         items.sort_by_key(|row| match strv(row, "kind") {

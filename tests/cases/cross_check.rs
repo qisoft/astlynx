@@ -17,10 +17,12 @@ fn same_line_receivers_aliases_and_transitive_edges() {
         &[
             "save",
             "--cross-check",
+            "--depth",
+            "2",
             "--format",
             "agent",
             "--context",
-            "0",
+            "auto",
             "--max-tokens",
             "2048",
         ],
@@ -28,7 +30,8 @@ fn same_line_receivers_aliases_and_transitive_edges() {
     assert!(
         agent.contains("Cross-check")
             && agent.contains("completeness unknown")
-            && agent.contains("[exact]"),
+            && agent.contains("[exact]")
+            && agent.contains("depth=2 parent="),
         "{agent}"
     );
     let plain = s.get("impact", "save");

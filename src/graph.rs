@@ -26,8 +26,19 @@ impl Graph<'_> {
         scope: Option<(&str, &str)>,
         limit: usize,
     ) -> Result<Vec<Value>> {
+        self.rows_in(kind, name, scope, None, limit)
+    }
+
+    fn rows_in(
+        &self,
+        kind: &str,
+        name: &str,
+        scope: Option<(&str, &str)>,
+        directory: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Value>> {
         let mut rows = Vec::new();
-        self.visit_rows(kind, name, scope, Some(limit), |row| {
+        self.visit_rows(kind, name, scope, directory, Some(limit), |row| {
             rows.push(row);
             Ok(true)
         })?;
@@ -41,6 +52,7 @@ impl Graph<'_> {
         kind: &str,
         name: &str,
         scope: Option<(&str, &str)>,
+        directory: Option<&str>,
         limit: Option<usize>,
         mut visit: impl FnMut(Value) -> Result<bool>,
     ) -> Result<()> {
@@ -50,7 +62,9 @@ impl Graph<'_> {
         } else {
             sql.push_str(" AND ?3=''")
         }
-        if scope.is_some_and(|(_, owner)| owner.is_empty()) {
+        if directory.is_some() {
+            sql.push_str(" AND instr(path,?4)=1 AND ?5=''")
+        } else if scope.is_some_and(|(_, owner)| owner.is_empty()) {
             sql.push_str(" AND path=?4 AND ?5=''")
         } else if scope.is_some() {
             sql.push_str(" AND path=?4 AND owner=?5 AND kind!='references'")
@@ -59,6 +73,7 @@ impl Graph<'_> {
         }
         sql.push_str(" ORDER BY path,line,col LIMIT ?6");
         let (path, owner) = scope.unwrap_or_default();
+        let path = directory.unwrap_or(path);
         let mut start = std::time::Instant::now();
         let limit = limit.map_or(-1, |n| n as i64);
         let mut stmt = self.c.prepare_cached(&sql)?;
@@ -192,7 +207,7 @@ impl Graph<'_> {
                 )?;
             }
             "callers" | "impact" | "callees" => {
-                return edges::Edges::new(self).query(op, name, file.as_deref(), limit);
+                return edges::Edges::new(self).query(q, file.as_deref(), limit);
             }
             "path" | "explain" => return self.trace(q, file, limit),
             "effects" | "purity" | "determinism" | "idempotence" | "transactions"

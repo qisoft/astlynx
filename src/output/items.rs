@@ -19,6 +19,17 @@ pub(crate) fn write_context(out: &mut String, row: &Value) {
     let Some(context) = row.get("context") else {
         return;
     };
+    if let Some(import) = context.get("import") {
+        write_window(out, import);
+    }
+    write_window(out, context);
+}
+
+fn write_window(out: &mut String, context: &Value) {
+    if let Some(start) = context["shared"].as_u64() {
+        writeln!(out, "  see window at line {start}").unwrap();
+        return;
+    }
     if let Some(reason) = context["unavailable"].as_str() {
         writeln!(out, "  context unavailable ({reason})").unwrap();
         return;
@@ -32,12 +43,23 @@ pub(crate) fn write_context(out: &mut String, row: &Value) {
     }
 }
 
+pub(crate) fn impact_label(row: &Value, rank: usize) -> String {
+    let Some(depth) = row.get("depth") else {
+        return String::new();
+    };
+    let parent = row["parent"]
+        .as_u64()
+        .map_or_else(|| "root".to_owned(), |id| format!("#{id}"));
+    format!("#{rank} depth={depth} parent={parent} ")
+}
+
 fn serialize(v: &Value, text: bool) -> String {
     if !text {
         return v.to_string();
     }
     let mut out = format!("{} · {}\n", field(v, "evidence"), field(v, "basis"));
-    for row in rows(&v["items"]) {
+    for (index, row) in rows(&v["items"]).iter().enumerate() {
+        out.push_str(&impact_label(row, index + 1));
         if let Some(reason) = row["match"].as_str() {
             write!(out, "[{reason}] ").unwrap();
         }

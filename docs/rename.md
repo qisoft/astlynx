@@ -4,13 +4,33 @@ Run a preview in a trusted, recoverable checkout with a [configured language ser
 
 ```sh
 root="$(git rev-parse --show-toplevel)"
-astlynx rename "$root" orders.ts 1 11 store --json
+astlynx rename "$root" persist store --preview --from orders.ts
+astlynx rename "$root" persist store --preview --from orders.ts --json
 ```
 
-The [MCP tool](cli.md#mcp) accepts the same request with `op` set to `rename`, the absolute `root`, `file`, one-based `line` and UTF-16 `column`, and `new_name`. Both interfaces return the following fields on success.
+Choose one preview format. The text preview lists every replacement grouped by file, with 1-based line and UTF-16 column. Each replacement covers the exact old identifier and uses the same new name. Review these sites and warnings before approving that token. Start with JSON if you need the raw WorkspaceEdit. A new preview may produce a different plan.
+
+The `review` object records pre-edit locations, edit category hints, and counts of collected residuals. The selected definition counts as a declaration. Import and call hints depend on available syntax, and other sites are grouped as other. Unresolved reference counts remain unknown (null). Text shows up to ten residual examples.
+
+Symbol lookup requires one exact indexed definition. Omit `--from` when the name is unique across the checkout. The file selects a declaration and still allows edits in other files. If lookup fails or finds several definitions in one file, choose a position explicitly with `astlynx rename "$root" orders.ts 1 11 store --json`. Positions use one-based lines and UTF-16 columns. Both forms ask the same language server for edits. A symbol preview also checks that the edits include the selected definition.
+
+The [MCP tool](cli.md#mcp) takes these arguments for the two separate calls. Send the second call only after review. Use `"format":"text"` for a compact response. JSON is the default.
+
+```json
+{"op":"rename","root":"/absolute/project","name":"save","new_name":"store","file":"orders.ts","preview":true}
+```
+
+```json
+{"op":"apply","root":"/absolute/project","token":"TOKEN_FROM_PREVIEW"}
+```
+
+For a positional MCP preview, replace `name` and `preview` with `line` and `column` and supply `file`. Successful JSON previews include the following fields.
 
 | Field | What to review |
 | --- | --- |
+| `definition` | The resolved declaration path, line and UTF-16 column for a symbol preview. |
+| `summary` | Original and new names, total edits and counts grouped by relative file path. |
+| `warnings` | Limits on semantic coverage and any skipped files or scan limits. |
 | `result` | The complete language server WorkspaceEdit. Its ranges use zero-based lines and UTF-16 columns. These are the only proposed replacements. |
 | `residuals.hits` | Other occurrences of the original identifier. Each has a relative path, one-based line and UTF-16 column **before** the edits, and a context hint. |
 | `token` | The local plan identifier for the validated WorkspaceEdit. Keep it until review is complete. |
@@ -28,6 +48,12 @@ The advisory scan checks validated edit documents first, including tracked sourc
 
 ## Applying the approved edits
 
-After reviewing the full edit, run `astlynx apply "$root" TOKEN_FROM_PREVIEW` or use MCP with `op` set to `apply`, the same `root` and the returned `token`. Residuals never enter the stored plan and are never applied. If the language server is unavailable there is no lexical fallback for writing files.
+After reviewing the full edit, run `astlynx rename "$root" --apply TOKEN_FROM_PREVIEW` (equivalently `astlynx apply "$root" TOKEN_FROM_PREVIEW`) or use MCP with `op` set to `apply`, the same `root` and the returned `token`. Residuals never enter the stored plan and are never applied. If the language server is unavailable there is no lexical fallback for writing files.
 
 Apply rechecks the indexed generation and affected file hashes. Changes to unindexed text such as Markdown may change the advisory report without invalidating the token. Rerun preview after manual changes. Avoid concurrent writers and inspect the resulting diff. Replacement is atomic per file, with [no multi-file rollback](architecture.md).
+
+## Checking the result
+
+Apply consumes the token, re-reads each changed file and compares its bytes with the expected result. The JSON response retains `changed` and adds `verification.matches_plan`, `verification.failed`, `summary`, `warnings` and a fresh `residuals` scan. Use `--json` with the CLI alias for these details. On a verification mismatch the CLI exits unsuccessfully with the report on stderr, and MCP sets `isError` with the report in the error message. Inspect the reported files before taking further action. Astlynx makes no repair attempt.
+
+The new scan uses **post-edit** coordinates and searches the current checkout without excluding any spans. For example, a comment after a longer replacement moves to a later column. `residuals.applied` stays false because these candidates remain untouched. A byte match confirms the approved replacements only. Review remaining matches and run the project's checks to catch missed references or name conflicts.

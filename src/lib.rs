@@ -20,6 +20,7 @@ mod packages;
 pub mod parser;
 mod path;
 mod rename;
+pub use rename::render as render_rename;
 pub mod route;
 mod scan;
 mod watch;
@@ -84,6 +85,14 @@ impl Ledger {
         if op == "batch" {
             batch::validate(q)?;
         }
+        ensure!(
+            q.get("scope").is_none() || (op == "impact" && q["changed"] != true),
+            "scope requires a symbol impact query"
+        );
+        ensure!(
+            op != "impact" || q["changed"] != true || q.get("depth").is_none(),
+            "impact depth requires a symbol query"
+        );
         let context = context::parse(q)?;
         let check = cross_check::requested(q)?;
         let watched = q["watch"] == true;
@@ -174,10 +183,19 @@ impl Ledger {
                 result
             }
             "status" | "index" | "verify" => status.clone(),
-            "apply" => rename::apply(&self.home, &root, &status["generation"], strv(q, "token"))?,
+            "apply" => return rename::apply(tx, &self.home, &root, &status, q, &modules),
             "rename" => {
+                let graph = graph::Graph {
+                    row_time: Default::default(),
+                    modules: &modules,
+                    paths,
+                    c: &tx,
+                    root: r,
+                    config: Value::Null,
+                };
+                let request = rename::resolve(&graph, q)?;
                 tx.commit()?;
-                let mut v = lsp::run(&self.home, &root, q, &modules)?;
+                let mut v = lsp::run(&self.home, &root, &request, &modules)?;
                 if v.get("result").is_some() {
                     let tx =
                         c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -186,15 +204,7 @@ impl Ledger {
                         fresh["generation"] == status["generation"],
                         "workspace changed during preview"
                     );
-                    rename::preview(
-                        tx,
-                        &self.home,
-                        &root,
-                        &status["generation"],
-                        strv(q, "new_name"),
-                        &modules,
-                        &mut v,
-                    )?;
+                    rename::preview(tx, &self.home, &root, &status, &request, &modules, &mut v)?;
                 }
                 return Ok(v);
             }
@@ -227,13 +237,13 @@ impl Ledger {
                     if check {
                         cross_check::attach(&graph, q, &status, &mut page, limit)?;
                     }
+                    if let Some(mode) = context {
+                        context::attach(&graph, &mut page, mode)?;
+                    }
                     page
                 }
             }
         };
-        if let Some(radius) = context {
-            context::attach(&tx, r, &mut result, radius)?;
-        }
         if status["refresh"] == "watch-hit" {
             // A delayed event can pair older facts with live resolver inputs.
             // Keep any new memos local to this request.
