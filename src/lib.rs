@@ -134,7 +134,7 @@ impl Ledger {
         if op == "lsp" {
             return lsp::run(&self.home, &root, q, &modules);
         }
-        let route_reason = if op == "route" {
+        let route_reason = if matches!(op, "route" | "find") {
             match route::plan(&root, &modules, q)? {
                 route::Plan::Lexical(answer) => return Ok(answer),
                 route::Plan::Graph(reason) => Some(reason),
@@ -248,7 +248,7 @@ impl Ledger {
         }
         if status["skipped"] != json!([]) {
             result["skipped"] = status["skipped"].clone();
-            if matches!(op, "path" | "explain") {
+            if matches!(op, "path" | "explain" | "find") {
                 result["incomplete"] = json!(true);
             }
         }

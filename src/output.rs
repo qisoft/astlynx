@@ -1,5 +1,6 @@
 //! Client-side views over a complete daemon response. Filters never alter the
 //! traversal, property assessments, or memoized evidence.
+mod find;
 use crate::token_budget;
 use anyhow::{ensure, Result};
 use serde::Deserialize;
@@ -134,7 +135,7 @@ impl View {
             || ["summary", "only", "exclude_tests", "confidence"]
                 .iter()
                 .any(|key| q.get(key).is_some());
-        if page {
+        if page || op == "find" {
             ensure!(
                 q["changed"] != true && !filters,
                 "item views do not support --changed or effect filters"
@@ -163,7 +164,8 @@ impl View {
             return Ok(None);
         }
         let options = Options::parse(q)?;
-        if !page && !text && options == Options::default() {
+        let text = text || (op == "find" && q["format"] == "text");
+        if op != "find" && !page && !text && options == Options::default() {
             return Ok(None);
         }
         if let Some(label) = &options.confidence {
@@ -199,6 +201,9 @@ impl View {
     pub fn render(&self, mut v: Value) -> String {
         let o = &self.options;
         if v.get("items").is_some() {
+            if self.op == "find" {
+                return find::render(v, self.text, o.max_tokens, o.budget);
+            }
             return match o.max_tokens {
                 Some(max) => token_budget::items(v, self.text, max, o.budget, o.expand),
                 None => items::render(v, self.text, o.budget),

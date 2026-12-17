@@ -219,6 +219,9 @@ impl Package {
         );
         let mut query = String::new();
         let mut h = blake3::Hasher::new();
+        if meta.family == "ecmascript" {
+            h.update(b"original-injection-spelling-v1");
+        }
         for (k, v) in &files {
             h.update(k.as_bytes());
             h.update(&[0]);
