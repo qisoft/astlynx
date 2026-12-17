@@ -13,6 +13,9 @@ fn edits(out: &mut String, v: &Value) -> Option<()> {
     let locations = v["review"]["locations"].as_object()?;
     let mut paths = BTreeSet::new();
     let mut total = 0;
+    let width = summary["old_name"].as_str()?.encode_utf16().count();
+    let def = &v["definition"];
+    let mut definition_seen = v.get("definition").is_none();
     for file in files {
         let path = file["path"].as_str()?;
         let sites = locations.get(path)?.as_array()?;
@@ -28,15 +31,22 @@ fn edits(out: &mut String, v: &Value) -> Option<()> {
         for site in sites {
             let (line, column) = site.as_str()?.split_once(':')?;
             let pos = (line.parse::<usize>().ok()?, column.parse::<usize>().ok()?);
-            if pos.0 == 0 || pos.1 == 0 || pos <= previous {
+            if pos.0 == 0
+                || pos.1 == 0
+                || pos <= previous
+                || (pos.0 == previous.0 && pos.1 - previous.1 < width)
+            {
                 return None;
             }
             write!(out, " {}:{}", pos.0, pos.1).unwrap();
+            definition_seen |=
+                def["path"] == path && def["line"] == pos.0 && def["column"] == pos.1;
             previous = pos;
         }
         total += sites.len();
     }
-    (total > 0 && summary["edits"] == total && locations.len() == files.len()).then_some(())
+    (definition_seen && total > 0 && summary["edits"] == total && locations.len() == files.len())
+        .then_some(())
 }
 
 pub(crate) fn render(v: &Value) -> String {
@@ -146,13 +156,20 @@ mod tests {
             "summary":{"old_name":"old","new_name":"next","edits":2,
                 "files":[{"path":"a.ts","edits":1},{"path":"b.ts","edits":1}]},
             "review":{"locations":{"a.ts":["1:2"],"b.ts":["2:4"]}},
+            "definition":{"path":"a.ts","line":1,"column":2},
             "warnings":["Review manually."],"skipped":["c.ts"],
             "residuals":{"hits":[],"skipped":0},"token":"SECRET",
             "result":{"changes":"RAW"}
         });
         let full = render(&v);
         assert!(full.contains("SECRET") && full.contains("c.ts") && !full.contains("RAW"));
+        let mut overlap = v.clone();
+        overlap["summary"]["edits"] = json!(3);
+        overlap["summary"]["files"][0]["edits"] = json!(2);
+        overlap["review"]["locations"]["a.ts"] = json!(["1:2", "1:3"]);
+        assert!(!render(&overlap).contains("SECRET"));
         for (pointer, value) in [
+            ("/definition/column", json!(5)),
             ("/review", Value::Null),
             ("/review/locations/b.ts", json!([])),
             ("/review/locations/a.ts/0", json!("1:0")),
