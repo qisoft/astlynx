@@ -17,6 +17,7 @@ fn callee(at: &Value) -> Option<&str> {
 // Positions in parser facts are 1-based UTF-8 byte coordinates. Use the
 // language's call kinds so parentheses in comments and strings are harmless.
 fn expression(
+    source: &str,
     tree: Option<&Tree>,
     calls: &[String],
     at: &Value,
@@ -37,6 +38,7 @@ fn expression(
             end.column += expr.len();
         }
     }
+    let clipped = callee(at).is_some_and(|s| s.chars().count() == crate::parser::DETAIL_LIMIT);
     let mut node = tree?.root_node().descendant_for_point_range(point, end)?;
     let mut fallback = None;
     loop {
@@ -46,7 +48,18 @@ fn expression(
             "import_statement" | "import_from_statement" | "use_declaration"
         ) || (!import && calls.iter().any(|k| k == kind))
         {
-            return Some(node.start_position().row..node.end_position().row + 1);
+            // The stored prefix can end inside an earlier call in a chain.
+            // Use the full callee from the verified source before accepting it.
+            let matches = !clipped
+                || node.child_by_field_name("function").is_none_or(|f| {
+                    let full = &source[f.byte_range()];
+                    full.starts_with(callee(at).unwrap())
+                        && full.rsplit(['.', ':', '?']).next().unwrap_or("").trim()
+                            == strv(at, "name")
+                });
+            if matches {
+                return Some(node.start_position().row..node.end_position().row + 1);
+            }
         }
         // A non-call reference can still be part of a multiline expression.
         if !import
@@ -95,7 +108,7 @@ pub(super) fn attach(
             continue;
         }
         let start = (at["line"].as_u64().unwrap_or(1) as usize).saturating_sub(1);
-        let mut span = expression(tree.as_ref(), calls, at, false)
+        let mut span = expression(source, tree.as_ref(), calls, at, false)
             .filter(|s| s.contains(&(line - 1)) && fits(lines, s.clone()))
             .unwrap_or(start..line);
         if !fits(lines, span.clone()) {
@@ -115,7 +128,7 @@ pub(super) fn attach(
         if let Some(alias) = aliases.iter().find(|a| a["name"].as_str() == local) {
             let n = alias["line"].as_u64().unwrap() as usize;
             if n > 0 && n <= lines.len() {
-                let import = expression(tree.as_ref(), calls, alias, true)
+                let import = expression(source, tree.as_ref(), calls, alias, true)
                     .filter(|s| fits(lines, s.clone()))
                     .unwrap_or(n - 1..n);
                 extra = Some(import);

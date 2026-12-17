@@ -507,3 +507,19 @@ fn auto_bounds_shared_and_import_windows_across_files() {
         "{bytes}"
     );
 }
+
+#[test]
+fn auto_finds_terminal_call_after_clipped_receiver() {
+    let s = Sandbox::new();
+    s.write(
+        "app.ts",
+        &format!(
+            "function run() {{ client('{}')\n.a()\n.b()\n.c()\n.save(\n  42\n); }}",
+            "x".repeat(340)
+        ),
+    );
+    let v = s.query_with(&s.root, "callers", "save", &["--context", "auto"]);
+    let lines = &v["items"][0]["context"]["lines"];
+    assert_eq!(lines[4], ".save(", "{v}");
+    assert_eq!(lines[5], "  42", "{v}");
+}
