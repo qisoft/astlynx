@@ -114,10 +114,14 @@ fn item_text(v: &Value) -> String {
     );
     for r in rows(&v["items"]) {
         let field = |key: &str| crate::output::items::escaped(r[key].as_str().unwrap_or(""));
+        let label = if r.get("depth").is_some() {
+            crate::output::items::impact_label(r, r["rank"].as_u64().unwrap() as usize)
+        } else {
+            format!("#{} ", r["rank"])
+        };
         write!(
             out,
-            "\n#{} {}:{}:{} ",
-            r["rank"],
+            "\n{label}{}:{}:{} ",
             field("path"),
             r["line"],
             r["column"]

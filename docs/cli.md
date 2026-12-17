@@ -188,13 +188,26 @@ Local JS/TS imports can resolve a runtime `.js` specifier to a TypeScript file. 
 astlynx callers "$root" execute --from src/lib.rs --limit 5
 astlynx callees "$root" execute --from src/lib.rs --json
 astlynx impact "$root" refresh --from src/index.rs --limit 15
+astlynx impact "$root" refresh --from src/index.rs --depth 2 --scope src/ --json
+```
+
+For symbol impact, `--depth N` stops traversal after 1–32 hops. Direct callers have depth 1. At depth 2 you also see callers of those callers. Omitting the flag keeps the usual traversal and page limits. The requested depth alone does not set `truncated`.
+
+Use `--scope DIR` to restrict caller sites at **every hop**, before the scan and result limits. A caller outside the directory cannot bridge to a caller inside it. The starting definition selected by `--from` can be outside the directory. Binding still considers declarations across the project. Supply an existing project-relative directory with optional trailing slash. Absolute paths, parent components and symlinks are rejected.
+
+Either flag adds `depth` and `parent` to impact rows. A direct site's parent is `null` (shown as `root` in text). Otherwise the parent is the one-based row number of the call site that led to this one, using the original page for `--expand`. Breadth-first traversal expands each caller declaration once, so multiple routes share the first shortest route. Omitting both flags preserves the original response shape. These options apply to symbol impact only and cannot be combined with `--changed`.
+
+MCP accepts the same options on the `astlynx` tool. For example, send the following arguments.
+
+```json
+{"op":"impact","root":"/absolute/path/to/checkout","name":"refresh","file":"src/index.rs","depth":2,"scope":"src/","limit":15}
 ```
 
 Each call site has a `match` label. Stronger syntax matches come first and include a `target` declaration with its path, owner and position. Only three labels drive transitive impact.
 
 - `import` follows a resolved local import.
 - `local` selects a unique same-file declaration for an unqualified call.
-- `receiver` matches a containing class, an explicit type, a Rust impl receiver or a module qualifier.
+- `receiver` matches a containing class, an explicit type, a Rust impl receiver or a module qualifier. JavaScript and TypeScript arrows inside a class method inherit its `this` binding. The call site retains the named callback as its owner. Ordinary nested functions have their own `this`.
 
 A bare call with one eligible declaration elsewhere in the language family is marked `unique`. Other spelling candidates use `name`. Both remain visible for direct searches and stop traversal. With no indexed definition and no file scope, spelling searches cover all families. Callees also show `unresolved-import` sites. Dynamic dispatch, shadowing and inferred variable types can leave calls ambiguous. The graph inspects up to 4,096 facts per lookup and 32,768 per query, setting `truncated` when a scan or daemon page limit cuts results short. For [token-limited output](token-budget.md), check `summary.budget_truncated` separately. A warning-only result reports `truncated_by` at the top level.
 

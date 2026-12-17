@@ -4,6 +4,37 @@ use std::{collections::HashMap, rc::Rc};
 
 const WINDOW: usize = 4096;
 
+fn directory(root: &str, value: &Value) -> Result<String> {
+    use std::path::Component;
+    let raw = value
+        .as_str()
+        .context("scope requires a relative directory")?;
+    let path = Path::new(raw);
+    ensure!(
+        !raw.is_empty()
+            && !raw.contains(['\\', ':'])
+            && path
+                .components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
+        "scope must be a relative directory without parent components"
+    );
+    let full = Path::new(root).join(path);
+    let canonical = full.canonicalize().context("invalid scope")?;
+    ensure!(
+        canonical == full && canonical.is_dir(),
+        "scope must be a project directory without symlinks"
+    );
+    let relative = canonical
+        .strip_prefix(root)?
+        .to_str()
+        .context("invalid scope")?;
+    Ok(if relative.is_empty() {
+        String::new()
+    } else {
+        format!("{relative}/")
+    })
+}
+
 fn follows(site: &Value) -> bool {
     matches!(strv(site, "match"), "import" | "local" | "receiver")
 }
@@ -28,7 +59,10 @@ impl Id {
 pub(crate) struct Edges<'g, 'db> {
     graph: &'g Graph<'db>,
     definitions: HashMap<String, Rc<Vec<Value>>>,
+    this_targets: HashMap<String, HashMap<Id, String>>,
     incomplete: BTreeSet<String>,
+    directory: Option<String>,
+    depth: Option<u64>,
     remaining: usize,
     truncated: bool,
 }
@@ -38,7 +72,10 @@ impl<'g, 'db> Edges<'g, 'db> {
         Self {
             graph,
             definitions: HashMap::new(),
+            this_targets: HashMap::new(),
             incomplete: BTreeSet::new(),
+            directory: None,
+            depth: None,
             remaining: 32_768,
             truncated: false,
         }
@@ -46,7 +83,13 @@ impl<'g, 'db> Edges<'g, 'db> {
 
     fn scan(&mut self, kind: &str, name: &str, scope: Option<(&str, &str)>) -> Result<Vec<Value>> {
         let n = WINDOW.min(self.remaining);
-        let mut rows = self.graph.rows(kind, name, scope, n + 1)?;
+        // Restrict caller sites before the scan window. Definition lookups and
+        // import resolution still see the entire project.
+        let directory = match kind {
+            "calls" | "imported" | "this_target" => self.directory.as_deref(),
+            _ => None,
+        };
+        let mut rows = self.graph.rows_in(kind, name, scope, directory, n + 1)?;
         if rows.len() > n {
             self.truncated = true;
             if matches!(kind, "definitions" | "member") {
@@ -133,7 +176,24 @@ impl<'g, 'db> Edges<'g, 'db> {
             "import"
         } else if let Some((prefix, _)) = expr.rsplit_once(['.', ':']) {
             let receiver = prefix.trim_end_matches(':').trim();
-            if matches!(receiver, "self" | "this" | "Self") {
+            if family == Some("ecmascript") && matches!(receiver, "this" | "self" | "Self") {
+                // In JS/TS, self and Self are ordinary (possibly shadowed) identifiers.
+                if receiver != "this" {
+                    return Ok(());
+                }
+                if !self.this_targets.contains_key(name) {
+                    let targets = self
+                        .scan("this_target", name, None)?
+                        .into_iter()
+                        .map(|r| (Id::definition(&r), strv(&r, "detail").to_owned()))
+                        .collect();
+                    self.this_targets.insert(name.to_owned(), targets);
+                }
+                let Some(target) = self.this_targets[name].get(&Id::definition(site)) else {
+                    return Ok(());
+                };
+                options.retain(|d| d["path"] == path && key(d) == *target);
+            } else if matches!(receiver, "self" | "this" | "Self") {
                 let Some(caller) = self.caller(site)? else {
                     return Ok(());
                 };
@@ -252,12 +312,29 @@ impl<'g, 'db> Edges<'g, 'db> {
         let eligible =
             |site: &Value| follows(site) || (include_unique && site["match"] == "unique");
         let mut seen: BTreeSet<_> = defs.iter().map(Id::definition).collect();
+        let detailed = self.depth.is_some() || self.directory.is_some();
+        if detailed {
+            for row in rows.iter_mut() {
+                row["depth"] = json!(1);
+                row["parent"] = Value::Null;
+            }
+        }
         let mut cursor = 0;
+        let mut rank = 0;
         let mut count = rows.iter().filter(|s| eligible(s)).count();
         while cursor < rows.len() && count <= limit {
             let site = &rows[cursor];
             cursor += 1;
-            if !eligible(site) || !seen.insert(Id::caller(site)) {
+            if !eligible(site) {
+                continue;
+            }
+            // Stable ranking places the strong edges first in BFS order.
+            rank += 1;
+            let depth = site["depth"].as_u64().unwrap_or(1);
+            if self.depth.is_some_and(|max| depth >= max) {
+                break;
+            }
+            if !seen.insert(Id::caller(site)) {
                 continue;
             }
             let Some(caller) = self.caller(site)? else {
@@ -269,6 +346,12 @@ impl<'g, 'db> Edges<'g, 'db> {
                 include_unique,
             )?;
             incoming.retain(eligible);
+            if detailed {
+                for row in &mut incoming {
+                    row["depth"] = json!(depth + 1);
+                    row["parent"] = json!(rank);
+                }
+            }
             count += incoming.len();
             rows.extend(incoming);
         }
@@ -305,13 +388,23 @@ impl<'g, 'db> Edges<'g, 'db> {
         Ok((rows, suggested, self.truncated))
     }
 
-    pub(super) fn query(
-        &mut self,
-        op: &str,
-        name: &str,
-        file: Option<&str>,
-        limit: usize,
-    ) -> Result<Value> {
+    pub(super) fn query(&mut self, q: &Value, file: Option<&str>, limit: usize) -> Result<Value> {
+        let op = strv(q, "op");
+        let name = strv(q, "name");
+        if op == "impact" {
+            if let Some(value) = q.get("depth") {
+                self.depth = Some(
+                    value
+                        .as_u64()
+                        .filter(|n| (1..=32).contains(n))
+                        .context("impact depth must be 1..32")?,
+                );
+            }
+            self.directory = q
+                .get("scope")
+                .map(|v| directory(self.graph.root, v))
+                .transpose()?;
+        }
         let defs = if let Some(path) = file {
             Rc::new(self.scan("definitions", name, Some((path, "")))?)
         } else {

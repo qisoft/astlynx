@@ -272,6 +272,7 @@ fn main() -> Result<()> {
             astlynx::context::MAX_LINES
         );
         println!("astlynx callers|callees|impact ROOT NAME [--from FILE] [--verify-lsp]");
+        println!("astlynx impact ROOT NAME [--depth 1..32] [--scope DIR] (direct callers = 1)");
         println!("{}", token_budget::HELP);
         return Ok(());
     }
@@ -342,6 +343,7 @@ fn main() -> Result<()> {
             "--budget" | "--depth" | "--expand" => {
                 q[&a[2..]] = json!(args.next().with_context(|| a.clone())?.parse::<u64>()?)
             }
+            "--scope" => q["scope"] = json!(args.next().context("scope directory")?),
             "--only" | "--confidence" => {
                 q[&a[2..]] = json!(args.next().with_context(|| a.clone())?)
             }
@@ -419,7 +421,8 @@ fn main() -> Result<()> {
         }
         if let Some(rows) = v["items"].as_array() {
             println!("inferred · syntax candidates");
-            for r in rows {
+            for (index, r) in rows.iter().enumerate() {
+                print!("{}", output::items::impact_label(r, index + 1));
                 if let Some(reason) = r["match"].as_str() {
                     print!("[{reason}] ");
                 }

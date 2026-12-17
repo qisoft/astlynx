@@ -25,7 +25,8 @@ pub fn extend_schema(properties: &mut Value) {
     properties.as_object_mut().unwrap().extend(json!({
         "summary":{"type":"boolean","description":"Compact effects, property or dependency report. Defaults to four examples."},
         "budget":{"type":"integer","minimum":MIN_BYTES,"maximum":MAX_BYTES,"description":"UTF-8 bytes of result text, excluding JSON-RPC framing"},
-        "depth":{"type":"integer","minimum":0,"maximum":32,"description":"Maximum displayed effect depth, direct = 0"},
+        "depth":{"type":"integer","minimum":0,"maximum":32,"description":"Maximum impact depth 1..32 (direct callers = 1), or displayed effect depth 0..32 (direct effects = 0)"},
+        "scope":{"type":"string","minLength":1,"description":"Project-relative directory for impact caller sites at every depth. Symbol queries only."},
         "only":{"type":"string","description":"Comma-separated exact effect kinds"},
         "exclude_tests":{"type":"boolean","description":"Hide effects with test paths in their chain or site"},
         "confidence":{"type":"string","enum":CONFIDENCE,"description":"Exact effect evidence label"},
@@ -139,15 +140,20 @@ impl View {
             !agent || matches!(op, "route" | "find") || token_budget::item_query(q).is_some(),
             "format agent requires an item search, find or route"
         );
+        let impact = op == "impact" && q["changed"] != true;
+        let impact_text = impact && q["format"] == "text";
+        let text = text || impact_text;
         let tokens = q.get("max_tokens").is_some();
         let context = astlynx::context::parse(q)?.is_some();
         let text = text || ((context || tokens) && q["format"] == "text");
         let page = agent
             || (context && op != "effects")
-            || (tokens && token_budget::item_query(q).is_some());
-        let filters = ["summary", "depth", "only", "exclude_tests", "confidence"]
-            .iter()
-            .any(|key| q.get(key).is_some());
+            || (tokens && token_budget::item_query(q).is_some())
+            || impact_text;
+        let filters = (!impact && q.get("depth").is_some())
+            || ["summary", "only", "exclude_tests", "confidence"]
+                .iter()
+                .any(|key| q.get(key).is_some());
         if page || op == "find" {
             ensure!(
                 q["changed"] != true && !filters,

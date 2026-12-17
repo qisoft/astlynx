@@ -82,7 +82,13 @@ fn write_groups(out: &mut String, items: &[Value], show_names: bool, expanded: b
     for (path, group) in paths {
         write!(out, "\n{path:?}").unwrap();
         for row in group {
-            write!(out, "\n #{} {}:{}", row["rank"], row["line"], row["column"]).unwrap();
+            let label = super::items::impact_label(row, row["rank"].as_u64().unwrap() as usize);
+            if label.is_empty() {
+                write!(out, "\n #{} ", row["rank"]).unwrap();
+            } else {
+                write!(out, "\n {label}").unwrap();
+            }
+            write!(out, "{}:{}", row["line"], row["column"]).unwrap();
             if let Some(kind) = row["kind"].as_str() {
                 write!(out, " {kind}").unwrap();
             }
