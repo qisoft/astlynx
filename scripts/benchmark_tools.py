@@ -138,6 +138,8 @@ class Tools:
         self.first = {"adaptive": ("route",), "astlynx-first": AST}.get(regime)
         self.lsp = None
         self.used_ast = False
+        self.rename_mode = "manual"
+        self.preview_token = None
 
     def file(self, path):
         if path not in self.sources:
@@ -214,6 +216,33 @@ class Tools:
             (path,) = args
             lines = self.file(path).read_text().splitlines()
             return "\n".join(f"{i}:{line}" for i, line in enumerate(lines, 1))
+        if self.task == "rename" and self.rename_mode == "native":
+            if op == "preview":
+                path, line, column = args
+                self.file(path)
+                self.used_ast = True
+                self.preview_token = None
+                plan = json.loads(
+                    self.run(
+                        [
+                            self.binary,
+                            "rename",
+                            str(self.root),
+                            path,
+                            str(position(line)),
+                            str(position(column)),
+                            "persistOrder",
+                            "--json",
+                        ]
+                    )
+                )
+                self.preview_token = plan.pop("token", None)
+                return json.dumps(plan, separators=(",", ":"))
+            if op == "apply" and not args and self.preview_token:
+                token, self.preview_token = self.preview_token, None
+                return self.run([self.binary, "apply", str(self.root), token])
+            if op == "edit":
+                raise ValueError("manual edits disabled")
         if op == "edit":
             if self.task != "rename":
                 raise ValueError("read-only task")
