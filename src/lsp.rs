@@ -66,7 +66,9 @@ fn packet(reader: &mut impl BufRead) -> Result<Value> {
 }
 struct Client {
     child: Child,
-    rx: mpsc::Receiver<Value>,
+    rx: mpsc::Receiver<Result<Value>>,
+    stderr: mpsc::Receiver<&'static str>,
+    memory: memory::Budget,
     uri: String,
     source_hash: Option<blake3::Hash>,
     diagnostics: Option<Value>,
@@ -120,8 +122,14 @@ impl Client {
         let data = v.to_string();
         let w = self.child.stdin.as_mut().unwrap();
         let header = format!("Content-Length: {}\r\n\r\n", data.len());
-        transport::write_before(w, header.as_bytes(), self.deadline)?;
-        transport::write_before(w, data.as_bytes(), self.deadline)?;
+        if let Err(error) = transport::write_before(w, header.as_bytes(), self.deadline)
+            .and_then(|_| transport::write_before(w, data.as_bytes(), self.deadline))
+        {
+            if let Ok(signal) = self.stderr.recv_timeout(Duration::from_millis(100)) {
+                return Err(self.memory.oom(signal, self.peak));
+            }
+            return Err(error.into());
+        }
         Ok(())
     }
     fn receive(&mut self, id: i64, until: Instant) -> Result<Value> {
@@ -129,18 +137,31 @@ impl Client {
         loop {
             if check <= Instant::now() {
                 self.peak = self.peak.max(rss());
-                ensure!(self.peak < budget(), "process tree exceeded memory budget");
+                self.memory.check(self.peak, "LSP")?;
                 check = Instant::now() + Duration::from_millis(250);
             }
             if Instant::now() >= until && id == 0 {
                 return Ok(Value::Null);
             }
             ensure!(Instant::now() < self.deadline, "server timed out");
+            if let Ok(signal) = self.stderr.try_recv() {
+                return Err(self.memory.oom(signal, self.peak));
+            }
             let v = match self.rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(v) => v,
+                Ok(Ok(v)) => v,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(_) => bail!("server exited or malformed frame"),
+                Ok(Err(e)) => {
+                    // The stderr thread may still be draining a fatal message at EOF.
+                    if let Ok(signal) = self.stderr.recv_timeout(Duration::from_millis(100)) {
+                        return Err(self.memory.oom(signal, self.peak));
+                    }
+                    return Err(e.context("LSP stream ended"));
+                }
+                Err(_) => bail!("LSP reader stopped"),
             };
+            if let Some(signal) = memory::notification(&v) {
+                return Err(self.memory.oom(signal, self.peak));
+            }
             if v.get("method").is_none() && v["id"] == id {
                 ensure!(v.get("error").is_none(), "{}", v["error"]);
                 return Ok(v["result"].clone());
@@ -188,18 +209,17 @@ impl Client {
                 continue;
             }
             // includeDeclaration can make a still-indexing server look ready.
-            // Keep the first answer if this one optional probe fails or regresses.
+            // A failed probe retires the session. Memory failures invalidate the answer too.
             if method == "references" && reference_scope(&response, &self.uri) == "document_only" {
                 self.deadline = self.deadline.min(Instant::now() + Duration::from_secs(4));
                 let probe = self
                     .pause(1200)
                     .and_then(|_| self.request(&request, params));
-                if let Ok(warm) = probe {
-                    if extends_references(&response, &warm) {
-                        return Ok(warm);
-                    }
-                } else {
-                    self.reusable = false;
+                match probe {
+                    Ok(warm) if extends_references(&response, &warm) => return Ok(warm),
+                    Err(error) if memory::exhausted_budget(&error) => return Err(error),
+                    Err(_) => self.reusable = false,
+                    Ok(_) => {}
                 }
             }
             return Ok(response);
@@ -216,6 +236,7 @@ pub fn run(
     root: &Path,
     q: &Value,
     modules: &[languages::Language],
+    files: Option<usize>,
 ) -> Result<Value> {
     let mut slot = ledger.lsp.lock()?;
     let path = root.join(strv(q, "file")).canonicalize()?;
@@ -242,6 +263,11 @@ pub fn run(
                 .unwrap_or(&m.id)
         })
         .unwrap_or(lang);
+    let memory = std::cell::LazyCell::new(|| {
+        files
+            .map(memory::Budget::for_files)
+            .unwrap_or_else(|| memory::Budget::estimate(root, modules))
+    });
     let mut errors = vec![];
     for p in providers.iter().filter(|p| {
         p.language == lang && (strv(q, "provider").is_empty() || q["provider"] == p.command)
@@ -252,6 +278,7 @@ pub fn run(
         };
         let document = pool::Document {
             root,
+            memory: *memory,
             path: &path,
             lang: document_id,
             provider: p,
@@ -273,7 +300,7 @@ pub fn run(
     Ok(unavailable)
 }
 
-fn options(root: &Path, p: &Provider, cmd: &Path) -> Result<Value> {
+fn options(root: &Path, p: &Provider, cmd: &Path, memory: &mut memory::Budget) -> Result<Value> {
     let mut options = if p.options.is_null() {
         json!({})
     } else {
@@ -282,6 +309,10 @@ fn options(root: &Path, p: &Provider, cmd: &Path) -> Result<Value> {
     if p.tsserver {
         ensure!(options.is_object(), "expected an options object");
         crate::packages::configure_server(root, cmd, &mut options)?;
+        memory.configure_ts(
+            &mut options,
+            &std::env::var("NODE_OPTIONS").unwrap_or_default(),
+        );
     }
     Ok(options)
 }
@@ -292,7 +323,13 @@ struct Session {
     package_version: Option<String>,
 }
 
-fn start(root: &Path, p: &Provider, cmd: &Path, options: Value) -> Result<Session> {
+fn start(
+    root: &Path,
+    p: &Provider,
+    cmd: &Path,
+    options: Value,
+    memory: memory::Budget,
+) -> Result<Session> {
     let base = Url::from_directory_path(root).unwrap().to_string();
     let package_version = cmd.canonicalize().ok().and_then(|path| {
         path.ancestors().skip(1).take(2).find_map(|dir| {
@@ -307,18 +344,20 @@ fn start(root: &Path, p: &Provider, cmd: &Path, options: Value) -> Result<Sessio
         .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()?;
     let (tx, rx) = mpsc::sync_channel(64);
     let mut reader = BufReader::new(child.stdout.take().unwrap());
-    std::thread::spawn(move || {
-        while let Ok(v) = packet(&mut reader) {
-            if tx.send(v).is_err() {
-                break;
-            }
+    std::thread::spawn(move || loop {
+        let frame = packet(&mut reader);
+        let done = frame.is_err();
+        if tx.send(frame).is_err() || done {
+            break;
         }
     });
     let mut c = Client {
+        stderr: memory::stderr(child.stderr.take().unwrap()),
+        memory,
         child,
         rx,
         uri: String::new(),
@@ -500,7 +539,7 @@ fn query(
     let mut reply = json!({
         "server":p.command, "version":version, "language":lang,
         "capability":cap, "method":method, "result":result,
-        "tree_peak_mib":c.peak, "evidence":"inferred",
+        "tree_peak_mib":c.peak, "memory":c.memory, "evidence":"inferred",
         "basis":"language server; zero-based UTF-16 ranges"
     });
     if method == "references" {

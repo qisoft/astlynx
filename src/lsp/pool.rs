@@ -20,6 +20,7 @@ pub(super) struct Document<'a> {
     pub provider: &'a Provider,
     pub cmd: &'a Path,
     pub wait_ms: u64,
+    pub memory: memory::Budget,
 }
 
 pub(crate) struct Entry {
@@ -79,11 +80,11 @@ impl Pool {
     pub(super) fn query(
         &self,
         slot: &mut Option<Entry>,
-        doc: Document<'_>,
+        mut doc: Document<'_>,
         q: &Value,
     ) -> Result<Value> {
         let old = slot.take();
-        let options = options(doc.root, doc.provider, doc.cmd)?;
+        let options = options(doc.root, doc.provider, doc.cmd, &mut doc.memory)?;
         // Push diagnostics may only arrive once after didOpen.
         let reuse = q["reuse_lsp"] == true && q["method"] != "diagnostics";
         let key = if reuse {
@@ -109,11 +110,15 @@ impl Pool {
             c.deadline = Instant::now() + Duration::from_secs(60);
             c.reference_requests = 0;
             c.peak = 0;
+            c.memory = doc.memory;
             c.diagnostics = None;
             (entry.session, entry.born)
         } else {
             let born = Instant::now();
-            (start(doc.root, doc.provider, doc.cmd, options)?, born)
+            (
+                start(doc.root, doc.provider, doc.cmd, options, doc.memory)?,
+                born,
+            )
         };
         let client = &mut session.client;
         let same = reused && client.uri == uri.as_str();
@@ -161,6 +166,7 @@ fn fingerprint(doc: &Document<'_>, options: &Value) -> Result<blake3::Hash> {
         doc.cmd,
         options,
         doc.wait_ms,
+        doc.memory.tree_mib,
     ))?);
     let mut stamp = |path: &Path| -> Result<()> {
         let meta = path.symlink_metadata()?;
@@ -204,4 +210,28 @@ fn fingerprint(doc: &Document<'_>, options: &Value) -> Result<blake3::Hash> {
         stamp(entry.path())?;
     }
     Ok(hash.finalize())
+}
+
+#[test]
+fn reuse_requires_the_same_process_limit_and_effective_options() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("a.ts");
+    fs::write(&file, "")?;
+    let mut doc = Document {
+        root: dir.path(),
+        path: &file,
+        lang: "typescript",
+        provider: &serde_json::from_value(json!({"command":"tsserver"}))?,
+        cmd: &std::env::current_exe()?,
+        wait_ms: 150,
+        memory: memory::Budget::for_files(1),
+    };
+    doc.memory.tree_mib = 4096;
+    let options = json!({"maxTsServerMemory": 1024});
+    let key = fingerprint(&doc, &options)?;
+    assert_eq!(key, fingerprint(&doc, &options)?);
+    assert_ne!(key, fingerprint(&doc, &json!({"maxTsServerMemory": 2048}))?);
+    doc.memory.tree_mib = 3072;
+    assert_ne!(key, fingerprint(&doc, &options)?);
+    Ok(())
 }

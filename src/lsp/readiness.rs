@@ -191,11 +191,13 @@ fn measure(ext: &str) -> Result<()> {
     let graph = ledger.query(&json!({"root":root,"op":"callers","name":"leaf"}))?;
     let (file, line, col) = &labels[0];
     let start = Instant::now();
+    let mut memory = memory::Budget::estimate(&root, &modules);
+    let options = options(&root, provider, &cmd, &mut memory)?;
     let Session {
         mut client,
         init,
         package_version: version,
-    } = super::start(&root, provider, &cmd, options(&root, provider, &cmd)?)?;
+    } = super::start(&root, provider, &cmd, options, memory)?;
     open_document(&mut client, &root.join(file), &module.id, false)?;
     let params = json!({"textDocument":{"uri":client.uri},"position":{"line":line,"character":col},"context":{"includeDeclaration":true}});
     let mut report = json!({"ext":ext,"provider":provider.command,
