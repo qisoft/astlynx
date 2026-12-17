@@ -459,10 +459,16 @@ fn javascript_method_defaults_capture_this_but_parameters_named_self_do_not() {
   start(cb = () => this.save()) {
     items.forEach((self) => self.save())
   }
+}
+class Shadowed {
+  save() {}
+  save = () => {}
+  run() { const callback = () => this.save() }
 }"#,
     );
     let v = s.get("callers", "save");
     assert_eq!(v["items"][0]["line"], 3, "{v}");
     assert_eq!(v["items"][0]["match"], "receiver");
     assert_eq!(v["items"][1]["match"], "name");
+    assert_eq!(v["items"][2]["match"], "name", "{v}");
 }

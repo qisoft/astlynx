@@ -16,7 +16,11 @@ fn is_static(method: Node) -> bool {
 fn methods(body: Node, source: &str) -> Methods {
     let mut methods = Methods::new();
     for member in body.named_children(&mut body.walk()) {
-        let Some(id) = member.child_by_field_name("name") else {
+        // JS fields use "property" where TypeScript uses "name".
+        let Some(id) = member
+            .child_by_field_name("name")
+            .or_else(|| member.child_by_field_name("property"))
+        else {
             continue;
         };
         let name = raw(id, source);
