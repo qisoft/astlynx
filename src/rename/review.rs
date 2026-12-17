@@ -25,6 +25,23 @@ fn kind(tree: Option<&tree_sitter::Tree>, start: usize, end: usize) -> &'static 
     "other"
 }
 
+// Start positions in the original document, even after apply has replaced it.
+pub(super) fn coordinates(doc: &Document) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let (mut prev, mut line, mut column) = (0, 1, 1);
+    doc.ranges.iter().map(move |&(start, _)| {
+        for c in doc.before[prev..start].chars() {
+            if c == '\n' {
+                line += 1;
+                column = 1;
+            } else {
+                column += c.len_utf16();
+            }
+        }
+        prev = start;
+        (line, column)
+    })
+}
+
 pub(super) fn describe(
     root: &Path,
     modules: &[languages::Language],
@@ -38,17 +55,7 @@ pub(super) fn describe(
         let file = path.strip_prefix(root).unwrap().to_str().unwrap();
         let tree = languages::for_path(modules, file).and_then(|l| l.tree(&doc.before).ok());
         let mut positions = Vec::new();
-        let (mut prev, mut line, mut column) = (0, 1, 1);
-        for &(start, end) in &doc.ranges {
-            for c in doc.before[prev..start].chars() {
-                if c == '\n' {
-                    line += 1;
-                    column = 1;
-                } else {
-                    column += c.len_utf16();
-                }
-            }
-            prev = start;
+        for (&(start, end), (line, column)) in doc.ranges.iter().zip(coordinates(doc)) {
             let category = if def["path"] == file && def["line"] == line && def["column"] == column
             {
                 "declarations"

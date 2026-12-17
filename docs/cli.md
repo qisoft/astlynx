@@ -28,6 +28,8 @@ The trace links handle on line 3 to submit on line 2 and persist on line 1. The 
 | `batch ROOT JSON_ARRAY`, `batch ROOT -` | Read multiple parser queries on one generation, inline or from stdin |
 | `find ROOT NAME --task TASK [--from FILE]` | [Definitions, calls and references](find.md) with source excerpts for locate, references, impact or read-only rename discovery |
 | `route ROOT NAME --task TASK` | [Adaptive search](route.md) for location, references, impact or read-only rename analysis |
+| `rename ROOT NAME NEW_NAME --preview [--from FILE]` | [Preview all replacements by symbol](rename.md) with a language server |
+| `rename ROOT --apply TOKEN`, `apply ROOT TOKEN` | Write an approved plan and verify every changed file automatically |
 | `symbols ROOT [NAME]`, `definitions ROOT NAME`, `references ROOT NAME` | Declaration and identifier candidates |
 | `symbols ROOT [NAME] --save-result`, `definitions ROOT NAME --save-result` | [Save a declaration page](handles.md) for reuse in the same absolute root |
 | `expand ROOT HANDLE [N]`, `impact ROOT --handle HANDLE [--item N]`, `rename ROOT --handle HANDLE [--item N] NEW_NAME` | Show source, check impact or preview a rename for one saved declaration |
@@ -68,12 +70,17 @@ astlynx route "$root" persist --task references --format agent --budget 2048
 {"op":"callers","root":"/absolute/path/to/checkout","name":"persist","format":"agent","expand":1}
 ```
 
-The view supports `references`, `definitions`, `callers`, `callees`, `impact`, `symbols`, `types`, `implementations`, `imports`, `diagnostics`, `find` and `route`. It excludes Git change reports. Existing file scope, context and verification rules still apply.
+For [native rename previews and apply](rename.md#compact-agent-view), agent output lists all edit sites and rejects budgets, limits and expansion. The following ranking and paging rules apply to searches.
+
+The ranked view supports `references`, `definitions`, `callers`, `callees`, `impact`, `symbols`, `types`, `implementations`, `imports`, `diagnostics`, `find` and `route`. It excludes Git change reports. Existing file scope, context and verification rules still apply.
 
 - The header gives the evidence, any shared name and the number shown over the page total. Each `#N line:column` keeps its original rank even when sorting paths changes display order. A repeated detail such as a signature appears as `=#N`, pointing to the displayed row that carries it.
 - Repeat the query with the same scope and limit plus `--expand N` (MCP `expand`) for one row, including its detail and any resolved target. No token cap is required. Ranks can change after edits. An out-of-page rank shows zero rows.
 - [Route](route.md) ranks primary hits first, then supplemental definitions and callers. Each section has its own limit of up to 500, so route accepts ranks through 1500. [Find](find.md) preserves definition, call and reference ranks through 1500 as well. A lexical `declaration?` is a hint. Check strategy, ambiguity and match labels before relying on any result.
-- `truncated` flags a search or page limit. Check skipped paths, partial extraction, scan and coverage warnings separately. [Output budgets](token-budget.md) retain whole ranked rows and report their own truncation. A hidden LSP check sets `verification_omitted`. Very small caps may leave only an incomplete-evidence warning.
+- `partial N` counts parser extraction gaps on the original coverage page. `coverage_truncated` means more gaps exist than the page reports. `skipped N` counts skipped files. These project-wide warnings can appear even when every match fits. Agent output summarizes them so repeated paths and diagnostics leave room for source excerpts. If the reported gaps or skips include the file selected by `--from`, a separate warning identifies the affected scope. A `diagnostics` query still shows its primary diagnostic rows.
+- `truncated` flags a search or page limit. Check `incomplete` and `scan_incomplete` separately. [Output budgets](token-budget.md) retain whole ranked rows and report their own truncation. A hidden LSP check sets `verification_omitted`. Very small caps may leave only an incomplete-evidence warning.
+
+To inspect coverage, repeat the same query and scope with `--json` in place of `--format agent` (MCP `"format":"json"`). Remove `expand`, `budget` and `max_tokens`. Read `partial_extraction` for locations and reasons and `skipped` for paths. Keep the same `limit` to inspect the reported page. For more parser gaps, use `astlynx diagnostics "$root" --json --limit 500`.
 
 Grouping saves the most space when many matches share paths or signatures. One hit can take more space than ordinary CLI text. To compare all three views on a local fixture, run `cargo test --locked --test e2e agent::compare_complete_cli_payloads -- --nocapture`. The test measures UTF-8 bytes including the final newline. It does not estimate model token use.
 
@@ -337,4 +344,4 @@ In T3 Code, add the same stdio command and argument through its MCP server manag
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"astlynx","arguments":{"op":"effects","root":"/absolute/path/to/checkout","name":"handle"}}}
 ```
 
-Use an absolute root in every tool call. For LSP add `file`, `line`, `column`, `method` and optionally `provider`. For a rename preview use `new_name` with either `name` and optional declaration `file`, or `file`, `line` and `column`. Only `apply` with the returned `token` writes source. A preview token is a freshness check, not an authorization boundary. Give filesystem access only to trusted clients.
+Use an absolute root in every tool call. For LSP add `file`, `line`, `column`, `method` and optionally `provider`. For a rename preview use `new_name` with either `name` and optional declaration `file`, or `file`, `line` and `column`. Review all sites and warnings. Only after approval, send `op: "apply"` with the same `root` and returned `token`. A successful `outcome: "verified"` confirms the approved bytes across all changed files. A preview token is a freshness check, not an authorization boundary. Give filesystem access only to trusted clients.

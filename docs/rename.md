@@ -1,6 +1,9 @@
 # Reviewing a rename
 
-Run a preview in a trusted, recoverable checkout with a [configured language server](architecture.md#providers).
+Use two calls for a symbol rename, regardless of the number of replacements. Start in a trusted, recoverable checkout with a [configured language server](architecture.md#providers). No preliminary search or coordinate lookup is needed when you know the symbol and, for ambiguous names, its declaration file.
+
+1. Preview by name. Review the replacement sites, warnings and residual candidates. JSON reports `outcome: "approval_required"` for a usable plan. If the provider is unavailable, the outcome is `unavailable` and there is no token.
+2. Only after approval, run `astlynx rename "$root" --apply TOKEN_FROM_PREVIEW --json`. A successful `outcome: "verified"` means every changed file matched the approved bytes. Apply performs this check itself. The client matches the returned `verification.plan_id` against the BLAKE3 digest of the submitted token. A missing or mismatched identifier requires inspecting the files before retrying.
 
 ```sh
 root="$(git rev-parse --show-toplevel)"
@@ -8,7 +11,7 @@ astlynx rename "$root" persist store --preview --from orders.ts
 astlynx rename "$root" persist store --preview --from orders.ts --json
 ```
 
-Choose one preview format. The text preview lists every replacement grouped by file, with 1-based line and UTF-16 column. Each replacement covers the exact old identifier and uses the same new name. Review these sites and warnings before approving that token. Start with JSON if you need the raw WorkspaceEdit. A new preview may produce a different plan.
+Before exposing the token, the client validates the recorded WorkspaceEdit, original file digests and displayed coordinates against the saved plan. Choose one preview format. The text preview lists every replacement grouped by file, with 1-based line and UTF-16 column. Each replacement covers the exact old identifier and uses the same new name. Review these sites and warnings before approving that token. Start with JSON if you need the raw WorkspaceEdit. A new preview may produce a different plan.
 
 The `review` object records pre-edit locations, edit category hints, and counts of collected residuals. The selected definition counts as a declaration. Import and call hints depend on available syntax, and other sites are grouped as other. Unresolved reference counts remain unknown (null). Text shows up to ten residual examples.
 
@@ -17,7 +20,7 @@ Symbol lookup requires one exact indexed definition. Omit `--from` when the name
 The [MCP tool](cli.md#mcp) takes these arguments for the two separate calls. Send the second call only after review. Use `"format":"text"` for a compact response. JSON is the default.
 
 ```json
-{"op":"rename","root":"/absolute/project","name":"save","new_name":"store","file":"orders.ts","preview":true}
+{"op":"rename","root":"/absolute/project","name":"persist","new_name":"store","file":"orders.ts","preview":true}
 ```
 
 ```json
@@ -39,6 +42,32 @@ For example, renaming a function called `save` can leave a comment mentioning `s
 
 Matching is case-sensitive and treats alphanumeric characters, underscores and dollar signs as identifier characters. The scan removes only exact validated edit spans, including when several occurrences share a line. Escaped text, computed names, language-specific identifier rules and aliases can lead to missed or unrelated hits. The full name is used for matching even when `identifier_truncated` indicates that the display name exceeded 128 characters.
 
+## Compact agent view
+
+Use `--format agent` for symbol, position or saved declaration previews and for either apply command. MCP accepts `"format":"agent"` on each call independently. The default CLI and MCP formats stay the same.
+
+```sh
+astlynx rename "$root" persist store --preview --from orders.ts --format agent
+# Only after reviewing the complete preview
+astlynx rename "$root" --apply TOKEN_FROM_PREVIEW --format agent
+```
+
+```json
+{"op":"rename","root":"/absolute/project","name":"persist","file":"orders.ts","new_name":"store","format":"agent"}
+```
+
+```json
+{"op":"apply","root":"/absolute/project","token":"TOKEN_FROM_PREVIEW","format":"agent"}
+```
+
+Each quoted path groups all replacement starts in the **original** file, including in the apply report. Read `"orders.ts" 2:10 8:3` as two replacements of the full old name, starting at line 2 column 10 and line 8 column 3. Lines and UTF-16 columns start at 1. The preview identifies the selected definition or requested position. Apply shows the byte verification result and any failures.
+
+Agent output summarizes collected residuals by context. Warnings, skipped files and scan limits still matter. The unresolved reference count is unknown even with zero residuals. A truncated residual scan concerns advisory matches only. Use JSON for individual hits and the preview's raw WorkspaceEdit.
+
+The token appears last, after all planned sites. Missing or inconsistent edit coordinates suppress it. Both interfaces reject `budget`, `max_tokens`, `limit` and `expand` for this view before dispatch. If your client clips output, review the complete plan before applying.
+
+Run `cargo test --locked --test rename agent_preview_and_apply_keep_all_sites_and_verification -- --nocapture` to compare complete CLI previews in UTF-8 bytes including the trailing newline. One macOS run with three replacements across two files and three residuals produced 355 bytes in agent format, 590 in text and 1,721 in JSON. Absolute paths in the WorkspaceEdit affect JSON size.
+
 ## Coverage and limits
 
 The advisory scan checks validated edit documents first, including tracked sources covered by a later ignore rule. Safety and size exclusions still apply. It then walks other visible files under the checkout in sorted directory order. It covers installed parser extensions, Markdown (`.md`) and plain text (`.txt`). It respects ignore files, omits standard build and dependency directories, the Astlynx data directory and common sensitive names such as `credentials` and `secrets`. It includes no source excerpts. Filename filters cannot identify every sensitive file. Keep private paths outside the checkout or ignored.
@@ -54,6 +83,6 @@ Apply rechecks the indexed generation and affected file hashes. Changes to unind
 
 ## Checking the result
 
-Apply consumes the token, re-reads each changed file and compares its bytes with the expected result. The JSON response retains `changed` and adds `verification.matches_plan`, `verification.failed`, `summary`, `warnings` and a fresh `residuals` scan. Use `--json` with the CLI alias for these details. On a verification mismatch the CLI exits unsuccessfully with the report on stderr, and MCP sets `isError` with the report in the error message. Inspect the reported files before taking further action. Astlynx makes no repair attempt.
+Apply consumes the token, re-reads each changed file and compares its bytes with the expected result. The JSON response retains `changed` and adds `verification.matches_plan`, `verification.failed`, `summary`, `warnings` and a fresh `residuals` scan. Use `--json` with the CLI alias for these details. If the bytes differ or verification is missing, malformed or contradictory, the CLI exits unsuccessfully and MCP sets `isError`. Check the CLI exit status or MCP `isError` before using the outcome. Files may already have changed on error. Inspect the diff before taking further action. If an outdated daemon returned an incomplete report, restart it after upgrading and preview any remaining work again. Astlynx makes no repair attempt.
 
 The new scan uses **post-edit** coordinates and searches the current checkout without excluding any spans. For example, a comment after a longer replacement moves to a later column. `residuals.applied` stays false because these candidates remain untouched. A byte match confirms the approved replacements only. Review remaining matches and run the project's checks to catch missed references or name conflicts.

@@ -86,7 +86,10 @@ fn display(v: &Value, tokens: bool) -> String {
         )
         .unwrap();
     }
-    if v["truncated"] == true || v["coverage_truncated"] == true {
+    if v["coverage_truncated"] == true {
+        out.push_str(" · coverage_truncated");
+    }
+    if v["truncated"] == true {
         out.push_str("\n... truncated");
     }
     if summary["budget_truncated"] == true {
