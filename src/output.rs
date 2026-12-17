@@ -246,12 +246,14 @@ impl View {
             .iter()
             .filter(|e| e["evidence"] == "unknown")
             .count();
+        let shared = astlynx::context::Shared::take(effects);
         effects.retain(|e| self.matches(e));
         let filtered = total - effects.len();
         effects.sort_by_key(|e| (priority(&self.op, e), depth(e)));
         let start = o.expand.unwrap_or(1) - 1;
         effects.drain(..start.min(effects.len()));
         effects.truncate(if o.expand.is_some() { 1 } else { limit });
+        shared.restore(effects);
         for (i, e) in effects.iter_mut().enumerate() {
             e["rank"] = json!(start + i + 1);
             e["depth"] = json!(depth(e));

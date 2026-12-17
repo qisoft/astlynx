@@ -47,6 +47,8 @@ The trace links handle on line 3 to submit on line 2 and persist on line 1. The 
 
 For TypeScript and TSX, Astlynx checks Tree-sitter recovery sites with Oxc. When Oxc accepts the file, the sites appear under `partial_extraction` in the diagnostics response. They indicate potentially missing graph facts. Use LSP diagnostics to check types.
 
+For individual `callers`, `references`, `impact` and `effects` symbol queries, use [source context](context.md) to include the matching expression (`--context auto`) or a fixed number of lines on each side (`--context 0` through `--context 10`). MCP accepts `"context":"auto"` or an integer.
+
 Use `--json` for machine output and `--limit N` for row queries (default 40, maximum 500). Parser coordinates are 1-based lines and **byte** columns. Names are exact and case sensitive. Homonyms, overloads, shadowing and dynamic dispatch require semantic checking.
 
 ## Agent format

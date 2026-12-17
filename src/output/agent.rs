@@ -126,26 +126,37 @@ fn write_groups(out: &mut String, items: &[Value], show_names: bool, expanded: b
                 write_metadata(out, "LSP", check);
             }
             if let Some(context) = row.get("context") {
-                if let Some(reason) = context["unavailable"].as_str() {
-                    write!(out, "\n  context unavailable ({reason})").unwrap();
+                if let Some(import) = context.get("import") {
+                    write_window(out, import);
                 }
-                if context["clipped"] == true {
-                    out.push_str(" [clipped]");
-                }
-                let start = context["start_line"].as_u64().unwrap_or(1);
-                for (offset, line) in rows(&context["lines"]).iter().enumerate() {
-                    write!(out, "\n  {} | \"", start + offset as u64).unwrap();
-                    for ch in line.as_str().unwrap_or("").chars() {
-                        if ch == '\t' {
-                            out.push(ch);
-                        } else {
-                            out.extend(ch.escape_debug());
-                        }
-                    }
-                    out.push('"');
-                }
+                write_window(out, context);
             }
         }
+    }
+}
+
+fn write_window(out: &mut String, context: &Value) {
+    if let Some(line) = context["shared"].as_u64() {
+        write!(out, "\n  see window at line {line}").unwrap();
+        return;
+    }
+    if let Some(reason) = context["unavailable"].as_str() {
+        write!(out, "\n  context unavailable ({reason})").unwrap();
+    }
+    if context["clipped"] == true {
+        out.push_str(" [clipped]");
+    }
+    let start = context["start_line"].as_u64().unwrap_or(1);
+    for (offset, line) in rows(&context["lines"]).iter().enumerate() {
+        write!(out, "\n  {} | \"", start + offset as u64).unwrap();
+        for ch in line.as_str().unwrap_or("").chars() {
+            if ch == '\t' {
+                out.push(ch);
+            } else {
+                out.extend(ch.escape_debug());
+            }
+        }
+        out.push('"');
     }
 }
 

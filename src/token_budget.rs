@@ -70,7 +70,9 @@ pub fn ranked_items(
         row["rank"] = json!(i + 1);
     }
     if let Some(rank) = expand {
+        let shared = astlynx::context::Shared::take(items);
         items.retain(|row| row["rank"] == rank);
+        shared.restore(items);
     }
     v["summary"] = json!({"total":count, "skipped":rows(&v["skipped"]).len(),
         "partial":rows(&v["partial_extraction"]).len(), "budget_truncated":false});
@@ -168,7 +170,7 @@ fn remove_context(v: &mut Value) -> bool {
     for key in ["items", "effects"] {
         if let Some(rows) = v.get_mut(key).and_then(Value::as_array_mut) {
             for row in rows {
-                if row["context"]["lines"].is_array() {
+                if row["context"]["lines"].is_array() || row["context"]["shared"].is_number() {
                     row.as_object_mut().unwrap().remove("context");
                     removed = true;
                 }

@@ -230,13 +230,15 @@ impl Ledger {
                 } else if op == "dependency" {
                     graph.dependency(q)?
                 } else {
-                    graph.query(q, q["limit"].as_u64().unwrap_or(40).clamp(1, 500) as usize)?
+                    let mut page =
+                        graph.query(q, q["limit"].as_u64().unwrap_or(40).clamp(1, 500) as usize)?;
+                    if let Some(mode) = context {
+                        context::attach(&graph, &mut page, mode)?;
+                    }
+                    page
                 }
             }
         };
-        if let Some(radius) = context {
-            context::attach(&tx, r, &mut result, radius)?;
-        }
         if status["refresh"] == "watch-hit" {
             // A delayed event can pair older facts with live resolver inputs.
             // Keep any new memos local to this request.

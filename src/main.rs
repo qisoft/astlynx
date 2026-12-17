@@ -287,7 +287,7 @@ fn main() -> Result<()> {
         println!("astlynx route ROOT NAME --task locate|references|impact|rename [--verify-lsp]");
         println!("{}", output::HELP);
         println!(
-            "astlynx callers|references|impact|effects ROOT NAME [--context 0..{}] [--budget N]",
+            "astlynx callers|references|impact|effects ROOT NAME [--context auto|0..{}] [--budget N]",
             astlynx::context::MAX_LINES
         );
         println!("astlynx callers|callees|impact ROOT NAME [--from FILE] [--verify-lsp]");
@@ -372,7 +372,14 @@ fn main() -> Result<()> {
             "--provider" => q["provider"] = json!(args.next().context("command")?),
             "--verify-lsp" => q["verify_lsp"] = json!(true),
             "--summary" | "--exclude-tests" => q[a[2..].replace('-', "_")] = json!(true),
-            "--context" => q["context"] = json!(args.next().context("context")?.parse::<u64>()?),
+            "--context" => {
+                let value = args.next().context("context")?;
+                q["context"] = if value == "auto" {
+                    json!(value)
+                } else {
+                    json!(value.parse::<u64>()?)
+                };
+            }
             "--budget" | "--depth" | "--expand" => {
                 q[&a[2..]] = json!(args.next().with_context(|| a.clone())?.parse::<u64>()?)
             }

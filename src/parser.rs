@@ -26,6 +26,8 @@ pub struct Fact {
     pub col: usize,
     pub detail: String,
 }
+pub(crate) const DETAIL_LIMIT: usize = 320;
+
 fn raw<'a>(n: Node, s: &'a str) -> &'a str {
     &s[n.byte_range()]
 }
@@ -67,7 +69,7 @@ fn fact(kind: &'static str, name: &str, node: Node, detail: &str, owner: &str) -
         owner: owner.into(),
         line: p.row + 1,
         col: p.column + 1,
-        detail: detail.chars().take(320).collect(),
+        detail: detail.chars().take(DETAIL_LIMIT).collect(),
     }
 }
 fn owner_key(name: &str, node: Node) -> String {

@@ -19,6 +19,17 @@ pub(crate) fn write_context(out: &mut String, row: &Value) {
     let Some(context) = row.get("context") else {
         return;
     };
+    if let Some(import) = context.get("import") {
+        write_window(out, import);
+    }
+    write_window(out, context);
+}
+
+fn write_window(out: &mut String, context: &Value) {
+    if let Some(start) = context["shared"].as_u64() {
+        writeln!(out, "  see window at line {start}").unwrap();
+        return;
+    }
     if let Some(reason) = context["unavailable"].as_str() {
         writeln!(out, "  context unavailable ({reason})").unwrap();
         return;
