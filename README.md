@@ -90,6 +90,7 @@ root="$(git rev-parse --show-toplevel)"
 | Which callers could a change affect? | `astlynx impact "$root" checkout --limit 15` |
 | Where can it perform I/O? | `astlynx effects "$root" checkout --from src/orders.ts` |
 | Does it read the clock or use randomness? | `astlynx determinism "$root" checkout` |
+| How can I preview a symbol rename? | [`astlynx rename "$root" checkout placeOrder --preview --from src/orders.ts`](docs/rename.md) |
 | How many files were reused? | `astlynx status "$root"` |
 
 ### Follow a call into `node_modules`

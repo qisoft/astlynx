@@ -39,6 +39,8 @@ while True:
         if extra.exists():
             result = {'changes': {msg['params']['textDocument']['uri']: [edit(18), edit(12)],
                                   extra.resolve().as_uri(): [edit(0)]}}
+            for path in pathlib.Path('.').glob('caller*.ts'):
+                result['changes'][path.resolve().as_uri()] = [edit(0)]
     else:
         result = None
     data = json.dumps({'jsonrpc':'2.0', 'id':msg['id'], 'result':result})
@@ -295,6 +297,7 @@ fn scoped_symbol_preview_and_cli_apply_verify_live_contents() {
         "--json",
     ];
     let v = success(f.rename(&args));
+    assert_eq!(v["outcome"], "approval_required");
     assert_eq!(v["definition"], json!({"path":"a.ts","line":1,"column":13}));
     assert_eq!(
         v["summary"],
@@ -317,6 +320,8 @@ fn scoped_symbol_preview_and_cli_apply_verify_live_contents() {
         "unresolved references unknown",
         "Warning",
         "comment",
+        "Only after approval",
+        "astlynx apply ROOT TOKEN",
         token,
     ] {
         assert!(text.contains(piece), "{text}");
@@ -324,6 +329,7 @@ fn scoped_symbol_preview_and_cli_apply_verify_live_contents() {
     assert_eq!(fs::read_to_string(f.root.join("a.ts")).unwrap(), SOURCE);
     fs::write(f.root.join("notes.md"), "old").unwrap();
     let applied = success(f.rename(&["--apply", token, "--json"]));
+    assert_eq!(applied["outcome"], "verified");
     assert_eq!(applied["verification"]["matches_plan"], true);
     assert_eq!(applied["summary"], v["summary"]);
     assert_eq!(applied["residuals"]["hits"][0]["column"], 35);
@@ -348,6 +354,7 @@ fn mcp_symbol_preview_and_apply_require_separate_approval() {
     let mut request = json!({"op":"rename","name":"old","new_name":"updated","preview":true,"provider":"python3"});
     let preview = f.mcp(request.clone(), false);
     let token = &preview["token"];
+    assert_eq!(preview["outcome"], "approval_required");
     assert_eq!(preview["definition"]["column"], 13);
     request["format"] = json!("text");
     assert!(f
@@ -361,6 +368,7 @@ fn mcp_symbol_preview_and_apply_require_separate_approval() {
     f.mcp(json!({"op":"apply","token":token,"new_name":"other"}), true);
     assert_eq!(fs::read_to_string(f.root.join("a.ts")).unwrap(), SOURCE);
     let applied = f.mcp(json!({"op":"apply","token":token}), false);
+    assert_eq!(applied["outcome"], "verified");
     assert_eq!(applied["verification"]["matches_plan"], true);
     assert_eq!(applied["residuals"]["hits"].as_array().unwrap().len(), 3);
     assert_eq!(
@@ -391,6 +399,7 @@ fn rejects_missing_ambiguous_misdirected_and_stale_renames() {
     );
     let unavailable =
         success(f.rename(&["old", "new", "--preview", "--provider", "missing", "--json"]));
+    assert_eq!(unavailable["outcome"], "unavailable");
     assert!(unavailable.get("token").is_none() && unavailable["unavailable"].is_array());
     let preview = success(f.rename(&["old", "updated", "--preview", "--json"]));
     let token = preview["token"].as_str().unwrap();
@@ -444,31 +453,113 @@ fn rejects_missing_ambiguous_misdirected_and_stale_renames() {
 }
 
 #[test]
-fn post_write_mismatch_fails_cli_and_mcp() {
+fn one_approval_verifies_every_file_even_beyond_the_default_query_limit() {
+    let f = Fixture::new();
+    fs::write(f.root.join("extra.ts"), "old();").unwrap();
+    for i in 0..64 {
+        fs::write(f.root.join(format!("caller{i}.ts")), "old();").unwrap();
+    }
+    let plan = success(f.rename(&["old", "updated", "--preview", "--json"]));
+    assert_eq!(plan["summary"]["edits"], 67);
+    assert_eq!(
+        fs::read_to_string(f.root.join("caller63.ts")).unwrap(),
+        "old();"
+    );
+    let report = success(f.apply(plan["token"].as_str().unwrap()));
+    assert_eq!(report["outcome"], "verified");
+    assert_eq!(report["changed"].as_array().unwrap().len(), 66);
+    for i in 0..64 {
+        assert_eq!(
+            fs::read_to_string(f.root.join(format!("caller{i}.ts"))).unwrap(),
+            "updated();"
+        );
+    }
+}
+
+fn stale_daemon(f: &Fixture, replies: Vec<Value>) -> std::thread::JoinHandle<()> {
     use std::io::{BufRead, BufReader};
     use std::os::unix::net::UnixListener;
-    let f = Fixture::new();
     let socket = UnixListener::bind(f.home.join("sock")).unwrap();
-    let responder = std::thread::spawn(move || {
-        for _ in 0..2 {
-            let (mut stream, _) = socket.accept().unwrap();
-            let mut line = String::new();
-            BufReader::new(&stream).read_line(&mut line).unwrap();
-            assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["op"], "apply");
-            writeln!(
-                stream,
-                "{}",
-                json!({"ok":{"verification":{"matches_plan":false,"failed":[{"path":"bad.ts"}]}}})
-            )
-            .unwrap();
+    std::thread::spawn(move || {
+        for reply in replies {
+            for _ in 0..2 {
+                let (mut stream, _) = socket.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                writeln!(stream, "{}", json!({"ok":reply})).unwrap();
+            }
         }
-    });
+    })
+}
+
+#[test]
+fn incomplete_or_contradictory_verification_fails_cli_and_mcp() {
+    let f = Fixture::new();
+    let mut replies = vec![Value::Null, json!({"changed":["bad.ts"]})];
+    for check in [
+        json!({"matches_plan":false,"failed":[{"path":"bad.ts"}]}),
+        json!({"matches_plan":"true","failed":[]}),
+        json!({"matches_plan":true}),
+        json!({"matches_plan":true,"failed":[{"path":"bad.ts"}]}),
+    ] {
+        replies.push(json!({"changed":[f.root.join("bad.ts")], "verification":check,
+            "summary":{"old_name":"old","new_name":"updated","edits":1,"files":[{"path":"bad.ts","edits":1}]}}));
+    }
+    replies.push(json!({"outcome":"failed","changed":[f.root.join("bad.ts")],
+        "verification":{"matches_plan":true,"failed":[]},
+        "summary":{"old_name":"old","new_name":"updated","edits":1,"files":[{"path":"bad.ts","edits":1}]}}));
+    replies.push(json!({"changed":[],"verification":{"matches_plan":true,"failed":[]}}));
+    let count = replies.len();
+    let responder = stale_daemon(&f, replies);
     let token = "a".repeat(64);
-    let response = f.rename(&["--apply", &token, "--json"]);
-    assert!(!response.status.success());
-    assert!(String::from_utf8_lossy(&response.stderr).contains("bad.ts"));
-    let err = f.mcp(json!({"op":"apply","token":token}), true);
-    assert!(err.as_str().unwrap().contains("bad.ts"));
+    for i in 0..count {
+        let response = f.rename(&["--apply", &token, "--json"]);
+        assert!(!response.status.success() && response.stdout.is_empty());
+        let err = f.mcp(json!({"op":"apply","token":token}), true);
+        let message = if i == 0 || i == count - 1 {
+            "Post-write"
+        } else {
+            "bad.ts"
+        };
+        assert!(String::from_utf8_lossy(&response.stderr).contains(message));
+        assert!(err.as_str().unwrap().contains(message));
+    }
+    responder.join().unwrap();
+}
+
+#[test]
+fn malformed_symbol_previews_never_expose_approval_tokens() {
+    let f = Fixture::new();
+    let plan = success(f.rename(&["old", "updated", "--preview", "--json"]));
+    assert!(f.cmd().arg("stop").output().unwrap().status.success());
+    let token = plan["token"].as_str().unwrap();
+    let mut replies = vec![json!({}), json!({"token":token})];
+    for (field, invalid) in [
+        ("/outcome", json!("verified")),
+        ("/definition", json!({})),
+        ("/definition/line", json!(0)),
+        ("/definition/path", json!("other.ts")),
+        ("/summary/new_name", json!("other")),
+        ("/summary/old_name", json!("other")),
+        ("/token", json!("bad")),
+        ("/result", json!({})),
+        ("/review/locations", Value::Null),
+    ] {
+        let mut bad = plan.clone();
+        *bad.pointer_mut(field).unwrap() = invalid;
+        replies.push(bad);
+    }
+    let count = replies.len();
+    let responder = stale_daemon(&f, replies);
+    for _ in 0..count {
+        let response = f.rename(&["old", "updated", "--preview", "--from", "a.ts"]);
+        assert!(!response.status.success() && response.stdout.is_empty());
+        let err = f.mcp(
+            json!({"op":"rename","name":"old","new_name":"updated","file":"a.ts"}),
+            true,
+        );
+        assert!(!err.as_str().unwrap().contains(token));
+    }
     responder.join().unwrap();
 }
 

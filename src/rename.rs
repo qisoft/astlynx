@@ -445,7 +445,7 @@ pub fn render(answer: &Value) -> String {
     if let Some(token) = answer["token"].as_str() {
         let _ = write!(
             out,
-            "\nReview all replacement sites above (1-based line:UTF-16 column) before applying.\nToken: {token}"
+            "\nReview all replacement sites above (1-based line:UTF-16 column) and warnings.\nOnly after approval, run astlynx apply ROOT TOKEN or use MCP op apply with the same root and token. Apply verifies all written files.\nToken: {token}"
         );
     }
     out
