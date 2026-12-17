@@ -20,6 +20,7 @@ fn route_lexical_is_bounded_and_skips_indexing() {
 
     let result = route(&s, "rareWidget", "references", "10");
     assert_eq!(result["strategy"], "lexical");
+    assert_eq!(result["evidence"], "inferred");
     assert_eq!(result["items"].as_array().unwrap().len(), 2);
     assert_eq!(result["items"][0]["line"], 2);
     assert_eq!(result["items"][0]["column"], 9);
@@ -200,4 +201,31 @@ fn route_cli_and_mcp_share_text_json_and_validation() {
     for r in &replies[3..] {
         assert_eq!(r["isError"], true);
     }
+}
+
+#[test]
+fn route_generic_method_is_a_second_declaration() {
+    let s = Sandbox::new();
+    s.write(
+        "store.ts",
+        "function save() {} class Store { save<T>(value: T) {} }",
+    );
+    let result = route(&s, "save", "locate", "1");
+    assert_eq!(result["strategy"], "graph");
+    assert_eq!(result["ambiguity"], "multiple definitions");
+    assert_eq!(result["truncated"], true);
+}
+
+#[test]
+fn route_discloses_bounded_partial_extraction() {
+    let s = Sandbox::new();
+    let nested = format!("{}target(){}", "(".repeat(260), ")".repeat(260));
+    s.write("deep.ts", &nested);
+    s.write("other.ts", &nested);
+    let result = route(&s, "target", "rename", "1");
+    assert_eq!(result["partial_extraction"][0]["path"], "deep.ts");
+    assert_eq!(result["partial_extraction"].as_array().unwrap().len(), 1);
+    assert_eq!(result["coverage_truncated"], true);
+    assert_eq!(result["incomplete"], true);
+    assert!(astlynx::route::render(&result).contains("deep.ts"));
 }

@@ -70,8 +70,17 @@ pub(crate) fn plan(root: &Path, modules: &[languages::Language], q: &Value) -> R
 // declaration, let the parser handle methods, overloads and shadowing.
 fn declaration_hint(before: &str, after: &str) -> bool {
     // Method declarations can share a spelling with a free function.
+    // Look past type parameters in signatures such as save<T>(value: T).
+    let after = after.trim_start();
+    let after = if after.starts_with('<') {
+        after
+            .split_once('(')
+            .filter(|(params, _)| params.trim_end().ends_with('>'))
+            .map_or(after, |(params, _)| &after[params.len()..])
+    } else {
+        after
+    };
     if after
-        .trim_start()
         .strip_prefix('(')
         .and_then(|s| s.split_once(')'))
         .is_some_and(|(_, tail)| tail.trim_start().starts_with(['{', ':']))
@@ -103,20 +112,7 @@ fn probe(
     task: &str,
     limit: usize,
 ) -> Result<Plan> {
-    let walk = ignore::WalkBuilder::new(root)
-        .hidden(false)
-        .follow_links(false)
-        .require_git(false)
-        .git_global(false)
-        .parents(false)
-        .filter_entry(|e| {
-            e.depth() == 0
-                || !e
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|p| index::IGNORED.contains(&p))
-        })
-        .build();
+    let walk = scan::source_walk(root);
     let mut hits = vec![];
     let mut declarations = 0;
     let mut remaining = MAX_BYTES;
@@ -192,7 +188,7 @@ fn probe(
     hits.truncate(limit);
     Ok(Plan::Lexical(
         json!({"strategy":"lexical","task":task,"name":name,"reason":reason,
-        "ambiguity":"unknown","evidence":"text","basis":"Exact spellings may include comments, strings and unrelated symbols. Aliases may be missing.",
+        "ambiguity":"unknown","evidence":"inferred","basis":"Exact spellings may include comments, strings and unrelated symbols. Aliases may be missing.",
         "item_kind":"text","items":hits,"truncated":truncated,"scan_incomplete":incomplete}),
     ))
 }
@@ -222,6 +218,14 @@ pub(crate) fn graph_result(graph: &graph::Graph, q: &Value, reason: &str) -> Res
         let calls = read("callers")?;
         result["truncated"] = json!(result["truncated"] == true || calls["truncated"] == true);
         result["calls"] = calls;
+    }
+    // Deeply nested syntax can hide references even when every row fits.
+    let mut coverage = graph.rows("coverage", "", None, limit + 1)?;
+    if !coverage.is_empty() {
+        result["incomplete"] = json!(true);
+        result["coverage_truncated"] = json!(coverage.len() > limit);
+        coverage.truncate(limit);
+        result["partial_extraction"] = Value::Array(coverage);
     }
     result["ambiguity"] = json!(ambiguity);
     result["strategy"] = json!("graph");
@@ -264,6 +268,21 @@ pub fn render(result: &Value) -> String {
             if let Some(check) = row.get("verification") {
                 let _ = write!(out, "\n  LSP {check}");
             }
+        }
+    }
+    if let Some(coverage) = result["partial_extraction"].as_array() {
+        out.push_str("\nIncomplete parser coverage");
+        for site in coverage {
+            let _ = write!(
+                out,
+                "\n  {}:{} {}",
+                strv(site, "path"),
+                site["line"],
+                strv(site, "detail")
+            );
+        }
+        if result["coverage_truncated"] == true {
+            out.push_str("\n... more coverage gaps");
         }
     }
     if result["truncated"] == true {

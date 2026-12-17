@@ -39,6 +39,8 @@ The probe considers up to 8,192 walk entries and reads at most 16 MiB of source,
 - `item_kind` describes the primary `items`. Each location has a relative path, a one-based line and a one-based UTF-8 byte column. Lexical rows include `declaration_hint`. Graph results can include a separate `definitions` array and direct calls under `calls.items`. Calls may overlap references or expose aliases.
 - `--limit` sets rows per section from 1 to 500, default 40. Check `truncated` for omitted rows, traversal bounds or a partial probe. Also check lexical `scan_incomplete` and any graph `skipped` paths. Missing candidates do not prove absence.
 
+When the parser reports extraction gaps, graph results set `incomplete` and list the affected sites in `partial_extraction`. The same per-section limit applies here. `coverage_truncated` indicates additional gaps beyond that limit.
+
 ## Optional verification
 
 Only `--verify-lsp` (MCP `verify_lsp: true`) requests a language server. This selects the graph and checks the first returned name-only call using the existing definition verifier after the index transaction. For impact, inspect `items`. For other tasks, inspect `calls.items`. No eligible call means no provider starts. A check can start subprocesses and try fallback providers. Use `--provider CMD` (MCP `provider`) with verification to select a configured command.
