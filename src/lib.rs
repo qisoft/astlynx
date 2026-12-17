@@ -42,6 +42,7 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path, default: T) -> Result<
 }
 pub use memory::budget;
 pub struct Ledger {
+    lsp: lsp::Pool,
     handles: handles::Cache,
     scans: scan::Cache,
     watches: watch::Cache,
@@ -52,6 +53,7 @@ pub struct Ledger {
 impl Ledger {
     pub fn new(home: PathBuf) -> Self {
         Self {
+            lsp: Default::default(),
             handles: Default::default(),
             scans: Default::default(),
             watches: Default::default(),
@@ -62,6 +64,15 @@ impl Ledger {
     }
     pub fn query(&self, q: &Value) -> Result<Value> {
         handles::validate(q)?;
+        if let Some(reuse) = q.get("reuse_lsp") {
+            ensure!(reuse.is_boolean(), "reuse_lsp must be boolean");
+            ensure!(
+                reuse == false
+                    || matches!(strv(q, "op"), "lsp" | "rename")
+                    || q["verify_lsp"] == true,
+                "reuse_lsp requires lsp, rename preview or verify_lsp"
+            );
+        }
         let exclusive = matches!(
             strv(q, "op"),
             "compact" | "clean" | "edit" | "apply" | "rename" | "index" | "verify"
@@ -146,7 +157,7 @@ impl Ledger {
             );
         }
         if op == "lsp" {
-            return lsp::run(&self.home, &root, q, &modules, None);
+            return lsp::run(self, &root, q, &modules, None);
         }
         let route_reason = if matches!(op, "route" | "find") {
             match route::plan(&root, &modules, q)? {
@@ -216,7 +227,10 @@ impl Ledger {
             "edit" => {
                 return rename::explicit::preview(tx, &self.home, &root, &status, q, &modules)
             }
-            "apply" => return rename::apply(tx, &self.home, &root, &status, q, &modules),
+            "apply" => {
+                let _guard = self.lsp.invalidate()?;
+                return rename::apply(tx, &self.home, &root, &status, q, &modules);
+            }
             "rename" => {
                 let graph = graph::Graph {
                     row_time: Default::default(),
@@ -229,7 +243,7 @@ impl Ledger {
                 let request = rename::resolve(&graph, q)?;
                 tx.commit()?;
                 let mut v = lsp::run(
-                    &self.home,
+                    self,
                     &root,
                     &request,
                     &modules,
@@ -311,9 +325,9 @@ impl Ledger {
             }
         }
         if check {
-            cross_check::verification(&self.home, &root, &modules, q, &mut result);
+            cross_check::verification(self, &root, &modules, q, &mut result);
         } else if q["verify_lsp"] == true && matches!(op, "callers" | "callees" | "impact") {
-            graph::verify_call(&self.home, &root, &modules, q, &mut result);
+            graph::verify_call(self, &root, &modules, q, &mut result);
         }
         if op == "route" && q["verify_lsp"] == true {
             let sites = if q["task"] == "impact" {
@@ -321,7 +335,7 @@ impl Ledger {
             } else {
                 &mut result["calls"]
             };
-            graph::verify_call(&self.home, &root, &modules, q, sites);
+            graph::verify_call(self, &root, &modules, q, sites);
         }
         Ok(result)
     }

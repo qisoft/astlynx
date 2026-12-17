@@ -175,6 +175,10 @@ fn mcp_schema_validation_text_and_opt_in_lsp() {
         schema["tools"][0]["inputSchema"]["properties"]["cross_check"]["type"],
         "boolean"
     );
+    assert_eq!(
+        schema["tools"][0]["inputSchema"]["properties"]["reuse_lsp"]["type"],
+        "boolean"
+    );
     let text = request("tools/call", json!({"format":"text"}));
     assert!(text["content"][0]["text"]
         .as_str()
@@ -199,6 +203,7 @@ fn mcp_schema_validation_text_and_opt_in_lsp() {
         json!({"name":"*"}),
         json!({"provider":"python3"}),
         json!({"verify_lsp":1}),
+        json!({"reuse_lsp":true}),
     ] {
         assert_eq!(request("tools/call", bad)["isError"], true);
     }
@@ -246,12 +251,21 @@ while True:
     let v = s.query_with(&s.root, "references", "save", CHECK);
     assert_eq!(v["cross_check"]["lsp"], "not_requested");
     assert!(!log.exists());
-    let v = s.query_with(
-        &s.root,
-        "references",
-        "save",
-        &["--cross-check", "--verify-lsp", "--provider", "python3"],
-    );
+    let verify = || {
+        s.query_with(
+            &s.root,
+            "references",
+            "save",
+            &[
+                "--cross-check",
+                "--verify-lsp",
+                "--reuse-lsp",
+                "--provider",
+                "python3",
+            ],
+        )
+    };
+    let v = verify();
     assert_eq!(v["cross_check"]["lsp"], "response", "{v}");
     assert_eq!(
         v["items"][0]["verification"]["result"]["uri"],
@@ -263,6 +277,8 @@ while True:
         serde_json::from_slice::<Value>(&fs::read(log).unwrap()).unwrap(),
         json!({"line":0,"character":6})
     );
+    assert_eq!(v["items"][0]["verification"]["lsp_reused"], false);
+    assert_eq!(verify()["items"][0]["verification"]["lsp_reused"], true);
 }
 
 #[test]

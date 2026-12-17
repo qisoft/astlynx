@@ -68,6 +68,7 @@ fn route_collisions_survive_small_limits_and_lsp_is_explicit() {
             "--task",
             "references",
             "--verify-lsp",
+            "--reuse-lsp",
             "--provider",
             "no-such-provider",
         ],

@@ -1,9 +1,8 @@
 use super::*;
 
-/// A provider starts a fresh process for every request. Bound the optional
-/// check to one ambiguous site and run it outside the index transaction.
+/// Check at most one ambiguous site outside the index transaction.
 pub(crate) fn verify_call(
-    home: &Path,
+    ledger: &Ledger,
     root: &Path,
     modules: &[languages::Language],
     q: &Value,
@@ -15,11 +14,11 @@ pub(crate) fn verify_call(
     else {
         return;
     };
-    verify_site(home, root, modules, q, site);
+    verify_site(ledger, root, modules, q, site);
 }
 
 pub(crate) fn verify_site(
-    home: &Path,
+    ledger: &Ledger,
     root: &Path,
     modules: &[languages::Language],
     q: &Value,
@@ -32,8 +31,8 @@ pub(crate) fn verify_site(
         let (line, column) = position(&text, site, q["op"] == "references")
             .context("source expression changed or incomplete")?;
         let request = json!({"op":"lsp", "file":site["path"], "line":line, "column":column,
-            "method":"definition", "provider":q["provider"]});
-        lsp::run(home, root, &request, modules, None)
+            "method":"definition", "provider":q["provider"], "reuse_lsp":q["reuse_lsp"]});
+        lsp::run(ledger, root, &request, modules, None)
     };
     site["verification"] = check().unwrap_or_else(|e| json!({"unavailable":[e.to_string()]}));
 }

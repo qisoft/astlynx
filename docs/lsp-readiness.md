@@ -1,6 +1,6 @@
 # How complete are LSP references on startup?
 
-Astlynx starts a fresh language server for each semantic query and opens only the requested document. A current parser index, an LSP initialization response and a successful references request answer different questions. The graph records syntax candidates. Initialization tells us which operations the server supports. A successful response tells us which locations that server returned at that moment. None of these establishes workspace-wide completeness.
+By default, Astlynx starts a fresh language server for each semantic query and opens only the requested document. A current parser index, an LSP initialization response and a successful references request answer different questions. The graph records syntax candidates. Initialization tells us which operations the server supports. A successful response tells us which locations that server returned at that moment. None of these establishes workspace-wide completeness.
 
 ## Reading a result
 

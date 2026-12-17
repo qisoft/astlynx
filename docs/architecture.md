@@ -20,7 +20,15 @@ SQLite stores each content digest in the blob catalog. Facts refer to an integer
 
 SQLite cache is capped at about 8 MiB per connection. Each root retains up to 256 effect memos. Old blobs are collected by clean. SQLite may retain free pages. Unused previews remain in the private directory until removed. Use a separate data directory for sensitive runs and retire it after stopping its daemon. No source or project is uploaded by Astlynx.
 
-`ASTLYNX_WORKERS` controls concurrent request slots (default 6, range 1–32). One semantic worker runs at a time. It starts on demand and is unloaded immediately, including its process group. This avoids resident duplicate language servers and trades latency for isolation.
+`ASTLYNX_WORKERS` controls concurrent request slots (default 6, range 1–32). One semantic worker runs at a time. By default each request starts a server on demand and unloads its process group immediately. [Session reuse](cli.md#reusing-a-language-server) can retain one worker between requests.
+
+### Language server sessions
+
+Each Ledger has a single serialized slot. An opted-in query fingerprints the canonical checkout root, language ID, selected provider (including arguments and effective initialization options), process tree limit, executable path and file stamp, and workspace metadata before starting or reusing a process. The walk includes ignored files and installed dependencies under the root. It skips `.git`. A broken link or a link outside the scanned tree disables reuse. In-tree targets are already covered by the walk. It hashes paths, device and inode numbers, sizes, change times and modification times. An error, more than 500,000 entries or a scan exceeding the two-second budget disables reuse for that request. The budget is checked between entries. Large trees can cost more to scan than a fresh start.
+
+The client checks the open document against its content hash before querying the same URI again. Switching documents closes the previous buffer and opens the new file from disk. Every query resets its deadline and counters and uses fresh wire IDs. A failed request discards the worker. Apply clears the slot and excludes LSP requests while writing. Idle cleanup checks once per second and releases the whole process group after 30 seconds idle or five minutes of session age. Active requests finish under their own deadline. Stopping the daemon releases the slot before acknowledging shutdown.
+
+External dependencies loaded without a workspace symlink, compiler installations, unreliable file stamps and concurrent changes can escape detection. Use cold requests when those inputs change. Restart the daemon for changes to its environment. A warm provider can still be indexing. Reference completeness remains unknown, and every rename preview and approved apply retains its usual validation.
 
 ### Memory limits and provider failures
 

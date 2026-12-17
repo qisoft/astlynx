@@ -323,6 +323,19 @@ Inputs use 1-based line and UTF-16 column. Raw LSP ranges are zero-based UTF-16.
 
 See [reviewing a rename](rename.md) for unique definition lookup, grouped previews and automatic verification. The existing `apply ROOT TOKEN` command accepts the same token. Rename checks prepareRename when advertised, limits edits to ordinary indexed files and checks hashes again at apply time. Use a recoverable working tree. Each replacement is atomic per file. A crash or competing writer can leave a partial multi-file change. Review diffs and run project checks. No parser-based write fallback is provided.
 
+### Reusing a language server
+
+For several queries in the same trusted checkout, pass `--reuse-lsp` on **each** request or set MCP `"reuse_lsp": true`. For example, look up references and preview a rename with the same provider.
+
+```sh
+astlynx lsp "$root" orders.ts 1 11 references --reuse-lsp --json
+astlynx rename "$root" persist store --preview --from orders.ts --reuse-lsp --json
+```
+
+The optional flag also works alongside `--verify-lsp`. It never enables verification by itself or authorizes writes. Successful opted-in LSP responses include `lsp_reused`, including in a preview or a site's verification. Each request asks the provider for a fresh result. Diagnostics always start cold to collect new publications.
+
+The daemon keeps at most one server for up to 30 seconds idle and five minutes overall. Changing the root, provider, options or workspace files can trigger a cold start. Omit the flag for a fresh worker, especially after external dependency changes or on filesystems with unreliable timestamps. See [freshness limits](architecture.md#language-server-sessions). Run `astlynx stop` to release the server immediately.
+
 ## MCP
 
 Point a stdio client at the absolute executable with argument `mcp`. Example Codex configuration, shown for manual use only:

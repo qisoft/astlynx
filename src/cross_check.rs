@@ -267,7 +267,7 @@ pub(crate) fn attach(
 }
 
 pub(crate) fn verification(
-    home: &Path,
+    ledger: &Ledger,
     root: &Path,
     modules: &[languages::Language],
     q: &Value,
@@ -282,7 +282,7 @@ pub(crate) fn verification(
     let status = if q["verify_lsp"] != true {
         "not_requested"
     } else if let Some(site) = eligible {
-        graph::verify_site(home, root, modules, q, site);
+        graph::verify_site(ledger, root, modules, q, site);
         let verification = &site["verification"];
         let result = &verification["result"];
         if verification.get("unavailable").is_some() {
