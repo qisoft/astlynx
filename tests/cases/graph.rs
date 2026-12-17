@@ -207,3 +207,262 @@ fn scoped_edges_follow_reexports_to_the_original_declaration() {
     assert_eq!(v["items"][0]["target"]["name"], "persist");
     assert_eq!(v["items"][0]["match"], "import");
 }
+
+#[test]
+fn impact_tracks_lexical_this_through_named_arrows_only() {
+    let s = Sandbox::new();
+    s.write("array.ts", "export function arrayInsert2() {}");
+    s.write(
+        "timer.ts",
+        r#"import {arrayInsert2} from './array';
+class TimerScheduler {
+  add() { this.addToQueue() }
+  private addToQueue() { arrayInsert2() }
+  schedule() {
+    const callback = () => { this.addToQueue() }
+    const nested = () => () => this.addToQueue()
+    const ordinary = function() { this.addToQueue() }
+    setTimeout(function() { this.addToQueue() })
+    function rebind(this: Other) { return () => this.addToQueue() }
+    const obj = { run() { const callback = () => this.addToQueue() } }
+    class Other { addToQueue() {} run() { const callback = () => this.addToQueue() } }
+    callback()
+  }
+  static wrong() { const callback = () => this.addToQueue() }
+}
+class Other { addToQueue() {} run() { const callback = () => this.addToQueue() } }
+class Rebound { addToQueue() {} run(this: Other) { const callback = () => this.addToQueue() } }
+"#,
+    );
+    let args = ["--from", "array.ts", "--depth", "2"];
+    let v = query(&s, "impact", "arrayInsert2", &args);
+    let rows = v["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 4, "{v}");
+    assert_eq!(rows[0]["depth"], 1);
+    assert_eq!(rows[0]["parent"], Value::Null);
+    assert_eq!(rows[2]["owner"], "callback@6:11");
+    for (row, line) in rows[1..].iter().zip([3, 6, 7]) {
+        assert_eq!(row["line"], line);
+        assert_eq!(row["match"], "receiver");
+        assert_eq!(row["target"]["line"], 4);
+        assert_eq!(row["depth"], 2);
+        assert_eq!(row["parent"], 1);
+    }
+    let callers = s.get("callers", "addToQueue");
+    for line in [8, 9, 10, 11, 15, 18] {
+        assert!(
+            callers["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["line"] == line && r["match"] == "name"),
+            "{callers}"
+        );
+    }
+    for line in [12, 17] {
+        assert!(
+            callers["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["line"] == line && r["target"]["line"] == line),
+            "{callers}"
+        );
+    }
+    let callees = s.get("callees", "callback");
+    assert!(callees["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["line"] == 6 && r["target"]["line"] == 4));
+}
+
+#[test]
+fn impact_scope_limits_every_hop_before_paging_and_preserves_binding() {
+    let s = Sandbox::new();
+    fs::create_dir(s.root.join("src")).unwrap();
+    fs::create_dir(s.root.join("src-extra")).unwrap();
+    s.write("api.ts", "export function leaf(){}");
+    s.write(
+        "src-extra/early.ts",
+        "import {leaf} from '../api'; export function outside(){leaf()}",
+    );
+    s.write("src/a.ts", "import {leaf} from '../api'; import {outside} from '../src-extra/early'; export function mid(){leaf()} function skip(){outside()}");
+    s.write(
+        "src/b.ts",
+        "import {mid} from './a'; function entry(){mid()} function top(){entry()}",
+    );
+    let run = |depth: &str, limit: &str| {
+        query(
+            &s,
+            "impact",
+            "leaf",
+            &[
+                "--scope", "src/", "--from", "api.ts", "--depth", depth, "--limit", limit,
+            ],
+        )
+    };
+    let first = run("1", "1");
+    assert_eq!(first["truncated"], false, "{first}");
+    assert_eq!(first["items"][0]["path"], "src/a.ts");
+    assert_eq!(first["items"][0]["depth"], 1);
+    let limited = run("2", "1");
+    assert_eq!(limited["truncated"], true);
+    assert_eq!(limited["items"], first["items"]);
+    let second = run("2", "2");
+    assert_eq!(second["truncated"], false, "{second}");
+    assert_eq!(second["items"][1]["parent"], 1);
+    assert_eq!(second["items"][1]["depth"], 2);
+    let all = query(&s, "impact", "leaf", &["--scope", "src"]);
+    assert_eq!(all["items"].as_array().unwrap().len(), 3, "{all}");
+    assert_eq!(all["items"][2]["parent"], 2);
+    assert_eq!(all["items"][2]["depth"], 3);
+    let default = s.get("impact", "leaf");
+    assert_eq!(default["items"].as_array().unwrap().len(), 5);
+    assert!(default["items"][0].get("depth").is_none());
+    for flags in [vec![], vec!["--context", "0"], vec!["--max-tokens", "4096"]] {
+        let mut args = vec!["leaf", "--depth", "2", "--scope", "src/"];
+        args.extend(flags);
+        let text = report(&s, "impact", &args);
+        assert!(text.contains("depth=2 parent=#1"), "{text}");
+    }
+}
+
+#[test]
+fn impact_rejects_unsafe_scopes_and_invalid_modes() {
+    let s = Sandbox::new();
+    s.write("a.ts", "function leaf(){}");
+    std::os::unix::fs::symlink(s.dir.path(), s.root.join("escape")).unwrap();
+    for scope in [
+        "",
+        "..",
+        "escape",
+        "a.ts",
+        "missing",
+        "/tmp",
+        "a/../",
+        "C:\\dir",
+        "..\\repo",
+        s.root.to_str().unwrap(),
+    ] {
+        assert!(
+            !s.cmd()
+                .arg("impact")
+                .arg(&s.root)
+                .args(["leaf", "--scope", scope])
+                .output()
+                .unwrap()
+                .status
+                .success(),
+            "{scope}"
+        );
+    }
+    for (op, args) in [
+        ("impact", ["leaf", "--depth", "0"]),
+        ("impact", ["leaf", "--depth", "33"]),
+        ("impact", ["--changed", "--depth", "2"]),
+        ("callers", ["leaf", "--scope", "."]),
+    ] {
+        assert!(!s
+            .cmd()
+            .arg(op)
+            .arg(&s.root)
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+}
+
+#[test]
+fn mcp_impact_preserves_parent_ranks_across_weak_sites_and_cycles() {
+    let s = Sandbox::new();
+    fs::create_dir(s.root.join("src")).unwrap();
+    s.write("src/app.ts", "function leaf(){ top() } function early(){ unknown.leaf() } function mid(){ leaf() } function top(){ mid() }");
+    s.write(
+        "other.ts",
+        "import { leaf } from './src/app'; function omitted(){ leaf() }",
+    );
+    let mut child = s
+        .cmd()
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    writeln!(input, "{}", json!({"id":1,"method":"tools/list"})).unwrap();
+    for depth in [
+        json!(32),
+        json!(1),
+        json!(2),
+        json!(0),
+        json!("2"),
+        Value::Null,
+    ] {
+        let args = json!({"root":s.root,"op":"impact","name":"leaf","depth":depth,"scope":"src/","format":if depth == 2 {"text"} else {"json"}});
+        writeln!(
+            input,
+            "{}",
+            json!({"id":2,"method":"tools/call","params":{"name":"astlynx","arguments":args}})
+        )
+        .unwrap();
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let replies: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["result"].take())
+        .collect();
+    assert_eq!(replies.len(), 7);
+    let schema = &replies[0]["tools"][0]["inputSchema"]["properties"];
+    assert_eq!(schema["scope"]["type"], "string");
+    assert_eq!(schema["depth"]["maximum"], 32);
+    let body = |i: usize| replies[i]["content"][0]["text"].as_str().unwrap();
+    let full: Value = serde_json::from_str(body(1)).unwrap();
+    let rows = full["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 4, "{full}");
+    assert_eq!(rows[1]["parent"], 1);
+    assert_eq!(rows[2]["parent"], 2);
+    assert_eq!(rows[2]["depth"], 3);
+    assert_eq!(rows[3]["match"], "name");
+    assert_eq!(rows[3]["depth"], 1);
+    assert_eq!(full["truncated"], false);
+    let first: Value = serde_json::from_str(body(2)).unwrap();
+    assert_eq!(first["items"], json!([rows[0], rows[3]]));
+    assert!(body(3).contains("depth=2 parent=#1"));
+    assert!(!body(3).contains("depth=3"));
+    assert!(replies[4..].iter().all(|r| r["isError"] == true));
+}
+
+#[test]
+fn scoped_impact_applies_the_directory_before_the_fact_window() {
+    let s = Sandbox::new();
+    fs::create_dir(s.root.join("src")).unwrap();
+    s.write("noise.ts", &"obj.leaf();\n".repeat(4097));
+    s.write("src/target.ts", "function leaf(){} function mid(){leaf()}");
+    let v = query(&s, "impact", "leaf", &["--scope", "src/", "--limit", "1"]);
+    assert_eq!(v["truncated"], false, "{v}");
+    assert_eq!(v["items"][0]["path"], "src/target.ts");
+}
+
+#[test]
+fn javascript_method_defaults_capture_this_but_parameters_named_self_do_not() {
+    let s = Sandbox::new();
+    s.write(
+        "app.js",
+        r#"class Store {
+  save() {}
+  start(cb = () => this.save()) {
+    items.forEach((self) => self.save())
+  }
+}"#,
+    );
+    let v = s.get("callers", "save");
+    assert_eq!(v["items"][0]["line"], 3, "{v}");
+    assert_eq!(v["items"][0]["match"], "receiver");
+    assert_eq!(v["items"][1]["match"], "name");
+}

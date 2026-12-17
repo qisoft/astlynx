@@ -83,6 +83,14 @@ impl Ledger {
         if op == "batch" {
             batch::validate(q)?;
         }
+        ensure!(
+            q.get("scope").is_none() || (op == "impact" && q["changed"] != true),
+            "scope requires a symbol impact query"
+        );
+        ensure!(
+            op != "impact" || q["changed"] != true || q.get("depth").is_none(),
+            "impact depth requires a symbol query"
+        );
         let context = context::parse(q)?;
         let watched = q["watch"] == true;
         ensure!(
