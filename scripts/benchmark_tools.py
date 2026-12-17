@@ -208,11 +208,15 @@ class Tools:
             self.semantic("find_symbol", self.name)
 
     def invoke(self, op, *args):
+        if self.first and op not in self.first:
+            raise ValueError("mandatory first search required")
         if op == "read":
             (path,) = args
             lines = self.file(path).read_text().splitlines()
             return "\n".join(f"{i}:{line}" for i, line in enumerate(lines, 1))
         if op == "edit":
+            if self.task != "rename":
+                raise ValueError("read-only task")
             path, line, old, new = args
             file = self.file(path)
             lines = file.read_text().splitlines(keepends=True)
@@ -228,7 +232,7 @@ class Tools:
                 session.close()
             return "edited"
 
-        if op not in self.allowed or (self.first and op not in self.first):
+        if op not in self.allowed:
             raise ValueError("navigation denied")
         if op in LSP:
             result = self.semantic(op, *args)

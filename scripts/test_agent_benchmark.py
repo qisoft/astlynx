@@ -60,10 +60,28 @@ class ProtocolTests(unittest.TestCase):
             with bench.project("unused", "rg", "rename", name, "plain") as fresh:
                 self.assertTrue(bench.verify(fresh.root, name, "locate", ["orders.ts:2"]))
 
+    @patch.object(Tools, "run", return_value="{}")
+    def test_first_action_precedes_edits_and_reads(self, _run):
+        for regime, action in [("adaptive", ["route"]), ("astlynx-first", ["definitions", "save"])]:
+            with bench.project("bin", regime, "rename", "save", "plain") as t:
+                with self.assertRaises(ValueError):
+                    t.invoke("edit", "orders.ts", 2, "save", "persistOrder")
+                with self.assertRaises(ValueError):
+                    t.invoke("read", "orders.ts")
+                t.invoke(*action)
+                self.assertIn("save", t.invoke("read", "orders.ts"))
+                t.invoke("edit", "orders.ts", 2, "save", "persistOrder")
+
     def test_capabilities(self):
         for regime, allowed in REGIMES.items():
             with bench.project("unused", regime, "references", "save", "plain") as t:
-                self.assertIn("save", t.invoke("read", "orders.ts"))
+                if t.first:
+                    with self.assertRaises(ValueError):
+                        t.invoke("read", "orders.ts")
+                else:
+                    self.assertIn("save", t.invoke("read", "orders.ts"))
+                with self.assertRaises(ValueError):
+                    t.invoke("edit", "orders.ts", 2, "save", "updated")
                 self.assertNotIn("OPENAI_API_KEY", t.env)
                 for action in [
                     ["shell", "whoami"],
@@ -186,6 +204,26 @@ class AccountingTests(unittest.TestCase):
                 messages = send.call_args.args[2]
                 self.assertIn("export function archiveOrder", messages[2]["content"])
             return row
+
+    def test_malformed_provider_data_fails_only_one_attempt(self):
+        for payload in [None, [], {"usage": [1]}, {"usage": {"total_tokens": "many"}}]:
+            row = self.run_stub("codex", [payload])
+            self.assertEqual(row["status"], "invalid_response")
+            self.assertIsNone(row["total_tokens"])
+            self.assertEqual(row["model_calls"], 1)
+
+    @patch.object(Tools, "warm", side_effect=TimeoutError)
+    def test_failed_warmup_does_not_hide_measured_spend(self, _warm):
+        args = bench.parse()
+        args.provider = "codex"
+        failed = bench.attempt(args, "rg", "locate", "unique", "warm", "plain", 1)
+        self.assertEqual(failed["status"], "infrastructure_error")
+        self.assertEqual(failed["cost_usd"], 0)
+        self.assertEqual(failed["model_calls"], 0)
+        success = self.run_stub("codex", [codex('["done",["orders.ts:2"]]')])
+        self.assertEqual(
+            bench.summarize([failed, success])["tokens_per_success_including_failures"], 15
+        )
 
     def test_failed_attempts_and_missing_usage(self):
         success = self.run_stub(

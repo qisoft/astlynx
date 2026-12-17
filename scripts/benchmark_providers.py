@@ -2,6 +2,7 @@
 
 import http.client
 import json
+import math
 import os
 
 KEYS = {"codex": "OPENAI_API_KEY", "claude": "ANTHROPIC_API_KEY"}
@@ -21,14 +22,28 @@ def complete_sum(values):
 
 def usage(provider, data, rates=None):
     """Normalize inclusive input. Missing counters must survive aggregation."""
-    raw = data.get("usage") or {}
+    if not isinstance(data, dict):
+        raise TypeError("expected a provider response object")
+    raw = data.get("usage", {})
+    if not isinstance(raw, dict):
+        raise TypeError("invalid usage")
+    details = raw.get("input_tokens_details", {})
+    if not isinstance(details, dict):
+        raise TypeError("invalid input details")
+    for counters in (raw, details):
+        for key, value in counters.items():
+            if (
+                key.endswith("_tokens")
+                and value is not None
+                and (type(value) is not int or value < 0)
+            ):
+                raise ValueError("invalid token counter")
     inputs, outputs = raw.get("input_tokens"), raw.get("output_tokens")
     if provider == "claude":
         read = raw.get("cache_read_input_tokens")
         write = raw.get("cache_creation_input_tokens")
         inputs = complete_sum([inputs, read, write])
     else:
-        details = raw.get("input_tokens_details") or {}
         read = details.get("cached_tokens")
         write = details.get("cache_write_tokens")
 
@@ -36,6 +51,8 @@ def usage(provider, data, rates=None):
     if total is None:
         total = complete_sum([inputs, outputs])
     cost = raw.get("cost_usd")
+    if cost is not None and (type(cost) not in (int, float) or not math.isfinite(cost) or cost < 0):
+        raise ValueError("invalid usage cost")
     if cost is None and rates and None not in (inputs, outputs, read):
         # The standard OpenAI input rate includes uncached writes. Claude
         # reports writes separately. The user supplies effective rates.

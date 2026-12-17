@@ -69,10 +69,10 @@ Target the order storage function {tools.name}. Exclude the theme function.
 {TASKS[tools.task]} Ignore comments, strings and unrelated names.
 Reply with exactly one JSON array per turn, no prose or fences.
 ["read",file] reads a numbered file. ["edit",file,line,old,new] replaces one
-whole identifier on one line. Positions are 1-based. ["done",["file.ts:line",...]]
+whole identifier on one line for rename tasks only. Positions are 1-based. ["done",["file.ts:line",...]]
 finishes with the complete list of unique sites. Do not execute code.
 Allowed navigation: {", ".join(tools.allowed)}.
-{("First navigation required: " + " or ".join(tools.first)) if tools.first else ""}
+{("First action required before read, edit or done: " + " or ".join(tools.first)) if tools.first else ""}
 ["rg",name] searches literal text. ["find_symbol",name] searches LSP symbols
 (raw URI ranges are zero-based). ["find_references",file,line,column] and
 ["go_to_definition",file,line,column] query LSP. Astlynx accepts
@@ -226,9 +226,12 @@ def attempt(args, regime, task, naming, start, context, trial):
         finally:
             if begin is not None:
                 row["elapsed_ms"] = round((time.perf_counter() - begin) * 1000, 3)
+    usage = totals(row["requests"])
+    if args.provider != "replay" and not row["requests"]:
+        usage = dict.fromkeys(api.METRICS, 0)
     return dict(
         row,
-        **totals(row["requests"]),
+        **usage,
         tool_calls=len(row["calls"]),
         model_calls=len(row["requests"]),
     )
