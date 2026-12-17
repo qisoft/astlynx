@@ -1,5 +1,5 @@
 use anyhow::{bail, ensure, Context, Result};
-use astlynx::{batch, Ledger};
+use astlynx::{batch, route, Ledger};
 use serde_json::{json, Value};
 use std::{
     env, fs,
@@ -20,7 +20,7 @@ use std::{
 };
 mod output;
 
-const OPS:&str="batch languages index status verify clean compact doctor symbols definitions references types implementations imports callers callees impact diagnostics diff review tests path explain effects purity determinism idempotence transactions invariants dependency lsp rename apply";
+const OPS:&str="batch languages index status verify clean compact doctor symbols definitions references types implementations imports callers callees impact diagnostics diff review tests path explain effects purity determinism idempotence transactions invariants dependency lsp rename apply route";
 fn home() -> Result<PathBuf> {
     let p =
         if let Some(path) = env::var_os("ASTLYNX_HOME").or_else(|| env::var_os("SEMLEDGER_HOME")) {
@@ -172,7 +172,11 @@ fn call(home: &Path, q: Value) -> Result<Value> {
 fn mcp_output(home: &Path, q: Value) -> Result<String> {
     let view = output::View::parse(&q, false)?;
     let trace_text = matches!(q["op"].as_str(), Some("path" | "explain")) && q["format"] == "text";
+    let route_text = q["op"] == "route" && q["format"] == "text";
     let v = call(home, q)?;
+    if route_text {
+        return Ok(route::render(&v));
+    }
     if trace_text {
         return Ok(render_trace(&v));
     }
@@ -222,6 +226,7 @@ fn mcp(home: &Path) -> Result<()> {
                 }]});
                 output::extend_schema(&mut tools["tools"][0]["inputSchema"]["properties"]);
                 let fields = &mut tools["tools"][0]["inputSchema"]["properties"];
+                fields["task"] = json!({"type":"string","enum":route::TASKS,"description":"Required with name for route. Rename analysis is read-only. verify_lsp opts into checking one ambiguous call."});
                 fields["verify_lsp"] = json!({"type":"boolean","description":"Verify the first ambiguous call in callers, callees or impact using a language server."});
                 fields["file"]["description"]=json!("Select the declaration file for callers, callees and impact, or the source or importer for other queries.");
                 astlynx::context::extend_schema(fields);
@@ -258,6 +263,7 @@ fn main() -> Result<()> {
     }
     if matches!(op.as_str(), "" | "--help" | "help" | "-h") {
         println!("astlynx --version\nastlynx OP ROOT [NAME] [--json] [--limit N] [--watch]\nastlynx batch ROOT JSON_ARRAY|- [--watch]\nastlynx diff|review ROOT [--base REF]\nastlynx impact|effects|tests ROOT --changed [--base REF]\nastlynx path ROOT SOURCE (TARGET | --to-effect KIND) [--from FILE]\nastlynx explain ROOT SYMBOL [--from FILE]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nastlynx model list | check SOURCE | install SOURCE | remove ID\nService: serve | stop | mcp");
+        println!("astlynx route ROOT NAME --task locate|references|impact|rename [--verify-lsp]");
         println!("{}", output::HELP);
         println!(
             "astlynx callers|references|impact|effects ROOT NAME [--context 0..{}] [--budget N]",
@@ -297,6 +303,10 @@ fn main() -> Result<()> {
     let mut values = vec![];
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--task" if op == "route" => {
+                ensure!(q.get("task").is_none(), "expected one --task");
+                q["task"] = json!(args.next().context("task required")?);
+            }
             "--base" => q["base"] = json!(args.next().context("base revision")?),
             "--changed" => q["changed"] = json!(true),
             "--json" => as_json = true,
@@ -325,6 +335,10 @@ fn main() -> Result<()> {
         }
     }
     match op.as_str() {
+        "route" => {
+            ensure!(values.len() == 1, "expected route ROOT NAME --task TASK");
+            q["name"] = json!(values[0]);
+        }
         "batch" => {
             ensure!(values.len() == 1, "expected JSON array or - for stdin");
             let mut raw = values.pop().unwrap();
@@ -373,6 +387,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if !as_json {
+        if op == "route" {
+            println!("{}", route::render(&v));
+            return Ok(());
+        }
         if v.get("base_commit").is_some() {
             print_changes(&v);
             return Ok(());

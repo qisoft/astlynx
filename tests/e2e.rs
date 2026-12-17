@@ -11,6 +11,8 @@ use tempfile::{tempdir, TempDir};
 mod context;
 #[path = "cases/graph.rs"]
 mod graph;
+#[path = "cases/route.rs"]
+mod route;
 
 struct Sandbox {
     dir: TempDir,

@@ -26,6 +26,7 @@ The trace links handle on line 3 to submit on line 2 and persist on line 1. The 
 | Command after `astlynx` | Result |
 |---|---|
 | `batch ROOT JSON_ARRAY`, `batch ROOT -` | Read multiple parser queries on one generation, inline or from stdin |
+| `route ROOT NAME --task TASK` | [Adaptive search](route.md) for location, references, impact or read-only rename analysis |
 | `symbols ROOT [NAME]`, `definitions ROOT NAME`, `references ROOT NAME` | Declaration and identifier candidates |
 | `imports ROOT`, `types ROOT [NAME]`, `implementations ROOT [NAME]` | Import statements, explicit annotations and inheritance candidates |
 | `callers ROOT NAME`, `callees ROOT NAME`, `impact ROOT NAME` | Incoming, outgoing and transitive incoming call sites. Each accepts `--from FILE` and `--verify-lsp` |

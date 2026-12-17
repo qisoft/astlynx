@@ -6,6 +6,19 @@ use std::collections::{BTreeMap, VecDeque};
 use std::os::unix::fs::MetadataExt;
 use std::sync::{Arc, Mutex};
 
+pub(crate) fn source_walk(root: &Path) -> ignore::Walk {
+    ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .follow_links(false)
+        .require_git(false)
+        .git_global(false)
+        .parents(false)
+        .filter_entry(|e| {
+            e.depth() == 0 || !e.file_name().to_str().is_some_and(|p| IGNORED.contains(&p))
+        })
+        .build()
+}
+
 type Stamp = (u64, i64, i64, i64, i64);
 fn stamp(m: &fs::Metadata) -> Stamp {
     (
@@ -102,16 +115,7 @@ impl Cache {
                 guards.insert(p.clone(), fingerprint(&p));
             }
         }
-        let walk = ignore::WalkBuilder::new(root)
-            .hidden(false)
-            .follow_links(false)
-            .require_git(false)
-            .git_global(false)
-            .parents(false)
-            .filter_entry(|e| {
-                e.depth() == 0 || !e.file_name().to_str().is_some_and(|p| IGNORED.contains(&p))
-            })
-            .build();
+        let walk = source_walk(root);
         for entry in walk {
             let entry = entry?;
             let path = entry.path();
