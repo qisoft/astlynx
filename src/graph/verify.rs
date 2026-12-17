@@ -33,7 +33,7 @@ pub(crate) fn verify_site(
             .context("source expression changed or incomplete")?;
         let request = json!({"op":"lsp", "file":site["path"], "line":line, "column":column,
             "method":"definition", "provider":q["provider"]});
-        lsp::run(home, root, &request, modules)
+        lsp::run(home, root, &request, modules, None)
     };
     site["verification"] = check().unwrap_or_else(|e| json!({"unavailable":[e.to_string()]}));
 }

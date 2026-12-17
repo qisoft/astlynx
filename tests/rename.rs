@@ -548,3 +548,111 @@ fn saved_declaration_uses_utf16_and_still_requires_approved_apply() {
         .contains("const updated = updated"));
     assert!(!preview("other").status.success());
 }
+
+#[test]
+fn tsserver_receives_explicit_heap_and_reports_tree_budget() {
+    let f = Fixture::new();
+    let server = SERVER.replace(
+        "if msg['method'] == 'initialize':",
+        r#"if msg['method'] == 'initialize':
+        options = msg['params']['initializationOptions']
+        assert options['maxTsServerMemory'] == 700
+        assert options['tsserver']['useSyntaxServer'] == 'never'"#,
+    );
+    let providers = json!([{"command":"python3","args":["-c",server],
+        "language":"typescript","tsserver":true,"options":{"maxTsServerMemory":700}}])
+    .to_string();
+    fs::write(f.home.join("providers.json"), &providers).unwrap();
+    let status = success(
+        f.cmd()
+            .env("ASTLYNX_MIB", "3000")
+            .env("SEMLEDGER_MIB", "800")
+            .arg("status")
+            .arg(&f.root)
+            .arg("--json")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(status["memory"]["tree_mib"], 3000);
+    let reply = f.preview();
+    assert_eq!(
+        reply["memory"],
+        json!({"tree_mib":3000,"source":"environment","tsserver_mib":700})
+    );
+    assert_eq!(
+        fs::read_to_string(f.home.join("providers.json")).unwrap(),
+        providers
+    );
+}
+
+#[test]
+fn provider_oom_survives_exit_without_leaking_logs_or_creating_a_preview() {
+    for (failure, expected) in [
+        (
+            r#"data = json.dumps({'jsonrpc':'2.0','method':'window/logMessage','params':{'type':1,'message':'private V8 FatalProcessOutOfMemory'}})
+        print('Content-Length: %d\r\n\r\n%s' % (len(data), data), end='', flush=True)
+        sys.exit()"#,
+            "FatalProcessOutOfMemory",
+        ),
+        (
+            r#"sys.stderr.write('private ' + 'x'*100000 + ' JavaScript heap out of memory')
+        sys.exit()"#,
+            "heap out of memory",
+        ),
+        (
+            r#"sys.stderr.write('private unrelated error')
+        sys.exit()"#,
+            "server closed stdout",
+        ),
+    ] {
+        let f = Fixture::new();
+        let server = SERVER.replace(
+            "def edit(col):",
+            &format!("{failure}\n        def edit(col):"),
+        );
+        fs::write(
+            f.home.join("providers.json"),
+            json!([{"language":"typescript","command":"python3",
+            "tsserver":true,"args":["-c",server],"options":{"maxTsServerMemory":768}}])
+            .to_string(),
+        )
+        .unwrap();
+        let reply = success(
+            f.cmd()
+                .env("ASTLYNX_MIB", "3072")
+                .arg("rename")
+                .arg(&f.root)
+                .args([
+                    "a.ts",
+                    "1",
+                    "13",
+                    "updated",
+                    "--provider",
+                    "python3",
+                    "--json",
+                ])
+                .output()
+                .unwrap(),
+        );
+        assert!(reply.get("token").is_none());
+        assert_eq!(reply["evidence"], "unknown");
+        let reason = reply["unavailable"][0].as_str().unwrap();
+        assert!(
+            reason.contains(expected) && !reason.contains("private"),
+            "{reason}"
+        );
+        if expected == "server closed stdout" {
+            assert!(!reason.contains("out of memory"));
+        } else {
+            for part in [
+                "out of memory",
+                "3072 MiB",
+                "768 MiB",
+                "ASTLYNX_MIB",
+                "maxTsServerMemory",
+            ] {
+                assert!(reason.contains(part), "{reason}");
+            }
+        }
+    }
+}

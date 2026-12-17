@@ -230,9 +230,10 @@ pub fn refresh(
         .scans
         .entries(root, &baseline_key, modules, force || watched)?;
     let scan_us = start.elapsed().as_micros();
+    let memory = memory::Budget::for_files(entries.len());
     for (path, meta) in entries {
         if std::time::Instant::now() >= next_check {
-            ensure!(lsp::rss() < budget(), "process tree exceeded memory budget");
+            memory.check(lsp::rss(), "index")?;
             next_check = std::time::Instant::now() + std::time::Duration::from_millis(400);
         }
         let rel = path
@@ -437,7 +438,7 @@ pub fn refresh(
     };
     let count: i64 = c.query_row("SELECT count(*) FROM blobs", [], |row| row.get(0))?;
     Ok((
-        json!({"files":snapshot.len(),"parsed":parsed,"reused":reused,"removed":previous.len(),"skipped":skipped,"base":base,"delta":delta,"blobs_global":count,"generation":generation}),
+        json!({"memory":memory,"files":snapshot.len(),"parsed":parsed,"reused":reused,"removed":previous.len(),"skipped":skipped,"base":base,"delta":delta,"blobs_global":count,"generation":generation}),
         paths,
     ))
 }

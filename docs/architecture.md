@@ -20,7 +20,25 @@ SQLite stores each content digest in the blob catalog. Facts refer to an integer
 
 SQLite cache is capped at about 8 MiB per connection. Each root retains up to 256 effect memos. Old blobs are collected by clean. SQLite may retain free pages. Unused previews remain in the private directory until removed. Use a separate data directory for sensitive runs and retire it after stopping its daemon. No source or project is uploaded by Astlynx.
 
-`ASTLYNX_WORKERS` controls concurrent request slots (default 6, range 1–32). One semantic worker runs at a time. It starts on demand and is unloaded immediately, including its process group. This avoids resident duplicate language servers and trades latency for isolation. `ASTLYNX_MIB` defaults to 2048 per daemon. The sampled guard sums RSS of the daemon and its descendants via ps during long scans and LSP waits. It aborts on an observed excess. Sampling can miss peaks, ps may be unavailable, shared pages can be counted twice, external processes can detach, and individual allocations can exceed the threshold. This is a soft limit. The benchmark independently includes CLI processes.
+`ASTLYNX_WORKERS` controls concurrent request slots (default 6, range 1–32). One semantic worker runs at a time. It starts on demand and is unloaded immediately, including its process group. This avoids resident duplicate language servers and trades latency for isolation.
+
+### Memory limits and provider failures
+
+The daemon checks the combined RSS of itself and its descendants with `ps` during long scans and LSP waits. Each operation chooses a soft limit. Concurrent requests share the same process tree, so one request can hit its limit because of another. Sampling can miss peaks, shared pages can count twice, helpers can detach and `ps` can be unavailable. The benchmark independently includes CLI processes.
+
+| Workspace size | Process tree target | Automatic tsserver old space at full target |
+| --- | ---: | ---: |
+| Under 2,500 files | 2,048 MiB | Node default |
+| 2,500–9,999 files | 5,120 MiB | 4,096 MiB |
+| 10,000 files or more | 10,240 MiB | 8,192 MiB |
+
+Indexing counts discovered source and configuration entries. Rename uses the indexed file count for the provider. Direct LSP requests and `doctor` estimate size from recognized files in an ignore-aware walk capped at 100,000 entries. The estimate can miss tracked files under ignored directories.
+
+Automatic increases above 2,048 MiB are capped at one quarter of physical RAM. macOS must report normal memory pressure. Linux also caps increases at half of available memory and checks visible cgroup v2 memory limits and remaining quota using the same fractions. Unknown host capacity, legacy cgroup memory controls or elevated macOS pressure keep the base limit. These checks are snapshots. Use a smaller explicit cap on constrained hosts.
+
+Set `ASTLYNX_MIB` in MiB before starting the daemon to pin the tree limit for all projects, even above automatic ceilings. `SEMLEDGER_MIB` remains a fallback. Run `astlynx stop` before changing the daemon environment. For providers marked `tsserver`, Astlynx requests 80% of the smaller of the workspace target and the effective tree limit when both exceed 2,048 MiB. An explicit [maxTsServerMemory initialization option](https://github.com/typescript-language-server/typescript-language-server/blob/master/docs/configuration.md#initializationoptions) or a Node heap limit in `NODE_OPTIONS` disables the automatic heap setting. The tree guard remains independent. No provider file or environment variable is rewritten.
+
+Inspect `memory.tree_mib` and `memory.source` in JSON from `doctor`, `index`, `status`, `verify` and successful semantic responses. A source of `pressure_or_unknown` means the host check prevented an increase. `host_limited` means the measured ceiling reduced the target. Successful semantic responses also report sampled `tree_peak_mib` and, when set, the requested `memory.tsserver_mib`. A process-tree budget error includes the phase, RSS and limit. A provider can exhaust its heap below that limit. Recognized fatal signatures in LSP log or show messages, error responses and stderr produce an out-of-memory reason in `unavailable`. Astlynx does not increase limits and retry after a failure. Narrow the root or project first. If RAM permits, leave room for the daemon and compiler helpers when adjusting the tree and heap limits.
 
 ## Syntax recovery
 
