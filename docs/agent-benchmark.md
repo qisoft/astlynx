@@ -50,7 +50,7 @@ Send exactly one JSON array per turn. The first element is the operation name. E
 | Read a synthetic file | `["read","orders.ts"]` |
 | Edit one identifier in manual mode | `["edit","orders.ts",2,"archiveOrder","persistOrder"]` |
 | Submit one site | `["done",["orders.ts:2"]]` |
-| Finish a rename | `["done",[]]` |
+| Finish a manual rename | `["done",[]]` |
 
 Surrounding whitespace is fine. A single leading byte order mark (`bom_turns`), a Markdown code block with an optional JSON language tag or a stray closing fence (`fenced_turns`) can pass the task but lose strict credit. The parser never extracts actions from prose, flattens nested arrays, combines provider messages or selects one action from a batch.
 
@@ -64,13 +64,13 @@ Raw malformed replies are discarded by default. For synthetic or explicitly sele
 
 ### Scoring
 
-For rename, the model must submit `["done",[]]` for full protocol compliance. A list of strings in place of the empty list is treated as an advisory report. The pass criterion for a valid submission is the exact final bytes of all files. A nonempty list sets `rename_report_mismatch` even if the files are correct. A missing submission, a malformed payload or an incomplete edit cannot pass. The independent `files_exact` diagnostic is also recorded on failed rename attempts, including a turn limit reached after the final edit. It is null if the files cannot be checked.
+For manual rename, the model must submit `["done",[]]` for full protocol compliance. A list of strings in place of the empty list is treated as an advisory report. The pass criterion for a valid submission is the exact final bytes of all files. A nonempty list sets `rename_report_mismatch` even if the files are correct. A missing submission, a malformed payload or an incomplete edit cannot pass. The independent `files_exact` diagnostic is also recorded on failed rename attempts, including a turn limit reached after the final edit. It is null if the files cannot be checked.
 
 The summary reports `pass_at_1` for task success and `strict_pass_at_1` for passes that used bare JSON throughout, required no correction and supplied the required rename payload. It also reports total `corrections` and `malformed_turns`. `exact_renames` counts exact file outcomes regardless of submission. `rename_report_mismatches` counts submitted rename payloads differing from the empty list. Keep protocol versions separate when comparing results. Strict scoring on new turns cannot reproduce a run that would have stopped earlier.
 
 ### Tool access
 
-All regimes allow the same full-file numbered read. Manual rename tasks allow single-line identifier replacement on fixture files. The agent sends one JSON array per turn. For example, `["read","orders.ts"]` returns the file and `["done",["orders.ts:2"]]` submits a location. Each action result becomes the next user message. The harness enforces these navigation permissions.
+All regimes allow the same full-file numbered read. Manual rename tasks allow single-line identifier replacement on fixture files. The agent sends one JSON array per turn. For example, `["read","orders.ts"]` returns the file and `["done",["orders.ts:2"]]` submits a location. Each nonterminal action result becomes the next user message. The harness enforces these navigation permissions.
 
 | Regime | Navigation |
 | --- | --- |
@@ -96,7 +96,16 @@ for mode in manual native; do
 done
 ```
 
-Native mode is a separate Astlynx condition for the disposable fixture. It replaces manual edits with `["preview",file,line,column]` and `["apply"]`. The harness fixes the replacement to `persistOrder`, returns the [preview](rename.md) without its token and accepts only the latest local token once. A separate probe checks preview availability before the run. Both modes use the same byte oracle and submission rules. Keep the two modes separate in reports. Neither gives the model access to a provider's own editing tools.
+Native mode tests the disposable Astlynx fixture in two actions. Try the following replay with a two-turn limit.
+
+```sh
+python3 scripts/agent_benchmark.py --regime astlynx --task rename --rename-mode native --turns 2
+```
+
+1. `["preview","save","orders.ts"]` selects the order function by name and declaration file. The harness fixes the replacement to `persistOrder` and returns the [preview](rename.md) without its token. The unique case uses `archiveOrder`. The older positional preview remains available.
+2. After reviewing the sites and warnings, `["apply"]` approves the latest preview once. This ends the attempt. The harness records the final tool output size and checks the verification report. A pass requires both `apply_verified: true` and `files_exact: true` against the independent five-file oracle. Manual edits and `done` cannot complete a native attempt.
+
+A separate preflight on another fixture checks preview availability. The measured replay makes two tool calls and zero explicit file reads. Compare this condition separately from manual runs and older positional replays that required a submission. Neither mode gives a model access to a provider's own editing tools.
 
 ## Opt in to live decisions
 

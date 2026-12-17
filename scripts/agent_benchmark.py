@@ -75,15 +75,19 @@ def verify(root, name, task, answer):
 
 
 def prompt(tools):
+    if tools.rename_mode == "native":
+        return f"""Rename the exported order storage function {tools.name} in orders.ts and its uses
+to persistOrder. Preserve aliases, comments, strings, the theme function and all other bytes.
+Reply with exactly one JSON array per turn, no prose or fences.
+Start with ["preview","{tools.name}","orders.ts"]. No search or coordinates needed.
+Review all sites, residuals and warnings. Only if approved, send ["apply"].
+Apply verifies the approved edits and ends the attempt. No manual edits or done action.
+Optional checks: ["read",file] or [operation,name] for {", ".join(tools.allowed)}.
+Files: {", ".join(sorted(tools.sources))}. Do not execute code."""
     edits = (
         '["edit",file,line,old,new] replaces one whole identifier on one line for rename tasks only. '
         'Example: ["edit","example.ts",7,"oldName","persistOrder"].'
     )
-    if tools.rename_mode == "native":
-        edits = (
-            '["preview",file,line,column] previews the native rename to persistOrder. '
-            'Review it, then ["apply"] applies the latest preview. Manual edits are disabled.'
-        )
     return f"""Work in this TypeScript project. Files: {", ".join(sorted(tools.sources))}.
 Target the order storage function {tools.name}. Exclude the theme function.
 {TASKS[tools.task]} Ignore comments, strings and unrelated names.
@@ -104,6 +108,10 @@ Only use actions in the allowed set plus read, the described rename actions and 
 
 def replay(tools):
     """Known-good decisions for plumbing checks. Never infer answers from search."""
+    if tools.rename_mode == "native":
+        yield ["preview", tools.name, "orders.ts"]
+        yield ["apply"]
+        return
     if tools.regime == "adaptive":
         yield ["route"]
     op = {"rg": "rg", "agent-lsp": "find_symbol", "free": "rg"}.get(tools.regime)
@@ -113,10 +121,7 @@ def replay(tools):
     yield ["read", "orders.ts"]
     if tools.regime == "agent-lsp":
         yield ["find_references", "orders.ts", 2, 17]
-    if tools.rename_mode == "native":
-        yield ["preview", "orders.ts", 2, 17]
-        yield ["apply"]
-    elif tools.task == "rename":
+    if tools.task == "rename":
         for path, line in [
             ("orders.ts", 2),
             ("checkout.ts", 1),
@@ -133,7 +138,8 @@ def measure(text):
 
 
 def play(tools, args, row, *, task_prompt=None, verifier=verify):
-    text = f"{task_prompt}\n{actions.FORMAT}" if task_prompt else prompt(tools)
+    guidance = actions.NATIVE_FORMAT if tools.rename_mode == "native" else actions.FORMAT
+    text = f"{task_prompt}\n{guidance}" if task_prompt else prompt(tools)
     row["prompt_bytes"], row["prompt_tokens_estimate"] = measure(text)
     if args.provider != "replay" and (not args.live or not args.model):
         raise ValueError("live decisions require opt-in and model")
@@ -146,6 +152,8 @@ def play(tools, args, row, *, task_prompt=None, verifier=verify):
 
 
 def loop(tools, args, row, text, verifier, decide):
+    # Public drivers own their submission protocol and independent verifier.
+    native = tools.task == "rename" and tools.rename_mode == "native" and "repo" not in row
     messages = []
     history_estimate = 0
     script = replay(tools) if args.provider == "replay" else None
@@ -184,11 +192,14 @@ def loop(tools, args, row, text, verifier, decide):
                 text = (
                     f"Rejected response ({issue['cause']}). No action was executed this turn. "
                     "Send one corrected action using the specified argument types. "
-                    + actions.FORMAT
+                    + (actions.NATIVE_FORMAT if tools.rename_mode == "native" else actions.FORMAT)
                 )
                 continue
         op, *params = action
         if op == "done":
+            if native:
+                row.update(error_stage="policy", error="expected_native_apply")
+                return "invalid_action"
             if tools.first:
                 row.update(error_stage="policy", error="mandatory_first_search")
                 return "invalid_action"
@@ -211,6 +222,22 @@ def loop(tools, args, row, text, verifier, decide):
         row["tool_outputs"].append({"bytes": size, "tokens_estimate": estimate})
         row["tool_output_bytes"] += size
         row["tool_output_tokens_estimate"] += estimate
+        if native and op == "apply":
+            report = json.loads(result)
+            check = report.get("verification") if isinstance(report, dict) else None
+            if not (
+                isinstance(check, dict)
+                and report.get("outcome") == "verified"
+                and check.get("matches_plan") is True
+                and check.get("failed") == []
+                and isinstance(report.get("changed"), list)
+                and report["changed"]
+                and all(isinstance(path, str) and path for path in report["changed"])
+            ):
+                raise RuntimeError("unverified native apply")
+            row["apply_verified"] = True
+            # evaluate still requires the independent byte oracle for every pass.
+            return "pass"
     return "turn_limit"
 
 
@@ -264,9 +291,7 @@ def preflight(args):
         if args.rename_mode == "native":
             tools.task = "rename"
             tools.rename_mode = "native"
-            tools.invoke("preview", "orders.ts", 2, 17)
-            if not tools.preview_token:
-                raise RuntimeError("native rename unavailable")
+            tools.invoke("preview", tools.name, "orders.ts")
         if "route" in allowed:
             for task in args.task:
                 tools.task = task

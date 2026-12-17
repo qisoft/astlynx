@@ -13,11 +13,16 @@ FORMAT = (
     'For a completed rename: ["done",[]].'
 )
 
+NATIVE_FORMAT = (
+    "Reply with one JSON array only. "
+    'Use ["preview",name,file] to inspect the plan, then ["apply"] only after approval.'
+)
+
+
 # Public drivers can define their own navigation and read signatures.
 SIGNATURES = {
     "read": (str,),
     "edit": (str, int, str, str),
-    "preview": (str, int, int),
     "apply": (),
     "route": (),
     "find_references": (str, int, int),
@@ -61,6 +66,9 @@ def shape_error(action, *, public):
     if op == "done":
         if len(params) != 1 or not valid_answer(params[0]):
             return "expected_site_list"
+    elif not public and op == "preview":
+        if tuple(map(type, params)) not in ((str, str), (str, int, int)):
+            return "invalid_arguments"
     elif not public and op in SIGNATURES and tuple(map(type, params)) != SIGNATURES[op]:
         return "invalid_arguments"
     return None

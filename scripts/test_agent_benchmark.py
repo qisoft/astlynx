@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import ClassVar
 from unittest.mock import Mock, patch
 
 import agent_benchmark as bench
@@ -503,26 +504,134 @@ for line in sys.stdin:
                 self.assertEqual(row["status"], expected)
                 self.assertEqual(row["model_calls"], 2 if answer is None else 1)
 
-    @patch.object(Tools, "run", return_value='{"token":"only-from-preview","result":{}}')
+    preview = json.dumps(
+        {
+            "token": "a" * 64,
+            "outcome": "approval_required",
+            "result": {"changes": {"orders.ts": [{}]}},
+        }
+    )
+    verified: ClassVar[dict] = {
+        "outcome": "verified",
+        "changed": ["orders.ts", "checkout.ts", "retry.ts"],
+        "verification": {"matches_plan": True, "failed": []},
+    }
+
+    @patch.object(Tools, "run", return_value=preview)
     def test_native_rename_separate_from_manual(self, run):
         with bench.project("bin", "astlynx", "rename", "save", "plain") as tools:
             with self.assertRaises(ValueError):
-                tools.invoke("preview", "orders.ts", 2, 17)
+                tools.invoke("preview", "save", "orders.ts")
             tools.rename_mode = "native"
             for action in (
                 ["apply"],
                 ["edit", "orders.ts", 2, "save", "persistOrder"],
                 ["preview", "../orders.ts", 2, 17],
+                ["preview", "save", "../orders.ts"],
+                ["preview", "other", "orders.ts"],
             ):
                 with self.assertRaises(ValueError):
                     tools.invoke(*action)
             self.assertNotIn("token", tools.invoke("preview", "orders.ts", 2, 17))
-            with self.assertRaises(ValueError):
-                tools.invoke("apply", "user-supplied")
-            tools.invoke("apply")
-            run.assert_called_with(["bin", "apply", str(tools.root), "only-from-preview"])
+            rename = ["bin", "rename", str(tools.root)]
+            run.assert_called_with([*rename, "orders.ts", "2", "17", "persistOrder", "--json"])
+            run.return_value = "{}"
+            with self.assertRaises(RuntimeError):
+                tools.invoke("preview", "save", "orders.ts")
             with self.assertRaises(ValueError):
                 tools.invoke("apply")
+            run.return_value = self.preview
+            self.assertNotIn("token", tools.invoke("preview", "save", "orders.ts"))
+            run.assert_called_with(
+                [*rename, "save", "persistOrder", "--preview", "--from", "orders.ts", "--json"]
+            )
+            with self.assertRaises(ValueError):
+                tools.invoke("apply", "user-supplied")
+            run.return_value = json.dumps(self.verified)
+            tools.invoke("apply")
+            run.assert_called_with(["bin", "apply", str(tools.root), "a" * 64, "--json"])
+            with self.assertRaises(ValueError):
+                tools.invoke("apply")
+
+    def test_native_model_decisions_accept_symbol_preview_and_end_on_apply(self):
+        for corrected in (False, True):
+            with (
+                self.subTest(corrected=corrected),
+                patch.object(
+                    Tools, "run", side_effect=[self.preview, json.dumps(self.verified), ""]
+                ),
+                bench.project("bin", "astlynx", "rename", "save", "plain") as tools,
+            ):
+                tools.rename_mode = "native"
+                args = self.args("claude")
+                args.turns = 2 + int(corrected)
+                actions = ['["preview","save","orders.ts"]', '["apply"]']
+                if corrected:
+                    actions.insert(0, '["preview","save",false]')
+                decide = Mock(side_effect=actions)
+                with patch.object(bench, "session", return_value=contextlib.nullcontext(decide)):
+                    row = bench.evaluate(tools, args, 1, "cold", exact=lambda: True)
+                self.assertEqual(row["status"], "pass", row)
+                self.assertEqual(row["strict"], not corrected)
+                self.assertEqual(row["tool_calls"], 2)
+                self.assertEqual(row["model_calls"], args.turns)
+                self.assertEqual(row["corrections"], int(corrected))
+                if corrected:
+                    self.assertNotIn('["done"', decide.call_args_list[1].args[0])
+
+    def test_native_rename_needs_verified_apply_and_exact_bytes_in_two_turns(self):
+        args = bench.parse(
+            ["--regime", "astlynx", "--task", "rename", "--rename-mode", "native", "--turns", "2"]
+        )
+        for report, correct, expected in [
+            (self.verified, True, "pass"),
+            (self.verified, False, "wrong"),
+            ({}, True, "infrastructure_error"),
+            (dict(self.verified, verification=None), True, "infrastructure_error"),
+            (
+                dict(self.verified, verification={"matches_plan": 1, "failed": []}),
+                True,
+                "infrastructure_error",
+            ),
+            (
+                dict(self.verified, verification={"matches_plan": True, "failed": ["bad.ts"]}),
+                True,
+                "infrastructure_error",
+            ),
+        ]:
+            with (
+                self.subTest(report=report, correct=correct),
+                patch.object(Tools, "run") as mock_run,
+                bench.project("bin", "astlynx", "rename", "save", "plain") as tools,
+            ):
+                tools.rename_mode = "native"
+                self.assertIn('["preview","save","orders.ts"]', bench.prompt(tools))
+                actions = [["preview", "save", "orders.ts"], ["apply"]]
+                self.assertEqual(list(bench.replay(tools)), actions)
+
+                def run(cmd, correct=correct, report=report):
+                    if cmd[1] == "stop":
+                        return ""
+                    if cmd[1] == "rename":
+                        return self.preview
+                    self.assertEqual(cmd[1], "apply")
+                    if correct:
+                        for path in ("orders.ts", "checkout.ts", "retry.ts"):
+                            tools.file(path).write_text(
+                                tools.sources[path].replace("save", "persistOrder")
+                            )
+                    return json.dumps(report)
+
+                mock_run.side_effect = run
+                row = bench.evaluate(tools, args, 1, "cold")
+                self.assertEqual(row["calls"], actions)
+                self.assertEqual(row["reads"], 0)
+                self.assertEqual(len(row["tool_outputs"]), 2)
+                self.assertEqual(row["files_exact"], correct)
+                self.assertEqual(row["status"], expected)
+                self.assertNotIn("answer", row)
+                if expected == "pass":
+                    self.assertTrue(row["apply_verified"])
 
 
 class AccountingTests(unittest.TestCase):
