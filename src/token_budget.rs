@@ -6,13 +6,13 @@ use std::fmt::Write;
 
 pub const MIN: usize = 128;
 pub const MAX: usize = 1 << 20;
-pub const HELP: &str = "Parser reads and dependency (without --changed):
+pub const HELP: &str = "Find, parser reads and dependency (without --changed):
   --max-tokens 128..1048576 (conservative UTF-8 byte bound)
-  --expand N selects one ranked effect or one item from the bounded query page";
+  --expand N selects one ranked effect or one item from the bounded query page (except find)";
 
 pub fn schema() -> Value {
     json!({"type":"integer","minimum":MIN,"maximum":MAX,
-        "description":"Parser reads and dependency without changed. Upper bound for byte-level BPE via UTF-8 bytes of decoded output. Use expand for one ranked result."})
+        "description":"Find, parser reads and dependency without changed. Upper bound for byte-level BPE via UTF-8 bytes of decoded output. Use expand for one ranked result outside find."})
 }
 
 pub fn item_query(q: &Value) -> Option<&str> {

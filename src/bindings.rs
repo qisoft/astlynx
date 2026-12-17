@@ -127,6 +127,7 @@ pub(crate) fn bind_callbacks(facts: &mut Vec<parser::Fact>) {
             _ => {}
         }
     }
+    let mut spellings = Vec::new();
     facts.retain_mut(|f| {
         let visible = |name: &str| {
             known.contains(&(f.owner.clone(), name.into()))
@@ -143,6 +144,16 @@ pub(crate) fn bind_callbacks(facts: &mut Vec<parser::Fact>) {
             "calls" => {
                 if let Some(Some(target)) = injections.get(&(f.owner.clone(), f.detail.clone())) {
                     if visible(target) {
+                        // Resolution needs the injected binding. Discovery also
+                        // needs the original spelling and receiver coordinates.
+                        spellings.push(parser::Fact {
+                            kind: "injected_call",
+                            name: f.name.clone(),
+                            detail: f.detail.clone(),
+                            owner: f.owner.clone(),
+                            line: f.line,
+                            col: f.col,
+                        });
                         f.detail.clone_from(target);
                         f.name.clone_from(target);
                     }
@@ -152,4 +163,5 @@ pub(crate) fn bind_callbacks(facts: &mut Vec<parser::Fact>) {
         }
         true
     });
+    facts.extend(spellings);
 }

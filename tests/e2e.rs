@@ -11,6 +11,8 @@ use tempfile::{tempdir, TempDir};
 mod context;
 #[path = "cases/cross_check.rs"]
 mod cross_check;
+#[path = "cases/find.rs"]
+mod find;
 #[path = "cases/graph.rs"]
 mod graph;
 #[path = "cases/route.rs"]
