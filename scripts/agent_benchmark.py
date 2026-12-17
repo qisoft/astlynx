@@ -356,6 +356,8 @@ def evaluate(tools, args, trial, start, *, task_prompt=None, verifier=verify, ex
         row["_stage"] = "prompt"
         begin = time.perf_counter()
         row["status"] = play(tools, args, row, task_prompt=task_prompt, verifier=verifier)
+    except api.ProviderResponseError as error:
+        row.update(status="invalid_response", error_stage=row["_stage"], error=str(error))
     except (ValueError, KeyError, TypeError, IndexError) as error:
         row["status"] = "invalid_response"
         row.update(error_stage=row["_stage"], error=type(error).__name__)

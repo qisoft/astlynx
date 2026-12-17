@@ -99,20 +99,26 @@ def request(provider, model, messages):
         connection.close()
 
 
+class ProviderResponseError(ValueError):
+    """Fixed diagnostic codes only. Never include provider text or raw payloads."""
+
+
 def decision(provider, response):
     if response.get("error"):
-        raise ValueError("provider error")
+        raise ProviderResponseError("provider_error")
     if provider == "codex":
         if response["status"] != "completed":
-            raise ValueError("incomplete response")
+            raise ProviderResponseError("incomplete_response")
         messages = [item for item in response["output"] if item["type"] != "reasoning"]
         if len(messages) != 1 or messages[0]["type"] != "message":
-            raise ValueError("unexpected provider output")
+            raise ProviderResponseError("unexpected_provider_output")
+        if messages[0].get("status", "completed") != "completed":
+            raise ProviderResponseError("incomplete_message")
         parts = messages[0]["content"]
         kind = "output_text"
     else:
         if response["stop_reason"] != "end_turn":
-            raise ValueError("incomplete response")
+            raise ProviderResponseError("incomplete_response")
         parts = [
             part
             for part in response["content"]
@@ -120,5 +126,5 @@ def decision(provider, response):
         ]
         kind = "text"
     if len(parts) != 1 or parts[0]["type"] != kind:
-        raise ValueError("expected one provider text block")
+        raise ProviderResponseError("expected_one_provider_text_block")
     return parts[0]["text"]

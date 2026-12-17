@@ -28,6 +28,10 @@ SIGNATURES = {
 }
 
 
+def reject_constant(_):
+    raise ValueError("nonstandard JSON number")
+
+
 def decode_action(raw):
     """Return (JSON value, fenced), accepting one optional BOM and Markdown wrapper."""
     text = raw.strip().removeprefix("\ufeff").strip()
@@ -37,7 +41,7 @@ def decode_action(raw):
         first, _, rest = text.partition("\n")
         if first.strip().lower() in ("```", "```json"):
             text = rest
-    return json.loads(text), fenced
+    return json.loads(text, parse_constant=reject_constant), fenced
 
 
 def valid_answer(answer):

@@ -570,6 +570,8 @@ class AccountingTests(unittest.TestCase):
         for provider, payload, tokens in [("claude", claude, 20), ("codex", codex, 15)]:
             for raw, stage, cause in [
                 ("malformed", "decode", "invalid_json"),
+                ('["done",NaN]', "decode", "invalid_json"),
+                ('["done",Infinity]', "decode", "invalid_json"),
                 ('["done",[]] ["read","orders.ts"]', "decode", "trailing_data"),
                 ('[["edit"],["apply"]]', "shape", "nested_actions"),
                 ('{"action":"read"}', "shape", "expected_array"),
@@ -614,6 +616,22 @@ class AccountingTests(unittest.TestCase):
             self.assertEqual(row["total_tokens"], expected * 15)
             self.assertEqual(row["error"], "empty_array" if turns == 1 else "invalid_json")
             self.assertEqual(row["error_stage"], "shape" if turns == 1 else "decode")
+
+    def test_provider_failure_codes_are_distinct_and_not_corrected(self):
+        message = codex('["done",["orders.ts:2"]]')
+        message["output"][0]["status"] = "incomplete"
+        split = claude("[]")
+        split["content"] *= 2
+        for provider, payload, cause in [
+            ("codex", message, "incomplete_message"),
+            ("claude", dict(claude("[]"), error="private"), "provider_error"),
+            ("claude", dict(claude("[]"), stop_reason="max_tokens"), "incomplete_response"),
+            ("claude", split, "expected_one_provider_text_block"),
+        ]:
+            row = self.run_stub(provider, [payload], "--action-corrections", "1")
+            self.assertEqual((row["error"], row["corrections"]), (cause, 0))
+            self.assertEqual(row["status"], "invalid_response")
+            self.assertNotIn("private", json.dumps(row))
 
     def test_no_correction_after_dispatch_or_provider_failure(self):
         with patch.object(Tools, "invoke", side_effect=ValueError("after write")) as invoke:
