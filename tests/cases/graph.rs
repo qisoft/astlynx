@@ -320,7 +320,12 @@ fn impact_scope_limits_every_hop_before_paging_and_preserves_binding() {
     let default = s.get("impact", "leaf");
     assert_eq!(default["items"].as_array().unwrap().len(), 5);
     assert!(default["items"][0].get("depth").is_none());
-    for flags in [vec![], vec!["--context", "0"], vec!["--max-tokens", "4096"]] {
+    for flags in [
+        vec![],
+        vec!["--context", "0"],
+        vec!["--max-tokens", "4096"],
+        vec!["--format", "agent", "--expand", "2", "--max-tokens", "1024"],
+    ] {
         let mut args = vec!["leaf", "--depth", "2", "--scope", "src/"];
         args.extend(flags);
         let text = report(&s, "impact", &args);

@@ -8,11 +8,11 @@ pub const MIN: usize = 128;
 pub const MAX: usize = 1 << 20;
 pub const HELP: &str = "Find, parser reads and dependency (without --changed):
   --max-tokens 128..1048576 (conservative UTF-8 byte bound)
-  --expand N selects one ranked effect or one item from the bounded query page (except find)";
+  --expand N selects one ranked effect or one item from the bounded query page (find requires --format agent)";
 
 pub fn schema() -> Value {
     json!({"type":"integer","minimum":MIN,"maximum":MAX,
-        "description":"Find, parser reads and dependency without changed. Upper bound for byte-level BPE via UTF-8 bytes of decoded output. Use expand for one ranked result outside find."})
+        "description":"Find, parser reads and dependency without changed. Upper bound for byte-level BPE via UTF-8 bytes of decoded output. Use expand for one ranked result. Find expansion requires agent format."})
 }
 
 pub fn item_query(q: &Value) -> Option<&str> {
@@ -38,11 +38,28 @@ fn rows(v: &Value) -> &[Value] {
 }
 
 pub fn items(
-    mut v: Value,
+    v: Value,
     text: bool,
     max: usize,
     bytes: Option<usize>,
     expand: Option<usize>,
+) -> String {
+    ranked_items(v, text, Some(max), bytes, expand, |page| {
+        if text {
+            item_text(page)
+        } else {
+            page.to_string()
+        }
+    })
+}
+
+pub fn ranked_items(
+    mut v: Value,
+    text: bool,
+    tokens: Option<usize>,
+    bytes: Option<usize>,
+    expand: Option<usize>,
+    serialize: impl Fn(&Value) -> String,
 ) -> String {
     let count = rows(&v["items"]).len();
     let checked = rows(&v["items"])
@@ -59,7 +76,7 @@ pub fn items(
         "partial":rows(&v["partial_extraction"]).len(), "budget_truncated":false});
     fit(
         v,
-        Some(max),
+        tokens,
         bytes,
         text,
         &["items", "partial_extraction", "skipped"],
@@ -72,13 +89,14 @@ pub fn items(
             {
                 page["summary"]["verification_omitted"] = json!(true);
             }
-            if text {
-                item_text(page)
-            } else {
-                page.to_string()
-            }
+            serialize(page)
         },
         |page, _| {
+            // Keep text warnings in text. If even an empty page is too large,
+            // fit falls through to the fixed-size incomplete-evidence notice.
+            if text {
+                return serialize(page);
+            }
             json!({"evidence":page["evidence"],"items":[],"summary":page["summary"],
                "truncated":page["truncated"],"coverage_truncated":page["coverage_truncated"]})
             .to_string()
@@ -184,15 +202,18 @@ pub fn fit(
         "budget"
     };
     v["summary"]["budget_truncated"] = json!(true);
-    let dropped = tokens.is_some() && remove_context(&mut v);
-    if tokens.is_some() {
+    // Byte-only ranked item views use the same excerpt policy as token limits.
+    // Preserve the existing byte-only effects renderer and its own notices.
+    let report_limit = tokens.is_some() || v["items"].is_array();
+    let dropped = report_limit && remove_context(&mut v);
+    if report_limit {
         v["summary"]["truncated_by"] = json!(reason);
         if dropped {
             v["summary"]["context_omitted"] = json!(true);
         }
     }
     let render = |mut out: String| {
-        if text && tokens.is_some() {
+        if text && report_limit {
             write!(out, "\nTruncated by {reason}").unwrap();
             if dropped {
                 out.push_str(" · context omitted");
@@ -293,6 +314,8 @@ fn tiny(v: &Value, text: bool, reason: &str, max: usize) -> String {
     if v["properties"].is_object() {
         add("risks", &json!(crate::output::risk_names(v)));
     }
+    add("scan_incomplete", &v["scan_incomplete"]);
+    add("incomplete", &v["incomplete"]);
     add("truncated", &v["truncated"]);
     add("coverage_truncated", &v["coverage_truncated"]);
     for key in [
