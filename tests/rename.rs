@@ -301,10 +301,24 @@ fn scoped_symbol_preview_and_cli_apply_verify_live_contents() {
         json!({"old_name":"old","new_name":"updated","edits":3,
         "files":[{"path":"a.ts","edits":2},{"path":"extra.ts","edits":1}]})
     );
+    assert_eq!(
+        v["review"]["categories"],
+        json!({"declarations":1,"imports":0,"calls":1,"other":1})
+    );
+    assert_eq!(v["review"]["locations"]["a.ts"], json!(["1:13", "1:19"]));
+    assert_eq!(v["review"]["residual_counts"]["comment"], 1);
     assert_eq!(v["token"], f.preview()["token"]);
     let token = v["token"].as_str().unwrap();
     let text = String::from_utf8(f.rename(&args[..args.len() - 1]).stdout).unwrap();
-    for piece in ["old → updated", "extra.ts", "Warning", "comment", token] {
+    for piece in [
+        "old → updated",
+        "extra.ts",
+        "1:13 1:19",
+        "unresolved references unknown",
+        "Warning",
+        "comment",
+        token,
+    ] {
         assert!(text.contains(piece), "{text}");
     }
     assert_eq!(fs::read_to_string(f.root.join("a.ts")).unwrap(), SOURCE);
@@ -427,4 +441,33 @@ fn rejects_missing_ambiguous_misdirected_and_stale_renames() {
         "partial identifier",
     );
     assert_eq!(fs::read_to_string(f.root.join("a.ts")).unwrap(), SOURCE);
+}
+
+#[test]
+fn post_write_mismatch_fails_cli_and_mcp() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixListener;
+    let f = Fixture::new();
+    let socket = UnixListener::bind(f.home.join("sock")).unwrap();
+    let responder = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = socket.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["op"], "apply");
+            writeln!(
+                stream,
+                "{}",
+                json!({"ok":{"verification":{"matches_plan":false,"failed":[{"path":"bad.ts"}]}}})
+            )
+            .unwrap();
+        }
+    });
+    let token = "a".repeat(64);
+    let response = f.rename(&["--apply", &token, "--json"]);
+    assert!(!response.status.success());
+    assert!(String::from_utf8_lossy(&response.stderr).contains("bad.ts"));
+    let err = f.mcp(json!({"op":"apply","token":token}), true);
+    assert!(err.as_str().unwrap().contains("bad.ts"));
+    responder.join().unwrap();
 }

@@ -4,6 +4,7 @@ use std::{collections::BTreeMap, io::Write, os::unix::fs::MetadataExt};
 use url::Url;
 
 mod residuals;
+mod review;
 
 struct Document {
     before: String,
@@ -241,6 +242,7 @@ pub(super) fn preview(
     // The advisory walk needs no database lock. Apply rechecks the generation.
     tx.commit()?;
     report(root, home, modules, status, &rename, new, answer);
+    answer["review"] = review::describe(root, modules, &rename, answer);
     let plan = json!({"root":root,"generation":generation,"new":new,"edit":answer["result"],"hashes":hashes});
     let bytes = serde_json::to_vec(&plan)?;
     let token = hash(&bytes);
@@ -377,11 +379,21 @@ pub fn render(answer: &Value) -> String {
             site["path"], site["line"], site["column"]
         );
     }
-    for file in files.iter().take(20) {
-        let _ = write!(out, "\n  {} · {}", file["path"], file["edits"]);
+    if let Some(review) = answer.get("review") {
+        let _ = write!(
+            out,
+            "\nEdit hints {} · unresolved references unknown",
+            review["categories"]
+        );
+        let _ = write!(out, "\nCollected residuals {}", review["residual_counts"]);
     }
-    if files.len() > 20 {
-        out.push_str("\n  … more files in JSON");
+    for file in files {
+        let _ = write!(out, "\n  {} · {}", file["path"], file["edits"]);
+        if let Some(sites) = answer["review"]["locations"][strv(file, "path")].as_array() {
+            for site in sites.iter().filter_map(Value::as_str) {
+                let _ = write!(out, " {site}");
+            }
+        }
     }
     if let Some(check) = answer.get("verification") {
         let _ = write!(
@@ -424,7 +436,7 @@ pub fn render(answer: &Value) -> String {
     if let Some(token) = answer["token"].as_str() {
         let _ = write!(
             out,
-            "\nReview the full WorkspaceEdit in JSON before applying.\nToken: {token}"
+            "\nReview all replacement sites above (1-based line:UTF-16 column) before applying.\nToken: {token}"
         );
     }
     out

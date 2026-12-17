@@ -237,7 +237,7 @@ astlynx doctor "$root"
 astlynx lsp "$root" orders.ts 2 21 definition
 astlynx lsp "$root" orders.ts 1 11 references
 astlynx lsp "$root" orders.ts 1 1 diagnostics
-astlynx rename "$root" save store --preview --from orders.ts --json
+astlynx rename "$root" persist store --preview --from orders.ts --json
 # Alternatively, start from a known position.
 astlynx rename "$root" orders.ts 1 11 store --json
 # Review the complete WorkspaceEdit before choosing to write.

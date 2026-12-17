@@ -176,6 +176,12 @@ fn call(home: &Path, q: Value) -> Result<Value> {
             "daemon did not confirm the requested definition; restart Astlynx after upgrading"
         );
     }
+    if q["op"] == "apply" && resp["ok"]["verification"]["matches_plan"] == false {
+        bail!(
+            "Post-write verification failed. Inspect changed files before retrying. {}",
+            resp["ok"]
+        );
+    }
     Ok(resp["ok"].clone())
 }
 fn mcp_output(home: &Path, q: Value) -> Result<String> {
