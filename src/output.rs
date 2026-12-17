@@ -140,16 +140,17 @@ impl View {
             !agent || matches!(op, "route" | "find") || token_budget::item_query(q).is_some(),
             "format agent requires an item search, find or route"
         );
-        let impact = op == "impact" && q["changed"] != true;
-        let impact_text = impact && q["format"] == "text";
-        let text = text || impact_text;
         let tokens = q.get("max_tokens").is_some();
         let context = astlynx::context::parse(q)?.is_some();
-        let text = text || ((context || tokens) && q["format"] == "text");
+        let check = q["cross_check"] == true;
+        let impact = op == "impact" && q["changed"] != true;
+        let impact_text = impact && q["format"] == "text";
+        let text = text || impact_text || ((context || tokens || check) && q["format"] == "text");
         let page = agent
+            || check
+            || impact_text
             || (context && op != "effects")
-            || (tokens && token_budget::item_query(q).is_some())
-            || impact_text;
+            || (tokens && token_budget::item_query(q).is_some());
         let filters = (!impact && q.get("depth").is_some())
             || ["summary", "only", "exclude_tests", "confidence"]
                 .iter()
@@ -234,9 +235,10 @@ impl View {
             if self.op == "find" {
                 return find::render(v, self.text, o.max_tokens, o.budget);
             }
-            return match o.max_tokens {
-                Some(max) => token_budget::items(v, self.text, max, o.budget, o.expand),
-                None => items::render(v, self.text, o.budget),
+            return if o.max_tokens.is_some() || v.get("cross_check").is_some() {
+                token_budget::items(v, self.text, o.max_tokens, o.budget, o.expand)
+            } else {
+                items::render(v, self.text, o.budget)
             };
         }
         let limit = o.limit.unwrap_or(if o.summary { 4 } else { 8 });

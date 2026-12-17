@@ -11,6 +11,7 @@ pub mod batch;
 mod bindings;
 mod changes;
 pub mod context;
+mod cross_check;
 mod graph;
 mod index;
 pub mod languages;
@@ -93,6 +94,7 @@ impl Ledger {
             "impact depth requires a symbol query"
         );
         let context = context::parse(q)?;
+        let check = cross_check::requested(q)?;
         let watched = q["watch"] == true;
         ensure!(
             !watched || op == "batch" || batch::READS.contains(&op),
@@ -230,8 +232,11 @@ impl Ledger {
                 } else if op == "dependency" {
                     graph.dependency(q)?
                 } else {
-                    let mut page =
-                        graph.query(q, q["limit"].as_u64().unwrap_or(40).clamp(1, 500) as usize)?;
+                    let limit = q["limit"].as_u64().unwrap_or(40).clamp(1, 500) as usize;
+                    let mut page = graph.query(q, limit)?;
+                    if check {
+                        cross_check::attach(&graph, q, &status, &mut page, limit)?;
+                    }
                     if let Some(mode) = context {
                         context::attach(&graph, &mut page, mode)?;
                     }
@@ -256,7 +261,9 @@ impl Ledger {
                 result["incomplete"] = json!(true);
             }
         }
-        if q["verify_lsp"] == true && matches!(op, "callers" | "callees" | "impact") {
+        if check {
+            cross_check::verification(&self.home, &root, &modules, q, &mut result);
+        } else if q["verify_lsp"] == true && matches!(op, "callers" | "callees" | "impact") {
             graph::verify_call(&self.home, &root, &modules, q, &mut result);
         }
         if op == "route" && q["verify_lsp"] == true {

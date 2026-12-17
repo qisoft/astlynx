@@ -214,6 +214,31 @@ Each call site has a `match` label. Stronger syntax matches come first and inclu
 A bare call with one eligible declaration elsewhere in the language family is marked `unique`. Other spelling candidates use `name`. Both remain visible for direct searches and stop traversal. With no indexed definition and no file scope, spelling searches cover all families. Callees also show `unresolved-import` sites. Dynamic dispatch, shadowing and inferred variable types can leave calls ambiguous. The graph inspects up to 4,096 facts per lookup and 32,768 per query, setting `truncated` when a scan or daemon page limit cuts results short. For [token-limited output](token-budget.md), check `summary.budget_truncated` separately. A warning-only result reports `truncated_by` at the top level.
 
 Use `--verify-lsp` (MCP `"verify_lsp":true`) to request a definition for the first `name` candidate on the returned page. Optional `--provider` selects a configured server. The site's `verification` contains the provider result with zero-based UTF-16 ranges or an availability report. This runs after traversal and leaves the syntax ranking unchanged. By default these queries start no language server.
+
+## Cross-check navigation against source text
+
+```sh
+astlynx callers "$root" save --cross-check --limit 10
+astlynx references "$root" save --cross-check --context 1 --max-tokens 2048 --json
+astlynx impact "$root" save --from src/store.ts --cross-check --verify-lsp
+```
+
+For MCP, pass the same options to the `astlynx` tool.
+
+```json
+{"root":"/absolute/project","op":"callers","name":"save","cross_check":true,"budget":4096}
+```
+
+The check compares one graph page with exact, case-sensitive spellings in indexed source files. It accepts identifiers of 1–180 letters, digits, underscores or dollar signs. The same characters define word boundaries. Use a named query without `--changed`. By default the check is off.
+
+- Each item's `text_match` is `exact` at the identifier, `unmatched` in a scanned file (for example an alias), `unchecked` when the scan could not decide, or `other_symbol` for a different name in transitive impact. The original graph coordinates and order stay intact.
+- `cross_check.ambiguous` counts name-only calls or references with multiple indexed definitions of that spelling. Ambiguity can overlap an exact text match. `indexed_definitions` counts up to 500 declarations across the project, even with `--from`. Zero means no indexed declaration was found.
+- `possible_misses` lists up to 12 text locations outside the page and known declaration positions, also capped by `--limit`. A `call_hint` means the next non-whitespace character is `(`. Inspect these candidates for comments, strings, imports, homonyms, out-of-scope uses and rows beyond the graph limit. The count and `samples_omitted` are under `cross_check`. Locations use one-based lines and UTF-8 byte columns.
+- The scan prioritizes page files, checks source hashes and stops at 512 files, 16 MiB total or 4,096 hits. The index excludes unsupported files and skips invalid UTF-8 or sources over 2 MiB. Check `cross_check.warnings` for scan limits, unavailable sources, skipped files, partial extraction, diagnostics, a reused watch snapshot or truncated results. Known gaps set `incomplete`. Completeness always remains unknown. Aliases and dynamic calls may have no exact spelling.
+- Counts describe the page before output budgets or expansion. Smaller budgets can omit items, samples, verification details or even the report. Check `summary` and truncation notices.
+
+Only `--verify-lsp` (MCP `verify_lsp: true`) allows the check to start an external provider. It requests a definition for at most one ambiguous site with an exact spelling. Optional `--provider` selects a configured server and requires that opt-in. The `lsp` status distinguishes `not_requested`, `no_eligible_site`, `unavailable`, `empty` and `response`. Inspect the item's raw `verification` to see which location the provider returned. A response can point elsewhere. Graph evidence stays inferred.
+
 ## Trace a call or effect
 
 Use the disposable project above to inspect a single route or summarize the starting function.

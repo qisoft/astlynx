@@ -68,6 +68,7 @@ fn serialize(v: &Value, expanded: bool) -> String {
         write!(out, " ({} omitted)", summary["omitted"]).unwrap();
     }
 
+    token_budget::write_cross_check(&mut out, v);
     write_groups(&mut out, items, common.is_none(), expanded);
     write_warnings(&mut out, v);
     out
@@ -91,6 +92,9 @@ fn write_groups(out: &mut String, items: &[Value], show_names: bool, expanded: b
             write!(out, "{}:{}", row["line"], row["column"]).unwrap();
             if let Some(kind) = row["kind"].as_str() {
                 write!(out, " {kind}").unwrap();
+            }
+            if let Some(label) = row["text_match"].as_str() {
+                write!(out, " [{label}]").unwrap();
             }
             if let Some(reason) = row["match"].as_str() {
                 write!(out, " [{reason}]").unwrap();

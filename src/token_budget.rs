@@ -40,11 +40,11 @@ fn rows(v: &Value) -> &[Value] {
 pub fn items(
     v: Value,
     text: bool,
-    max: usize,
+    max: Option<usize>,
     bytes: Option<usize>,
     expand: Option<usize>,
 ) -> String {
-    ranked_items(v, text, Some(max), bytes, expand, |page| {
+    ranked_items(v, text, max, bytes, expand, |page| {
         if text {
             item_text(page)
         } else {
@@ -81,7 +81,7 @@ pub fn ranked_items(
         tokens,
         bytes,
         text,
-        &["items", "partial_extraction", "skipped"],
+        &["items", "possible_misses", "partial_extraction", "skipped"],
         |page| {
             page["summary"]["omitted"] = json!(count - rows(&page["items"]).len());
             if checked
@@ -91,6 +91,10 @@ pub fn ranked_items(
             {
                 page["summary"]["verification_omitted"] = json!(true);
             }
+            if let Some(n) = page["cross_check"]["possible_misses"].as_u64() {
+                page["cross_check"]["samples_omitted"] =
+                    json!(n as usize - rows(&page["possible_misses"]).len());
+            }
             serialize(page)
         },
         |page, _| {
@@ -99,11 +103,39 @@ pub fn ranked_items(
             if text {
                 return serialize(page);
             }
-            json!({"evidence":page["evidence"],"items":[],"summary":page["summary"],
+            let mut summary = page["summary"].clone();
+            if page.get("cross_check").is_some() {
+                summary["cross_check_omitted"] = json!(true);
+            }
+            json!({"evidence":page["evidence"],"items":[],"summary":summary,
                "truncated":page["truncated"],"coverage_truncated":page["coverage_truncated"]})
             .to_string()
         },
     )
+}
+
+pub(crate) fn write_cross_check(out: &mut String, v: &Value) {
+    if let Some(c) = v.get("cross_check") {
+        write!(
+            out,
+            "\nCross-check · exact spellings {} · {} ambiguous · {} unmatched · {} unchecked · other symbols {}\nIndexed definitions {} · files scanned {} · text hits {} · possible misses {} ({} omitted) · LSP {} · completeness unknown",
+            c["exact"], c["ambiguous"], c["unmatched"], c["unchecked"], c["other_symbol"],
+            c["indexed_definitions"], c["files_scanned"], c["text_hits"], c["possible_misses"],
+            c["samples_omitted"], c["lsp"].as_str().unwrap()
+        ).unwrap();
+        for warning in rows(&c["warnings"]) {
+            write!(out, "\nWarning: {}", warning.as_str().unwrap()).unwrap();
+        }
+        for r in rows(&v["possible_misses"]) {
+            let path = crate::output::items::escaped(r["path"].as_str().unwrap());
+            let hint = if r["call_hint"] == true {
+                " (call hint)"
+            } else {
+                ""
+            };
+            write!(out, "\n? {path}:{}:{}{hint}", r["line"], r["column"]).unwrap();
+        }
+    }
 }
 
 fn item_text(v: &Value) -> String {
@@ -114,6 +146,7 @@ fn item_text(v: &Value) -> String {
         s["omitted"],
         v["truncated"]
     );
+    write_cross_check(&mut out, v);
     for r in rows(&v["items"]) {
         let field = |key: &str| crate::output::items::escaped(r[key].as_str().unwrap_or(""));
         let label = if r.get("depth").is_some() {
@@ -129,6 +162,9 @@ fn item_text(v: &Value) -> String {
             r["column"]
         )
         .unwrap();
+        if let Some(label) = r["text_match"].as_str() {
+            write!(out, "[{label}] ").unwrap();
+        }
         if let Some(reason) = r["match"].as_str() {
             write!(out, "[{reason}] ").unwrap();
         }
@@ -312,6 +348,9 @@ fn tiny(v: &Value, text: bool, reason: &str, max: usize) -> String {
     };
     add("unknown", &s["unknown"]);
     add("skipped", &s["skipped"]);
+    if v.get("cross_check").is_some() {
+        add("cross_check_omitted", &json!(true));
+    }
     add("possible_conflicts", &v["possible_conflicts"]);
     if v["properties"].is_object() {
         add("risks", &json!(crate::output::risk_names(v)));
@@ -348,11 +387,14 @@ mod tests {
             {"path":"b.ts","line":4,"column":2,"context":{"unavailable":"file changed"}}
         ]});
         for text in [false, true] {
-            let full = items(v.clone(), text, 4096, None, None);
+            let full = items(v.clone(), text, Some(4096), None, None);
             assert!(full.contains('🌲'));
-            assert_eq!(items(v.clone(), text, full.len() + 1, None, None), full);
+            assert_eq!(
+                items(v.clone(), text, Some(full.len() + 1), None, None),
+                full
+            );
             for max in [MIN, 256, 512, full.len()] {
-                let out = items(v.clone(), text, max, None, None);
+                let out = items(v.clone(), text, Some(max), None, None);
                 assert!(out.len() < max && out.contains("max_tokens"));
                 assert!(!out.contains('🌲'));
                 if !text {
@@ -373,7 +415,7 @@ mod tests {
     #[test]
     fn hidden_verification_is_explicit() {
         let v = json!({"evidence":"inferred","items":[{"verification":{"unavailable":["missing"]}},{}]});
-        let out = items(v, false, 512, None, Some(2));
+        let out = items(v, false, Some(512), None, Some(2));
         let page: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(page["summary"]["verification_omitted"], true);
         assert_eq!(page["summary"]["budget_truncated"], false);
