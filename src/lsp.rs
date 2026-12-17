@@ -1,6 +1,6 @@
 use crate::*;
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader},
     os::unix::process::CommandExt,
     process::{Child, Command, Stdio},
     sync::{mpsc, Mutex},
@@ -8,6 +8,7 @@ use std::{
 };
 use url::Url;
 mod pool;
+mod transport;
 pub(crate) use pool::Pool;
 #[derive(serde::Deserialize, serde::Serialize, Clone)]
 pub struct Provider {
@@ -118,8 +119,9 @@ impl Client {
     fn send(&mut self, v: Value) -> Result<()> {
         let data = v.to_string();
         let w = self.child.stdin.as_mut().unwrap();
-        write!(w, "Content-Length: {}\r\n\r\n{}", data.len(), data)?;
-        w.flush()?;
+        let header = format!("Content-Length: {}\r\n\r\n", data.len());
+        transport::write_before(w, header.as_bytes(), self.deadline)?;
+        transport::write_before(w, data.as_bytes(), self.deadline)?;
         Ok(())
     }
     fn receive(&mut self, id: i64, until: Instant) -> Result<Value> {

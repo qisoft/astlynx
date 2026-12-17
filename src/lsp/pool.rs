@@ -112,10 +112,8 @@ impl Pool {
             c.diagnostics = None;
             (entry.session, entry.born)
         } else {
-            (
-                start(doc.root, doc.provider, doc.cmd, options)?,
-                Instant::now(),
-            )
+            let born = Instant::now();
+            (start(doc.root, doc.provider, doc.cmd, options)?, born)
         };
         let client = &mut session.client;
         let same = reused && client.uri == uri.as_str();
@@ -194,7 +192,16 @@ fn fingerprint(doc: &Document<'_>, options: &Value) -> Result<blake3::Hash> {
             i < 500_000 && Instant::now() < until,
             "workspace scan limit"
         );
-        stamp(entry?.path())?;
+        let entry = entry?;
+        if entry.file_type().is_some_and(|t| t.is_symlink()) {
+            let target = entry.path().canonicalize()?;
+            let relative = target.strip_prefix(doc.root)?;
+            ensure!(
+                !relative.iter().any(|name| name == ".git"),
+                "excluded link target"
+            );
+        }
+        stamp(entry.path())?;
     }
     Ok(hash.finalize())
 }

@@ -662,6 +662,21 @@ fn warm_worker_checks_documents_dependencies_configuration_and_root() {
 }
 
 #[test]
+fn external_dependency_links_disable_reuse() {
+    let f = Fixture::new();
+    let outside = tempfile::tempdir().unwrap();
+    let dep = outside.path().join("index.ts");
+    fs::write(&dep, "one").unwrap();
+    fs::create_dir(f.root.join("node_modules")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), f.root.join("node_modules/lib")).unwrap();
+    assert_eq!(f.mcp(refs("a.ts"), false)["lsp_reused"], false);
+    fs::write(&dep, "two").unwrap();
+    let changed = f.mcp(refs("a.ts"), false);
+    assert_eq!(changed["lsp_reused"], false);
+    assert_eq!(changed["result"][0]["dependency"], "two");
+}
+
+#[test]
 fn default_is_cold_and_failed_servers_are_discarded() {
     let f = Fixture::new();
     let mut cold = refs("a.ts");

@@ -38,7 +38,7 @@ pub(crate) fn plan(root: &Path, modules: &[languages::Language], q: &Value) -> R
             ) || if find {
                 matches!(key.as_str(), "file" | "max_tokens" | "budget")
             } else {
-                matches!(key.as_str(), "verify_lsp" | "provider")
+                matches!(key.as_str(), "verify_lsp" | "provider" | "reuse_lsp")
             },
             "unsupported {} field {key}",
             strv(q, "op")
