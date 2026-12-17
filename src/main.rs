@@ -21,7 +21,7 @@ use std::{
 mod output;
 mod token_budget;
 
-const OPS:&str="batch languages index status verify clean compact doctor symbols definitions references types implementations imports callers callees impact diagnostics diff review tests path explain effects purity determinism idempotence transactions invariants dependency lsp rename apply route find";
+const OPS:&str="batch expand languages index status verify clean compact doctor symbols definitions references types implementations imports callers callees impact diagnostics diff review tests path explain effects purity determinism idempotence transactions invariants dependency lsp rename apply route find";
 fn home() -> Result<PathBuf> {
     let p =
         if let Some(path) = env::var_os("ASTLYNX_HOME").or_else(|| env::var_os("SEMLEDGER_HOME")) {
@@ -115,6 +115,7 @@ fn serve(dir: PathBuf) -> Result<()> {
     Ok(())
 }
 fn call(home: &Path, q: Value) -> Result<Value> {
+    astlynx::handles::validate(&q)?;
     if q["op"] == "batch" {
         ensure!(
             serde_json::to_vec(&q)?.len() < 1024 * 1024,
@@ -174,9 +175,13 @@ fn call(home: &Path, q: Value) -> Result<Value> {
     );
     // Older daemons ignore the symbol and default missing coordinates to 1:1.
     // Never expose a positional token as approval for a symbol request.
-    if q["op"] == "rename" && q.get("name").is_some() && resp["ok"].get("token").is_some() {
+    if q["op"] == "rename"
+        && (q.get("name").is_some() || q.get("handle").is_some())
+        && resp["ok"].get("token").is_some()
+    {
         ensure!(
-            resp["ok"]["definition"].is_object() && resp["ok"]["summary"]["old_name"] == q["name"],
+            resp["ok"]["definition"].is_object()
+                && (q.get("handle").is_some() || resp["ok"]["summary"]["old_name"] == q["name"]),
             "daemon did not confirm the requested definition; restart Astlynx after upgrading"
         );
     }
@@ -255,6 +260,7 @@ fn mcp(home: &Path) -> Result<()> {
                 fields["verify_lsp"] = json!({"type":"boolean","description":"Request a language server definition for one ambiguous call in callers, callees or impact, or one ambiguous reference with cross_check."});
                 fields["file"]["description"]=json!("Select the declaration file for callers, callees, impact and find, or the source or importer for other queries.");
                 astlynx::context::extend_schema(fields);
+                astlynx::handles::extend_schema(fields);
                 tools
             }
             "tools/call" if req["params"]["name"] == "astlynx" => {
@@ -301,6 +307,7 @@ fn main() -> Result<()> {
         println!("astlynx callers|callees|impact ROOT NAME [--from FILE] [--verify-lsp]");
         println!("astlynx impact ROOT NAME [--depth 1..32] [--scope DIR] (direct callers = 1)");
         println!("{}", token_budget::HELP);
+        println!("{}", astlynx::handles::HELP);
         return Ok(());
     }
     let dir = home()?;
@@ -328,7 +335,8 @@ fn main() -> Result<()> {
         }
         _ => {}
     }
-    let root = PathBuf::from(args.next().context("project root required")?).canonicalize()?;
+    let input_root = PathBuf::from(args.next().context("project root required")?);
+    let root = input_root.canonicalize()?;
     let mut q = json!({"op":op,"root":root});
     let mut as_json = false;
     let mut values = vec![];
@@ -337,6 +345,18 @@ fn main() -> Result<()> {
             "--task" if matches!(op.as_str(), "route" | "find") => {
                 ensure!(q.get("task").is_none(), "expected one --task");
                 q["task"] = json!(args.next().context("task required")?);
+            }
+            "--save-result" => q["save_result"] = json!(true),
+            "--handle" => {
+                ensure!(q.get("handle").is_none(), "expected one --handle");
+                q["handle"] = json!(args.next().context("result handle required")?);
+            }
+            "--item" => {
+                ensure!(q.get("item").is_none(), "expected one --item");
+                q["item"] = json!(args
+                    .next()
+                    .context("item number required")?
+                    .parse::<u64>()?);
             }
             "--base" => q["base"] = json!(args.next().context("base revision")?),
             "--changed" => q["changed"] = json!(true),
@@ -399,8 +419,40 @@ fn main() -> Result<()> {
             _ => values.push(a),
         }
     }
-    let rename_text = op == "rename" && (q["preview"] == true || q.get("token").is_some());
+    if q["save_result"] == true || q.get("handle").is_some() || op == "expand" {
+        ensure!(
+            input_root.is_absolute(),
+            "absolute project directory required for result handles"
+        );
+        if q["save_result"] == true {
+            ensure!(values.len() <= 1, "expected at most one name");
+        }
+    }
+    let rename_text = op == "rename"
+        && (q["preview"] == true || q.get("handle").is_some() || q.get("token").is_some());
     match op.as_str() {
+        "expand" => {
+            ensure!(
+                q.get("handle").is_none() && (1..=2).contains(&values.len()),
+                "expected expand ROOT HANDLE [N]"
+            );
+            q["handle"] = json!(values[0]);
+            if let Some(item) = values.get(1) {
+                ensure!(q.get("item").is_none(), "expected one item");
+                q["item"] = json!(item.parse::<u64>()?);
+            }
+        }
+        "impact" if q.get("handle").is_some() => ensure!(
+            values.is_empty(),
+            "expected impact ROOT --handle HANDLE [--item N]"
+        ),
+        "rename" if q.get("handle").is_some() => {
+            ensure!(
+                values.len() == 1,
+                "expected rename ROOT --handle HANDLE [--item N] NEW_NAME"
+            );
+            q["new_name"] = json!(values[0]);
+        }
         "route" | "find" => {
             ensure!(values.len() == 1, "expected {op} ROOT NAME --task TASK");
             q["name"] = json!(values[0]);

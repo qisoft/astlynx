@@ -61,11 +61,13 @@ pub(crate) fn supported(name: &str) -> bool {
     ) || name.starts_with("effect.")
         || name.starts_with("model.")
 }
+pub(crate) const NAME_LIMIT: usize = 180;
+
 fn fact(kind: &'static str, name: &str, node: Node, detail: &str, owner: &str) -> Fact {
     let p = node.start_position();
     Fact {
         kind,
-        name: name.chars().take(180).collect(),
+        name: name.chars().take(NAME_LIMIT).collect(),
         owner: owner.into(),
         line: p.row + 1,
         col: p.column + 1,
@@ -76,7 +78,7 @@ fn owner_key(name: &str, node: Node) -> String {
     let p = node.start_position();
     format!(
         "{}@{}:{}",
-        name.chars().take(180).collect::<String>(),
+        name.chars().take(NAME_LIMIT).collect::<String>(),
         p.row + 1,
         p.column + 1
     )

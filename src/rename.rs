@@ -121,8 +121,7 @@ pub(super) fn resolve(graph: &graph::Graph<'_>, q: &Value) -> Result<Value> {
         return Ok(q.clone());
     }
     ensure!(
-        q.get("line").is_none()
-            && q.get("column").is_none()
+        (q.get("handle").is_some() || (q.get("line").is_none() && q.get("column").is_none()))
             && (q.get("preview").is_none() || q["preview"] == true),
         "expected a symbol preview without coordinates"
     );
@@ -139,6 +138,16 @@ pub(super) fn resolve(graph: &graph::Graph<'_>, q: &Value) -> Result<Value> {
         !strv(q, "new_name").is_empty() && q["new_name"] != name,
         "expected a different new_name"
     );
+    // Only the daemon can supply coordinates alongside a validated handle.
+    // The saved rank disambiguates definitions sharing one name and path.
+    if q.get("handle").is_some() {
+        ensure!(
+            q["line"].as_u64().is_some_and(|n| n > 0)
+                && q["column"].as_u64().is_some_and(|n| n > 0),
+            "unresolved declaration handle"
+        );
+        return Ok(q.clone());
+    }
     let mut request = q.clone();
     request["op"] = json!("definitions");
     let defs = graph.query(&request, 1)?;
@@ -209,7 +218,7 @@ pub(super) fn preview(
                     .ranges
                     .binary_search(&(start, start + rename.original.len()))
                     .is_ok(),
-            "rename did not include the selected definition"
+            "rename did not include the selected definition or saved declaration"
         );
         answer["definition"] =
             json!({"path":request["file"], "line":request["line"], "column":request["column"]});

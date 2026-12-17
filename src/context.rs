@@ -32,19 +32,19 @@ pub fn extend_schema(fields: &mut Value) {
     fields["context"] = json!({"oneOf":[
         {"type":"integer","minimum":0,"maximum":MAX_LINES},
         {"type":"string","const":"auto"}],
-        "description":"Source context for callers, references, impact or effects symbol queries. Zero includes the matching line. Auto selects bounded expressions and alias imports, sharing repeated windows."});
+        "description":"Source context for callers, references, impact, effects or expand symbol queries. Zero includes the matching line. Auto selects bounded expressions and alias imports, sharing repeated windows."});
 }
 
 pub fn parse(q: &Value) -> Result<Option<Mode>> {
     let Some(value) = q.get("context") else {
-        return Ok(None);
+        return Ok((q["op"] == "expand").then_some(Mode::Radius(2)));
     };
     ensure!(
         matches!(
             strv(q, "op"),
-            "callers" | "references" | "impact" | "effects"
+            "callers" | "references" | "impact" | "effects" | "expand"
         ) && q["changed"] != true,
-        "context requires callers, references, impact or effects without --changed"
+        "context requires callers, references, impact, effects or expand without --changed"
     );
     if value == "auto" {
         return Ok(Some(Mode::Auto));

@@ -9,7 +9,7 @@ const MAX_HITS: usize = 4096;
 const MAX_DEFS: usize = 500;
 const MAX_SAMPLES: usize = 12;
 
-pub(crate) fn requested(q: &Value) -> Result<bool> {
+pub(crate) fn requested(q: &Value, name: &str) -> Result<bool> {
     let Some(value) = q.get("cross_check") else {
         return Ok(false);
     };
@@ -21,7 +21,6 @@ pub(crate) fn requested(q: &Value) -> Result<bool> {
         matches!(strv(q, "op"), "callers" | "impact" | "references") && q["changed"] != true,
         "cross_check requires callers, references or impact without --changed"
     );
-    let name = strv(q, "name");
     ensure!(
         (1..=180).contains(&name.chars().count()) && name.chars().all(route::identifier),
         "cross_check expects an identifier (1 to 180 characters)"

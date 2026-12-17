@@ -58,8 +58,17 @@ fn serialize(v: &Value, text: bool) -> String {
         return v.to_string();
     }
     let mut out = format!("{} · {}\n", field(v, "evidence"), field(v, "basis"));
-    for (index, row) in rows(&v["items"]).iter().enumerate() {
-        out.push_str(&impact_label(row, index + 1));
+    if let Some(id) = v["handle"].as_str() {
+        writeln!(out, "Result: {id}").unwrap();
+    }
+    for (i, row) in rows(&v["items"]).iter().enumerate() {
+        if row.get("depth").is_some() {
+            out.push_str(&impact_label(row, i + 1));
+        } else if let Some(rank) = row["rank"].as_u64() {
+            write!(out, "#{} ", rank).unwrap();
+        } else if v.get("handle").is_some() {
+            write!(out, "#{} ", i + 1).unwrap();
+        }
         if let Some(reason) = row["match"].as_str() {
             write!(out, "[{reason}] ").unwrap();
         }

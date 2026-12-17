@@ -142,11 +142,14 @@ impl View {
         );
         let tokens = q.get("max_tokens").is_some();
         let context = astlynx::context::parse(q)?.is_some();
+        let save = q["save_result"] == true;
         let check = q["cross_check"] == true;
         let impact = op == "impact" && q["changed"] != true;
         let impact_text = impact && q["format"] == "text";
-        let text = text || impact_text || ((context || tokens || check) && q["format"] == "text");
+        let text =
+            text || impact_text || ((context || tokens || check || save) && q["format"] == "text");
         let page = agent
+            || save
             || check
             || impact_text
             || (context && op != "effects")

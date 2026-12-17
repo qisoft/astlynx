@@ -13,6 +13,7 @@ mod changes;
 pub mod context;
 mod cross_check;
 mod graph;
+pub mod handles;
 mod index;
 pub mod languages;
 mod lsp;
@@ -45,6 +46,7 @@ pub fn budget() -> u64 {
         .unwrap_or(2048)
 }
 pub struct Ledger {
+    handles: handles::Cache,
     scans: scan::Cache,
     watches: watch::Cache,
     languages: languages::Cache,
@@ -54,6 +56,7 @@ pub struct Ledger {
 impl Ledger {
     pub fn new(home: PathBuf) -> Self {
         Self {
+            handles: Default::default(),
             scans: Default::default(),
             watches: Default::default(),
             home,
@@ -62,6 +65,7 @@ impl Ledger {
         }
     }
     pub fn query(&self, q: &Value) -> Result<Value> {
+        handles::validate(q)?;
         let exclusive = matches!(
             strv(q, "op"),
             "compact" | "clean" | "apply" | "rename" | "index" | "verify"
@@ -94,7 +98,6 @@ impl Ledger {
             "impact depth requires a symbol query"
         );
         let context = context::parse(q)?;
-        let check = cross_check::requested(q)?;
         let watched = q["watch"] == true;
         ensure!(
             !watched || op == "batch" || batch::READS.contains(&op),
@@ -125,6 +128,13 @@ impl Ledger {
                 "expected diff, review or impact/effects/tests --changed without a name or file"
             );
         }
+        // Reject unknown, expired and ambiguous handles before scanning a workspace.
+        let saved = q
+            .get("handle")
+            .map(|_| self.handles.select(r, q))
+            .transpose()?;
+        let target = saved.as_ref().map_or(q, |(_, item)| item);
+        let check = cross_check::requested(q, strv(target, "name"))?;
         let modules = self.languages.snapshot(&self.home, &self.modules)?;
         if op == "languages" {
             return languages::manage(&self.home, "list", "");
@@ -157,6 +167,7 @@ impl Ledger {
         if op == "clean" {
             index::clean(&tx, r)?;
             tx.commit()?;
+            self.handles.clean(r);
             return Ok(json!({"cleaned":r}));
         }
         let base = changed.then(|| changes::resolve(&root, q)).transpose()?;
@@ -164,9 +175,25 @@ impl Ledger {
         let (status, paths) = if op == "dependency" {
             (json!({"skipped":[]}), Arc::default())
         } else {
-            index::refresh(self, &tx, &root, &modules, op, watched)?
+            let mode = if q["save_result"] == true || saved.is_some() {
+                "handle"
+            } else {
+                op
+            };
+            index::refresh(self, &tx, &root, &modules, mode, watched)?
         };
         let refresh_us = start.elapsed().as_micros();
+        let mut resolved = None;
+        if let Some((generation, item)) = &saved {
+            ensure!(
+                status["generation"] == *generation,
+                "stale result handle; repeat search"
+            );
+            if op != "expand" {
+                resolved = Some(handles::resolve(&tx, r, q, item)?);
+            }
+        }
+        let q = resolved.as_ref().unwrap_or(q);
         let mut result = match op {
             _ if changed => {
                 let mut overlay = tx.savepoint()?;
@@ -233,7 +260,14 @@ impl Ledger {
                     graph.dependency(q)?
                 } else {
                     let limit = q["limit"].as_u64().unwrap_or(40).clamp(1, 500) as usize;
-                    let mut page = graph.query(q, limit)?;
+                    let mut page = if op == "expand" {
+                        let (_, mut item) = saved.context("result handle required")?;
+                        item["rank"] = json!(q["item"].as_u64().unwrap_or(1));
+                        json!({"evidence":"inferred","basis":"saved declaration; no binding guarantee",
+                    "items":[item],"truncated":false})
+                    } else {
+                        graph.query(q, limit)?
+                    };
                     if check {
                         cross_check::attach(&graph, q, &status, &mut page, limit)?;
                     }
@@ -250,6 +284,9 @@ impl Ledger {
             tx.rollback()?;
         } else {
             tx.commit()?;
+        }
+        if q["save_result"] == true {
+            self.handles.save(&c, r, &status, &mut result)?;
         }
         if watched && op != "batch" {
             result["refresh"] = status["refresh"].clone();

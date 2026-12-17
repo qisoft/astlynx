@@ -29,6 +29,8 @@ The trace links handle on line 3 to submit on line 2 and persist on line 1. The 
 | `find ROOT NAME --task TASK [--from FILE]` | [Definitions, calls and references](find.md) with source excerpts for locate, references, impact or read-only rename discovery |
 | `route ROOT NAME --task TASK` | [Adaptive search](route.md) for location, references, impact or read-only rename analysis |
 | `symbols ROOT [NAME]`, `definitions ROOT NAME`, `references ROOT NAME` | Declaration and identifier candidates |
+| `symbols ROOT [NAME] --save-result`, `definitions ROOT NAME --save-result` | [Save a declaration page](handles.md) for reuse in the same absolute root |
+| `expand ROOT HANDLE [N]`, `impact ROOT --handle HANDLE [--item N]`, `rename ROOT --handle HANDLE [--item N] NEW_NAME` | Show source, check impact or preview a rename for one saved declaration |
 | `imports ROOT`, `types ROOT [NAME]`, `implementations ROOT [NAME]` | Import statements, explicit annotations and inheritance candidates |
 | `callers ROOT NAME`, `callees ROOT NAME`, `impact ROOT NAME` | Incoming, outgoing and transitive incoming call sites. Each accepts `--from FILE` and `--verify-lsp` |
 | `diff ROOT [--base REF]`, `review ROOT [--base REF]` | Compare indexed sources to a Git commit. Review adds counts for the reported results |

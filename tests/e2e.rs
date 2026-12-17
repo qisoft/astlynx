@@ -1973,5 +1973,7 @@ fn watched_batches_keep_aliases_with_the_matching_generation() {
     }
 }
 
+#[path = "cases/handles.rs"]
+mod handles;
 #[path = "cases/token_budget.rs"]
 mod token_budget;

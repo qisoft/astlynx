@@ -69,6 +69,9 @@ fn serialize(v: &Value, expanded: bool) -> String {
     }
 
     token_budget::write_cross_check(&mut out, v);
+    if let Some(id) = v["handle"].as_str() {
+        write!(out, "\nResult: {id}").unwrap();
+    }
     write_groups(&mut out, items, common.is_none(), expanded);
     write_warnings(&mut out, v);
     out

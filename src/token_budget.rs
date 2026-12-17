@@ -29,6 +29,7 @@ pub fn item_query(q: &Value) -> Option<&str> {
             | "callees"
             | "impact"
             | "diagnostics"
+            | "expand"
     )
     .then_some(op)
 }
@@ -67,7 +68,9 @@ pub fn ranked_items(
         .any(|r| r.get("verification").is_some());
     let items = v["items"].as_array_mut().unwrap();
     for (i, row) in items.iter_mut().enumerate() {
-        row["rank"] = json!(i + 1);
+        if row.get("rank").is_none() {
+            row["rank"] = json!(i + 1);
+        }
     }
     if let Some(rank) = expand {
         let shared = astlynx::context::Shared::take(items);
@@ -107,9 +110,12 @@ pub fn ranked_items(
             if page.get("cross_check").is_some() {
                 summary["cross_check_omitted"] = json!(true);
             }
-            json!({"evidence":page["evidence"],"items":[],"summary":summary,
-               "truncated":page["truncated"],"coverage_truncated":page["coverage_truncated"]})
-            .to_string()
+            let mut minimal = json!({"evidence":page["evidence"],"items":[],"summary":summary,
+               "truncated":page["truncated"],"coverage_truncated":page["coverage_truncated"]});
+            if let Some(id) = page.get("handle") {
+                minimal["handle"] = id.clone();
+            }
+            minimal.to_string()
         },
     )
 }
@@ -147,6 +153,9 @@ fn item_text(v: &Value) -> String {
         v["truncated"]
     );
     write_cross_check(&mut out, v);
+    if let Some(id) = v["handle"].as_str() {
+        write!(out, "\nResult: {id}").unwrap();
+    }
     for r in rows(&v["items"]) {
         let field = |key: &str| crate::output::items::escaped(r[key].as_str().unwrap_or(""));
         let label = if r.get("depth").is_some() {
@@ -346,6 +355,7 @@ fn tiny(v: &Value, text: bool, reason: &str, max: usize) -> String {
             }
         }
     };
+    add("handle", &v["handle"]);
     add("unknown", &s["unknown"]);
     add("skipped", &s["skipped"]);
     if v.get("cross_check").is_some() {
