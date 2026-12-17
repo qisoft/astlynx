@@ -2,7 +2,7 @@
 
 Use an absolute project root on every request. Add `--save-result` to
 `definitions ROOT NAME` or `symbols ROOT [NAME]` to keep the returned page
-in the daemon. A nonempty page includes a short `handle` in JSON. Text output
+in the daemon. A nonempty page includes a short `handle` in JSON. Text output, including `--format agent`,
 shows the handle and numbers each declaration starting at 1.
 
 ```sh

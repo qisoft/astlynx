@@ -6,9 +6,12 @@ use anyhow::{ensure, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fmt::Write;
+mod agent;
 pub(crate) mod items;
 
-pub const HELP: &str = "Effects, property and dependency views (also with --json):
+pub const HELP: &str =
+    "Item searches, find and route: --format agent [--expand N] [--budget N] [--max-tokens N]
+Effects, property and dependency views (also with --json):
   --summary  --limit 1..500  --budget 1024..1048576 (UTF-8 bytes)
   --depth 0..32 (direct = 0)  --only KIND[,KIND...]  --exclude-tests
   --confidence proven|declared|inferred|unknown  --expand N (1-based effect)";
@@ -26,7 +29,7 @@ pub fn extend_schema(properties: &mut Value) {
         "only":{"type":"string","description":"Comma-separated exact effect kinds"},
         "exclude_tests":{"type":"boolean","description":"Hide effects with test paths in their chain or site"},
         "confidence":{"type":"string","enum":CONFIDENCE,"description":"Exact effect evidence label"},
-        "expand":{"type":"integer","minimum":1,"maximum":500,"description":"Show one ranked effect with its full chain, or one item on the max_tokens page (1-based)"},
+        "expand":{"type":"integer","minimum":1,"maximum":1500,"description":"One ranked effect or item (agent or max_tokens). 1..500, up to 1500 for agent route and find."},
         "limit":{"type":"integer","description":"Rows per section. For effects, properties and dependencies, 1..500 selects compact output."}
     }).as_object().unwrap().clone());
 }
@@ -48,6 +51,7 @@ struct Options {
 pub struct View {
     op: String,
     text: bool,
+    agent: bool,
     options: Options,
 }
 
@@ -104,7 +108,15 @@ impl Options {
             ("max_tokens", token_budget::MIN, token_budget::MAX),
             ("limit", 1, 500),
             ("depth", 0, 32),
-            ("expand", 1, 500),
+            (
+                "expand",
+                1,
+                if matches!(q["op"].as_str(), Some("route" | "find")) && q["format"] == "agent" {
+                    1500
+                } else {
+                    500
+                },
+            ),
         ] {
             if let Some(value) = q.get(key) {
                 ensure!(
@@ -120,13 +132,19 @@ impl Options {
 }
 
 impl View {
-    pub fn parse(q: &Value, text: bool) -> Result<Option<Self>> {
+    pub fn parse(q: &mut Value, text: bool) -> Result<Option<Self>> {
         let op = q["op"].as_str().unwrap_or("");
+        let agent = q["format"] == "agent";
+        ensure!(
+            !agent || matches!(op, "route" | "find") || token_budget::item_query(q).is_some(),
+            "format agent requires an item search, find or route"
+        );
         let tokens = q.get("max_tokens").is_some();
         let context = astlynx::context::parse(q)?.is_some();
         let save = q["save_result"] == true;
         let text = text || ((context || tokens || save) && q["format"] == "text");
-        let page = save
+        let page = agent
+            || save
             || (context && op != "effects")
             || (tokens && token_budget::item_query(q).is_some());
         let filters = ["summary", "depth", "only", "exclude_tests", "confidence"]
@@ -138,8 +156,8 @@ impl View {
                 "item views do not support --changed or effect filters"
             );
             ensure!(
-                tokens || q.get("expand").is_none(),
-                "item expansion requires max_tokens"
+                agent || (tokens && op != "find") || q.get("expand").is_none(),
+                "item expansion requires max_tokens or format agent"
             );
         } else if q["changed"] == true
             || !matches!(
@@ -177,11 +195,19 @@ impl View {
                 "expected comma-separated effect kinds"
             );
         }
-        Ok(Some(Self {
+        let view = Self {
             op: op.into(),
             text,
+            agent,
             options,
-        }))
+        };
+        // Keep display options local. In particular route validates its wire fields strictly.
+        if agent {
+            for key in ["format", "expand", "budget", "max_tokens"] {
+                q.as_object_mut().unwrap().remove(key);
+            }
+        }
+        Ok(Some(view))
     }
 
     fn matches(&self, e: &Value) -> bool {
@@ -197,6 +223,9 @@ impl View {
 
     pub fn render(&self, mut v: Value) -> String {
         let o = &self.options;
+        if self.agent {
+            return agent::render(v, o);
+        }
         if v.get("items").is_some() {
             if self.op == "find" {
                 return find::render(v, self.text, o.max_tokens, o.budget);

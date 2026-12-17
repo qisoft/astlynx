@@ -36,6 +36,33 @@ fn reuse_a_selected_declaration_without_guessing() {
             "{page}"
         );
     }
+    let agent = report(
+        &s,
+        "definitions",
+        &["run", "--save-result", "--format", "agent"],
+    );
+    assert!(
+        agent.contains("Result: R") && agent.contains("#2 "),
+        "{agent}"
+    );
+    let one = report(
+        &s,
+        "expand",
+        &[
+            id,
+            "2",
+            "--format",
+            "agent",
+            "--context",
+            "0",
+            "--max-tokens",
+            "1024",
+        ],
+    );
+    assert!(
+        one.contains("#2 ") && one.contains("b.ts") && one.contains("function run"),
+        "{one}"
+    );
     let expanded = s.query_with(&s.root, "expand", id, &["2"]);
     assert_eq!(expanded["items"][0]["path"], "b.ts");
     assert_eq!(expanded["items"][0]["rank"], 2);
