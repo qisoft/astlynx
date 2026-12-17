@@ -15,16 +15,22 @@ from contextlib import contextmanager, nullcontext
 from itertools import product
 from pathlib import Path
 
+import benchmark_actions as actions
 import benchmark_providers as api
+from benchmark_actions import valid_answer
 from benchmark_session import session
 from benchmark_tools import REGIMES, Tools
+
+# Keep the public driver's low-level parser available as bench.decode_action.
+decode_action = actions.decode_action
+PROTOCOL = 3
 
 TASKS = {
     "locate": "Return the function declaration.",
     "references": "Return all direct call sites, including aliases. Exclude imports.",
     "impact": "Return direct and transitive call sites. Exclude imports.",
     "rename": "Rename the exported function and its uses to persistOrder. Keep local "
-    "aliases, comments, strings and all other bytes unchanged. Return [].",
+    "aliases, comments, strings and all other bytes unchanged.",
 }
 NAMES = {"unique": "archiveOrder", "ambiguous": "save"}
 SITES = {
@@ -60,28 +66,12 @@ def files_match(root, name, task):
     return all((root / path).read_bytes() == text.encode() for path, text in expected.items())
 
 
-def valid_answer(answer):
-    return isinstance(answer, list) and all(isinstance(item, str) for item in answer)
-
-
 def verify(root, name, task, answer):
     if not valid_answer(answer):
         return False
     return (task == "rename" or sorted(answer) == sorted(SITES[task])) and files_match(
         root, name, task
     )
-
-
-def decode_action(raw):
-    """Allow a single Markdown wrapper, including a stray closing fence."""
-    text = raw.strip()
-    fenced = text.endswith("```")
-    if fenced:
-        text = text[:-3].strip()
-        first, _, rest = text.partition("\n")
-        if first.strip().lower() in ("```", "```json"):
-            text = rest
-    return json.loads(text), fenced
 
 
 def prompt(tools):
@@ -94,13 +84,17 @@ Review all sites, residuals and warnings. Only if approved, send ["apply"].
 Apply verifies the approved edits and ends the attempt. No manual edits or done action.
 Optional checks: ["read",file] or [operation,name] for {", ".join(tools.allowed)}.
 Files: {", ".join(sorted(tools.sources))}. Do not execute code."""
-    edits = '["edit",file,line,old,new] replaces one whole identifier on one line for rename tasks only.'
+    edits = (
+        '["edit",file,line,old,new] replaces one whole identifier on one line for rename tasks only. '
+        'Example: ["edit","example.ts",7,"oldName","persistOrder"].'
+    )
     return f"""Work in this TypeScript project. Files: {", ".join(sorted(tools.sources))}.
 Target the order storage function {tools.name}. Exclude the theme function.
 {TASKS[tools.task]} Ignore comments, strings and unrelated names.
-Reply with exactly one JSON array per turn, no prose or fences.
-["read",file] reads a numbered file. {edits} Positions are 1-based. ["done",["file.ts:line",...]]
-finishes a lookup with the complete list of unique sites. For rename finish with ["done",[]].
+{actions.FORMAT}
+Example read: ["read","example.ts"]. Use real project paths and integer positions.
+["read",file] reads a numbered file. {edits} Positions are 1-based.
+Finish a lookup with the complete list of unique sites.
 Do not execute code.
 Allowed navigation: {", ".join(tools.allowed)}.
 {("First action required before read, edit or done: " + " or ".join(tools.first)) if tools.first else ""}
@@ -144,13 +138,17 @@ def measure(text):
 
 
 def play(tools, args, row, *, task_prompt=None, verifier=verify):
-    text = task_prompt or prompt(tools)
+    guidance = actions.NATIVE_FORMAT if tools.rename_mode == "native" else actions.FORMAT
+    text = f"{task_prompt}\n{guidance}" if task_prompt else prompt(tools)
     row["prompt_bytes"], row["prompt_tokens_estimate"] = measure(text)
     if args.provider != "replay" and (not args.live or not args.model):
         raise ValueError("live decisions require opt-in and model")
     cli = args.transport == "cli"
+    row["_stage"] = "session"
     with session(args.provider, args.model, live=args.live) if cli else nullcontext() as decide:
-        return loop(tools, args, row, text, verifier, decide)
+        status = loop(tools, args, row, text, verifier, decide)
+        row["_stage"] = "session"
+    return status
 
 
 def loop(tools, args, row, text, verifier, decide):
@@ -159,11 +157,12 @@ def loop(tools, args, row, text, verifier, decide):
     messages = []
     history_estimate = 0
     script = replay(tools) if args.provider == "replay" else None
-    for _ in range(args.turns):
+    for turn in range(1, args.turns + 1):
         if script is not None:
             action = next(script)
         else:
             # Even a failed request may have incurred unknown usage.
+            row["_stage"] = "provider"
             record = api.usage(args.provider, {})
             history_estimate += measure(text)[1]
             record["visible_input_tokens_estimate"] = history_estimate
@@ -183,22 +182,39 @@ def loop(tools, args, row, text, verifier, decide):
             if not isinstance(raw, str):
                 raise ValueError("invalid decision")
             history_estimate += measure(raw)[1]
-            action, fenced = decode_action(raw)
-            if fenced:
-                row["fenced_turns"] += 1
-        if not isinstance(action, list) or not action or not isinstance(action[0], str):
-            return "invalid_action"
+            action = actions.parse_turn(raw, row, getattr(args, "malformed_dir", None))
+            if action is None:
+                issue = row["action_errors"][-1]
+                if turn == args.turns or row["corrections"] >= row["action_corrections"]:
+                    row.update(error_stage=issue["stage"], error=issue["cause"])
+                    return "invalid_response" if issue["stage"] == "decode" else "invalid_action"
+                row["corrections"] += 1
+                text = (
+                    f"Rejected response ({issue['cause']}). No action was executed this turn. "
+                    "Send one corrected action using the specified argument types. "
+                    + (actions.NATIVE_FORMAT if tools.rename_mode == "native" else actions.FORMAT)
+                )
+                continue
         op, *params = action
         if op == "done":
-            if native or tools.first or len(params) != 1:
+            if native:
+                row.update(error_stage="policy", error="expected_native_apply")
                 return "invalid_action"
+            if tools.first:
+                row.update(error_stage="policy", error="mandatory_first_search")
+                return "invalid_action"
+            row["_stage"] = "verify"
             row["answer"] = params[0]
             row["rename_report_mismatch"] = tools.task == "rename" and params[0] != []
             answer = params[0]
             correct = valid_answer(answer) and verifier(tools.root, tools.name, tools.task, answer)
             return "pass" if correct else "wrong"
-        row["calls"].append(action)
+        row["_stage"] = "tool"
+        # A failed tool may already have applied an edit. Never replay it or
+        # publish its untrusted arguments in the attempt trace.
+        row["calls"].append(["<failed>"])
         result = tools.invoke(op, *params)
+        row["calls"][-1] = action
         if op == "read":
             row["reads"] += 1
         text = result or "(empty result)"
@@ -325,8 +341,16 @@ def public_attempt(
 
 
 def evaluate(tools, args, trial, start, *, task_prompt=None, verifier=verify, exact=None, **labels):
+    corrections = getattr(args, "action_corrections", 1)
+    if corrections not in (0, 1):
+        raise ValueError("action_corrections must be zero or one")
     row = dict(
         labels,
+        protocol=PROTOCOL,
+        action_corrections=corrections,
+        corrections=0,
+        action_errors=[],
+        bom_turns=0,
         provider=args.provider,
         transport=args.transport,
         model=args.model,
@@ -349,27 +373,44 @@ def evaluate(tools, args, trial, start, *, task_prompt=None, verifier=verify, ex
         prompt_bytes=0,
         prompt_tokens_estimate=0,
     )
+    row["_stage"] = "warmup"
     begin = None
     try:
         if start == "warm":
             tools.warm()
+        row["_stage"] = "prompt"
         begin = time.perf_counter()
         row["status"] = play(tools, args, row, task_prompt=task_prompt, verifier=verifier)
+    except api.ProviderResponseError as error:
+        row.update(status="invalid_response", error_stage=row["_stage"], error=str(error))
     except (ValueError, KeyError, TypeError, IndexError) as error:
         row["status"] = "invalid_response"
-        row["error"] = type(error).__name__
+        row.update(error_stage=row["_stage"], error=type(error).__name__)
     except (RuntimeError, OSError, subprocess.SubprocessError, http.client.HTTPException) as error:
         row["status"] = "infrastructure_error"
-        row["error"] = str(error) if type(error) is RuntimeError else type(error).__name__
+        row.update(error_stage=row["_stage"], error=type(error).__name__)
+    del row["_stage"]
     if tools.task == "rename":
         try:
             row["files_exact"] = (
                 exact() if exact else files_match(tools.root, tools.name, tools.task)
             )
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-            row.update(files_exact=None, status="infrastructure_error", error=type(error).__name__)
+            row.update(
+                files_exact=None,
+                status="infrastructure_error",
+                error_stage="exact",
+                error=type(error).__name__,
+            )
         if row["status"] == "pass" and row["files_exact"] is not True:
             row["status"] = "wrong"
+    row["strict"] = (
+        row["status"] == "pass"
+        and not row["action_errors"]
+        and not row["bom_turns"]
+        and not row["fenced_turns"]
+        and not row["rename_report_mismatch"]
+    )
     if begin is not None:
         row["elapsed_ms"] = round((time.perf_counter() - begin) * 1000, 3)
     usage = totals(row["requests"])
@@ -413,10 +454,10 @@ def summarize(rows):
         successes=successes,
         statuses=dict(Counter(r["status"] for r in rows)),
         pass_at_1=successes / len(rows),
-        strict_pass_at_1=sum(
-            not r["fenced_turns"] and not r["rename_report_mismatch"] for r in passed
-        )
-        / len(rows),
+        strict_pass_at_1=sum(r["strict"] for r in passed) / len(rows),
+        corrections=sum(r["corrections"] for r in rows),
+        malformed_turns=sum(len(r["action_errors"]) for r in rows),
+        bom_turns=sum(r["bom_turns"] for r in rows),
         fenced_turns=sum(r["fenced_turns"] for r in rows),
         rename_report_mismatches=sum(r["rename_report_mismatch"] for r in rows),
         exact_renames=sum(r.get("files_exact") is True for r in rows),
@@ -458,6 +499,16 @@ def parse(argv=None):
     parser.add_argument("--context", nargs="+", choices=["plain", "0", "2"], default=["plain"])
     parser.add_argument("--trials", type=int, default=1)
     parser.add_argument("--turns", type=int, default=20)
+    parser.add_argument(
+        "--action-corrections",
+        type=int,
+        choices=(0, 1),
+        default=1,
+        help="correct at most one malformed response within the turn budget",
+    )
+    parser.add_argument(
+        "--malformed-dir", help="private local diagnostics for public fixtures only"
+    )
     parser.add_argument("--seed", type=int, default=11)
     args = parser.parse_args(argv)
     args.binary = str(Path(args.binary).resolve())
@@ -495,7 +546,8 @@ def main():
     )
     random.Random(args.seed).shuffle(jobs)
     groups = defaultdict(list)
-    print(json.dumps(dict(type="config", protocol=2, **vars(args))), flush=True)
+    config = dict(vars(args), malformed_dir=bool(args.malformed_dir))
+    print(json.dumps(dict(type="config", protocol=PROTOCOL, **config)), flush=True)
     for job in jobs:
         row = attempt(args, *job)
         groups[row["regime"], row["task"], row["naming"], row["start"], row["context"]].append(row)

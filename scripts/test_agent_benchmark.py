@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import ClassVar
 from unittest.mock import Mock, patch
 
 import agent_benchmark as bench
@@ -158,7 +159,7 @@ class ProtocolTests(unittest.TestCase):
         run.assert_called()
 
     @patch.object(Tools, "run", return_value="{}")
-    def test_protocol_two_repeats_are_grouped_per_task(self, _run):
+    def test_protocol_three_repeats_are_grouped_per_task(self, _run):
         args = bench.parse(
             [
                 "--trials",
@@ -176,7 +177,7 @@ class ProtocolTests(unittest.TestCase):
         with patch.object(bench, "parse", return_value=args), contextlib.redirect_stdout(output):
             bench.main()
         rows = [json.loads(line) for line in output.getvalue().splitlines()]
-        self.assertEqual(rows[0]["protocol"], 2)
+        self.assertEqual(rows[0]["protocol"], 3)
         self.assertEqual(rows[0]["transport"], "replay")
         for task in args.task:
             cases = [row for row in rows if row.get("task") == task]
@@ -204,6 +205,10 @@ assert not os.listdir()
 assert not set(os.environ).intersection({"OPENAI_API_KEY", "ANTHROPIC_API_KEY"})
 def emit(**event):
     print(json.dumps(event), flush=True)
+if "claude" in sys.argv[0]:
+    assert os.environ["USER"] == "benchmark-user"
+else:
+    assert "USER" not in os.environ
 if sys.argv[1] == "auth":
     emit(authMethod="claude.ai")
     sys.exit(0)
@@ -241,7 +246,9 @@ for line in sys.stdin:
         emit(type="result", session_id="s", result=next(actions), num_turns=1, is_error=False,
              stop_reason="end_turn", modelUsage={"m":{}}, usage=dict(input_tokens=6,
              output_tokens=5, cache_creation_input_tokens=1, cache_read_input_tokens=3))
-    if "export function" in text:
+    if "Rejected response" in text:
+        assert "No action was executed" in text and "expected_array" in text
+    elif "export function" in text:
         assert "Allowed navigation" not in text and "Work in" not in text
     else:
         assert "Allowed navigation" in text
@@ -258,7 +265,9 @@ for line in sys.stdin:
                 binary = Path(path) / provider
                 binary.write_text(f"#!{sys.executable}\n" + self.FAKE)
                 binary.chmod(0o700)
-                with patch.dict(os.environ, {"PATH": path, "CODEX_HOME": path}):
+                with patch.dict(
+                    os.environ, {"PATH": path, "CODEX_HOME": path, "USER": "benchmark-user"}
+                ):
                     for trial in (1, 2):
                         row = bench.attempt(
                             self.args(provider), "rg", "locate", "unique", "cold", "plain", trial
@@ -275,6 +284,25 @@ for line in sys.stdin:
                         )
                         self.assertEqual(row["requests"][1]["model"], "m")
                         self.assertIsNone(row["cost_usd"])
+
+    def test_cli_correction_keeps_session_and_both_usage_records(self):
+        with tempfile.TemporaryDirectory() as path:
+            for provider in api.KEYS:
+                binary = Path(path) / provider
+                stub = self.FAKE.replace('["read","orders.ts"]', '{"action":"read"}')
+                binary.write_text(f"#!{sys.executable}\n" + stub)
+                binary.chmod(0o700)
+                with patch.dict(
+                    os.environ, {"PATH": path, "CODEX_HOME": path, "USER": "benchmark-user"}
+                ):
+                    row = bench.attempt(
+                        self.args(provider), "rg", "locate", "unique", "cold", "plain", 1
+                    )
+                self.assertEqual(row["status"], "pass", row)
+                self.assertEqual(row["calls"], [])
+                self.assertEqual(row["corrections"], 1)
+                self.assertEqual([r["total_tokens"] for r in row["requests"]], [15, 15])
+                self.assertFalse(row["strict"])
 
     def test_session_change_and_cli_failure(self):
         stream = Mock()
@@ -425,11 +453,37 @@ for line in sys.stdin:
             self.assertEqual(spend["reads"], 2)
             self.assertIsNone(spend["input_tokens"])
 
+    def test_public_driver_retains_windowed_reads_and_custom_actions(self):
+        with bench.project("unused", "rg", "locate", "save", "plain") as tools:
+            tools.invoke = Mock(return_value="result")
+            decide = Mock(side_effect=["[]", '["find","save"]', '["read","a.ts",7]', '["done",[]]'])
+            args = self.args("codex")
+            args.malformed_dir = tools.root.parent / "diagnostics"
+            with patch.object(bench, "session", return_value=contextlib.nullcontext(decide)):
+                row = bench.public_attempt(
+                    tools,
+                    args,
+                    public_repo="example/public",
+                    commit="a" * 40,
+                    case_id="find",
+                    trial=1,
+                    start="cold",
+                    task_prompt="public task",
+                    verifier=lambda *_: True,
+                )
+            file = args.malformed_dir / row["action_errors"][0]["file"]
+            self.assertEqual(file.read_text(), "[]")
+            self.assertIn('["done",[]]', decide.call_args_list[0].args[0])
+            self.assertEqual(row["protocol"], 3)
+            self.assertEqual(row["status"], "pass")
+            self.assertFalse(row["strict"])
+            self.assertEqual(row["calls"], [["find", "save"], ["read", "a.ts", 7]])
+
     def test_public_rename_requires_exact_files_and_valid_submission(self):
         with bench.project("unused", "rg", "rename", "save", "plain") as tools:
             for answer, exact, expected in [
                 (["a.ts:1"], True, "pass"),
-                (None, True, "wrong"),
+                (None, True, "invalid_action"),
                 ([], False, "wrong"),
                 ([], OSError(), "infrastructure_error"),
             ]:
@@ -448,7 +502,7 @@ for line in sys.stdin:
                         exact=Mock(side_effect=[exact]),
                     )
                 self.assertEqual(row["status"], expected)
-                self.assertEqual(row["model_calls"], 1)
+                self.assertEqual(row["model_calls"], 2 if answer is None else 1)
 
     preview = json.dumps(
         {
@@ -457,7 +511,7 @@ for line in sys.stdin:
             "result": {"changes": {"orders.ts": [{}]}},
         }
     )
-    verified = {
+    verified: ClassVar[dict] = {
         "outcome": "verified",
         "changed": ["orders.ts", "checkout.ts", "retry.ts"],
         "verification": {"matches_plan": True, "failed": []},
@@ -499,6 +553,32 @@ for line in sys.stdin:
             with self.assertRaises(ValueError):
                 tools.invoke("apply")
 
+    def test_native_model_decisions_accept_symbol_preview_and_end_on_apply(self):
+        for corrected in (False, True):
+            with (
+                self.subTest(corrected=corrected),
+                patch.object(
+                    Tools, "run", side_effect=[self.preview, json.dumps(self.verified), ""]
+                ),
+                bench.project("bin", "astlynx", "rename", "save", "plain") as tools,
+            ):
+                tools.rename_mode = "native"
+                args = self.args("claude")
+                args.turns = 2 + int(corrected)
+                actions = ['["preview","save","orders.ts"]', '["apply"]']
+                if corrected:
+                    actions.insert(0, '["preview","save",false]')
+                decide = Mock(side_effect=actions)
+                with patch.object(bench, "session", return_value=contextlib.nullcontext(decide)):
+                    row = bench.evaluate(tools, args, 1, "cold", exact=lambda: True)
+                self.assertEqual(row["status"], "pass", row)
+                self.assertEqual(row["strict"], not corrected)
+                self.assertEqual(row["tool_calls"], 2)
+                self.assertEqual(row["model_calls"], args.turns)
+                self.assertEqual(row["corrections"], int(corrected))
+                if corrected:
+                    self.assertNotIn('["done"', decide.call_args_list[1].args[0])
+
     def test_native_rename_needs_verified_apply_and_exact_bytes_in_two_turns(self):
         args = bench.parse(
             ["--regime", "astlynx", "--task", "rename", "--rename-mode", "native", "--turns", "2"]
@@ -508,10 +588,16 @@ for line in sys.stdin:
             (self.verified, False, "wrong"),
             ({}, True, "infrastructure_error"),
             (dict(self.verified, verification=None), True, "infrastructure_error"),
-            (dict(self.verified, verification={"matches_plan": 1, "failed": []}),
-             True, "infrastructure_error"),
-            (dict(self.verified, verification={"matches_plan": True, "failed": ["bad.ts"]}),
-             True, "infrastructure_error"),
+            (
+                dict(self.verified, verification={"matches_plan": 1, "failed": []}),
+                True,
+                "infrastructure_error",
+            ),
+            (
+                dict(self.verified, verification={"matches_plan": True, "failed": ["bad.ts"]}),
+                True,
+                "infrastructure_error",
+            ),
         ]:
             with (
                 self.subTest(report=report, correct=correct),
@@ -523,7 +609,7 @@ for line in sys.stdin:
                 actions = [["preview", "save", "orders.ts"], ["apply"]]
                 self.assertEqual(list(bench.replay(tools)), actions)
 
-                def run(cmd):
+                def run(cmd, correct=correct, report=report):
                     if cmd[1] == "stop":
                         return ""
                     if cmd[1] == "rename":
@@ -578,16 +664,143 @@ class AccountingTests(unittest.TestCase):
                 self.assertEqual((method, path), ("POST", endpoint))
                 self.assertNotIn("tools", json.loads(body))
 
-    def run_stub(self, provider, responses):
-        args = bench.parse([])
+    def run_stub(self, provider, responses, *options):
+        args = bench.parse(["--action-corrections", "0", *options])
         args.live, args.model, args.transport = True, "stub", "api"
         args.provider = provider
         with patch.object(api, "request", side_effect=responses) as send:
             row = bench.attempt(args, "rg", "locate", "unique", "cold", "plain", 1)
-            if len(responses) > 1:
+            if len(responses) > 1 and not options:
                 messages = send.call_args.args[2]
                 self.assertIn("export function archiveOrder", messages[2]["content"])
             return row
+
+    def test_api_feedback_usage_and_strict_score(self):
+        for provider, payload, tokens in [("claude", claude, 20), ("codex", codex, 15)]:
+            for raw, stage, cause in [
+                ("malformed", "decode", "invalid_json"),
+                ('["done",NaN]', "decode", "invalid_json"),
+                ('["done",Infinity]', "decode", "invalid_json"),
+                ('["done",[]] ["read","orders.ts"]', "decode", "trailing_data"),
+                ('[["edit"],["apply"]]', "shape", "nested_actions"),
+                ('{"action":"read"}', "shape", "expected_array"),
+                ('["read",7]', "shape", "invalid_arguments"),
+                ('["done",null]', "shape", "expected_site_list"),
+            ]:
+                args = bench.parse(["--turns", "2"])
+                args.live, args.model, args.transport, args.provider = True, "stub", "api", provider
+                responses = [payload(raw), payload('["done",["orders.ts:2"]]')]
+                with patch.object(api, "request", side_effect=responses) as send:
+                    row = bench.attempt(args, "rg", "locate", "unique", "cold", "plain", 1)
+                messages = send.call_args.args[2]
+                self.assertEqual(messages[1], {"role": "assistant", "content": raw})
+                self.assertIn(cause, messages[2]["content"])
+                self.assertEqual(
+                    row["requests"][1]["visible_input_tokens_estimate"],
+                    sum(bench.measure(m["content"])[1] for m in messages[:3]),
+                )
+                self.assertEqual(row["calls"], [])
+                self.assertEqual(len(row["action_errors"]), 1)
+                issue = row["action_errors"][0]
+                self.assertEqual((issue["turn"], issue["stage"], issue["cause"]), (1, stage, cause))
+                self.assertNotIn("file", issue)
+                self.assertNotIn(raw, json.dumps(row))
+                summary = bench.summarize([row])
+                self.assertEqual(summary["strict_pass_at_1"], 0)
+                self.assertEqual(summary["pass_at_1"], 1)
+                self.assertEqual(summary["tokens_per_success_including_failures"], 2 * tokens)
+
+    def test_correction_is_bounded_per_attempt_and_by_turns(self):
+        for turns, expected in [(1, 1), (2, 2), (20, 2)]:
+            row = self.run_stub(
+                "codex",
+                [codex("[]"), codex("bad")],
+                "--turns",
+                str(turns),
+                "--action-corrections",
+                "1",
+            )
+            self.assertEqual(row["model_calls"], expected)
+            self.assertEqual(row["corrections"], expected - 1)
+            self.assertEqual(row["total_tokens"], expected * 15)
+            self.assertEqual(row["error"], "empty_array" if turns == 1 else "invalid_json")
+            self.assertEqual(row["error_stage"], "shape" if turns == 1 else "decode")
+
+    def test_provider_failure_codes_are_distinct_and_not_corrected(self):
+        message = codex('["done",["orders.ts:2"]]')
+        message["output"][0]["status"] = "incomplete"
+        split = claude("[]")
+        split["content"] *= 2
+        for provider, payload, cause in [
+            ("codex", message, "incomplete_message"),
+            ("claude", dict(claude("[]"), error="private"), "provider_error"),
+            ("claude", dict(claude("[]"), stop_reason="max_tokens"), "incomplete_response"),
+            ("claude", split, "expected_one_provider_text_block"),
+        ]:
+            row = self.run_stub(provider, [payload], "--action-corrections", "1")
+            self.assertEqual((row["error"], row["corrections"]), (cause, 0))
+            self.assertEqual(row["status"], "invalid_response")
+            self.assertNotIn("private", json.dumps(row))
+
+    def test_no_correction_after_dispatch_or_provider_failure(self):
+        with patch.object(Tools, "invoke", side_effect=ValueError("after write")) as invoke:
+            row = self.run_stub(
+                "claude",
+                [claude('["edit","orders.ts",2,"old","new"]')],
+                "--action-corrections",
+                "1",
+            )
+            invoke.assert_called_once()
+            self.assertEqual((row["error_stage"], row["model_calls"]), ("tool", 1))
+            self.assertEqual(row["corrections"], 0)
+        for provider, payload in [("codex", codex), ("claude", claude)]:
+            split = payload("[]")
+            blocks = split["output"] if provider == "codex" else split["content"]
+            blocks.extend(blocks)
+            for failure in [
+                split,
+                dict(payload("[]"), error="sensitive"),
+                RuntimeError("sensitive"),
+                json.JSONDecodeError("sensitive", "", 0),
+            ]:
+                row = self.run_stub(provider, [failure], "--action-corrections", "1")
+                self.assertEqual((row["error_stage"], row["model_calls"]), ("provider", 1))
+                self.assertEqual(row["action_errors"], [])
+                self.assertNotIn("sensitive", json.dumps(row))
+
+    @patch.dict(os.environ, {"OPENAI_API_KEY": "actual-credential"})
+    def test_private_diagnostics_are_masked_bounded_and_optional(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "private"
+            raw = (
+                'bad actual-credential sk-proj-other Authorization: Bearer abc123 "password":"pass phrase xyz" '
+                + "é" * 3000
+            )
+            row = self.run_stub("codex", [codex(raw)], "--malformed-dir", str(directory))
+            issue = row["action_errors"][0]
+            self.assertTrue(issue["truncated"])
+            file = directory / issue["file"]
+            self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+            self.assertLessEqual(file.stat().st_size, 4096)
+            self.assertTrue(file.read_text().startswith("bad [REDACTED]"))
+            for secret in ("actual-credential", "sk-proj-other", "abc123", "xyz"):
+                self.assertNotIn(secret, file.read_text())
+                self.assertNotIn(secret, json.dumps(row))
+            failure = self.run_stub("codex", [codex("bad")], "--malformed-dir", str(file))
+            self.assertEqual(failure["status"], "invalid_response")
+            self.assertIn("log_error", failure["action_errors"][0])
+            self.assertEqual(len(list(directory.iterdir())), 1)
+
+    def test_bom_is_non_strict_and_multiple_arrays_never_dispatch(self):
+        row = self.run_stub("claude", [claude('\ufeff["done",["orders.ts:2"]]')])
+        self.assertEqual(row["status"], "pass")
+        self.assertEqual(row["bom_turns"], 1)
+        self.assertFalse(row["strict"])
+        for raw in ('["apply"] ["apply"]', '[["apply"],["apply"]]', '["apply"]\n["done",[]]'):
+            row = self.run_stub("codex", [codex(raw)])
+            self.assertEqual(row["calls"], [])
+            self.assertEqual(row["model_calls"], 1)
+            self.assertEqual(len(row["action_errors"]), 1)
 
     def test_fenced_actions_and_strict_score(self):
         for opening in ("", "```json\n", "```\n"):
@@ -605,6 +818,7 @@ class AccountingTests(unittest.TestCase):
         args = bench.parse([])
         args.live, args.model, args.transport = True, "stub", "api"
         args.provider = "claude"
+        args.action_corrections = 0
         actions = [
             ["edit", path, line, "archiveOrder", "persistOrder"]
             for path, line in [
@@ -618,20 +832,36 @@ class AccountingTests(unittest.TestCase):
             (4, [], "pass", 1),
             (4, ["orders.ts:2"], "pass", 0),
             (3, [], "wrong", 0),
-            (4, None, "wrong", 0),
+            (4, None, "invalid_action", 0),
         ]:
             responses = [claude(json.dumps(a)) for a in actions[:count] + [["done", answer]]]
             with patch.object(api, "request", side_effect=responses):
                 row = bench.attempt(args, "rg", "rename", "unique", "cold", "plain", 1)
             self.assertEqual(row["files_exact"], count == 4)
             self.assertEqual(row["status"], status)
-            self.assertEqual(row["rename_report_mismatch"], answer != [])
+            self.assertEqual(row["rename_report_mismatch"], bool(answer))
             self.assertEqual(bench.summarize([row])["strict_pass_at_1"], strict)
         args.turns = 4
         with patch.object(api, "request", side_effect=[claude(json.dumps(a)) for a in actions]):
             row = bench.attempt(args, "rg", "rename", "unique", "cold", "plain", 1)
         self.assertTrue(row["files_exact"])
         self.assertEqual(row["status"], "turn_limit")
+
+    def test_correction_after_successful_edits_never_replays_them(self):
+        args = bench.parse(["--turns", "6"])
+        args.live, args.model, args.transport, args.provider = True, "stub", "api", "claude"
+        with bench.project("unused", "rg", "rename", "archiveOrder", "plain") as tools:
+            edits = [a for a in bench.replay(tools) if a[0] == "edit"]
+            responses = [claude(json.dumps(a)) for a in edits]
+            responses += [claude(json.dumps([edits[-1], ["done", []]])), claude('["done",[]]')]
+            with patch.object(api, "request", side_effect=responses):
+                row = bench.evaluate(tools, args, 1, "cold")
+        self.assertEqual(row["calls"], edits)
+        self.assertEqual(row["status"], "pass")
+        self.assertTrue(row["files_exact"])
+        self.assertFalse(row["strict"])
+        self.assertEqual(row["action_errors"][0]["turn"], 5)
+        self.assertEqual(row["total_tokens"], 120)
 
     def test_malformed_provider_data_fails_only_one_attempt(self):
         for payload in [None, [], {"usage": [1]}, {"usage": {"total_tokens": "many"}}]:

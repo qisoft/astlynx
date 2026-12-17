@@ -240,6 +240,9 @@ def session(provider, model, *, live=False):
                 'web_search="disabled"',
             ]
         else:
+            # macOS Claude CLI needs USER to find the subscription login.
+            if "USER" in os.environ:
+                env["USER"] = os.environ["USER"]
             auth = subprocess.run(
                 ["claude", "auth", "status", "--json"],
                 env=env,
