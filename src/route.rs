@@ -29,13 +29,19 @@ pub(crate) fn plan(root: &Path, modules: &[languages::Language], q: &Value) -> R
         (1..=180).contains(&name.chars().count()) && name.chars().all(identifier),
         "expected identifier (1 to 180 characters)"
     );
+    let find = q["op"] == "find";
     for key in q.as_object().unwrap().keys() {
         ensure!(
             matches!(
                 key.as_str(),
-                "root" | "op" | "task" | "name" | "limit" | "format" | "verify_lsp" | "provider"
-            ),
-            "unsupported route field {key}"
+                "root" | "op" | "task" | "name" | "limit" | "format"
+            ) || if find {
+                matches!(key.as_str(), "file" | "max_tokens" | "budget")
+            } else {
+                matches!(key.as_str(), "verify_lsp" | "provider")
+            },
+            "unsupported {} field {key}",
+            strv(q, "op")
         );
     }
     ensure!(
@@ -56,6 +62,14 @@ pub(crate) fn plan(root: &Path, modules: &[languages::Language], q: &Value) -> R
         .map_or(Some(40), Value::as_u64)
         .filter(|n| (1..=500).contains(n))
         .context("limit must be 1 to 500")?;
+    if find {
+        ensure!(
+            q.get("file")
+                .is_none_or(|v| v.as_str().is_some_and(|s| !s.is_empty())),
+            "source file required"
+        );
+        return Ok(Plan::Graph("task requires indexed source evidence"));
+    }
     match task {
         "impact" => Ok(Plan::Graph("impact requires transitive callers")),
         "rename" => Ok(Plan::Graph(
@@ -197,28 +211,33 @@ pub(crate) fn graph_result(graph: &graph::Graph, q: &Value, reason: &str) -> Res
     let task = strv(q, "task");
     let name = strv(q, "name");
     let limit = q["limit"].as_u64().unwrap_or(40) as usize;
-    let read = |op| graph.query(&json!({"op":op,"name":name}), limit);
+    let read = |op| graph.query(&json!({"op":op,"name":name,"file":q["file"]}), limit);
     let mut defs = read("definitions")?;
     let ambiguity = match defs["items"].as_array().unwrap().len() {
         0 => "unresolved",
         1 if defs["truncated"] == false => "one indexed definition",
         _ => "multiple definitions",
     };
-    let (kind, mut result) = match task {
-        "locate" if ambiguity != "unresolved" => ("definition", defs.take()),
-        "impact" => ("impact", read("impact")?),
-        _ => ("reference", read("references")?),
+    let mut result = if q["op"] == "find" {
+        graph.find(q, defs, limit)?
+    } else {
+        let (kind, mut result) = match task {
+            "locate" if ambiguity != "unresolved" => ("definition", defs.take()),
+            "impact" => ("impact", read("impact")?),
+            _ => ("reference", read("references")?),
+        };
+        result["item_kind"] = json!(kind);
+        if kind != "definition" {
+            result["truncated"] = json!(result["truncated"] == true || defs["truncated"] == true);
+            result["definitions"] = defs["items"].take();
+        }
+        if task != "impact" && (task != "locate" || q["verify_lsp"] == true) {
+            let calls = read("callers")?;
+            result["truncated"] = json!(result["truncated"] == true || calls["truncated"] == true);
+            result["calls"] = calls;
+        }
+        result
     };
-    result["item_kind"] = json!(kind);
-    if kind != "definition" {
-        result["truncated"] = json!(result["truncated"] == true || defs["truncated"] == true);
-        result["definitions"] = defs["items"].take();
-    }
-    if task != "impact" && (task != "locate" || q["verify_lsp"] == true) {
-        let calls = read("callers")?;
-        result["truncated"] = json!(result["truncated"] == true || calls["truncated"] == true);
-        result["calls"] = calls;
-    }
     // Deeply nested syntax can hide references even when every row fits.
     let mut coverage = graph.rows("coverage", "", None, limit + 1)?;
     if !coverage.is_empty() {
