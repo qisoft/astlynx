@@ -297,6 +297,50 @@ for line in sys.stdin:
         self.assertEqual(row["model_calls"], 0)
         self.assertEqual(row["total_tokens"], 0)
 
+    def test_incomplete_codex_counters_are_observations_only(self):
+        for error, event in [(TimeoutError, TimeoutError()), (TypeError, {"params": None})]:
+            stream = Mock()
+            stream.rpc.side_effect = [
+                {},
+                {"account": {"type": "chatgpt"}},
+                {"thread": {"id": "t"}, "model": "m"},
+                {"turn": {"id": "v"}},
+            ]
+            usage = {"total": {"totalTokens": 21}}
+            stream.receive.side_effect = [
+                {
+                    "method": "thread/tokenUsage/updated",
+                    "params": {"threadId": "t", "tokenUsage": usage},
+                },
+                event,
+            ]
+            record = api.usage("codex", {})
+            with self.assertRaises(error):
+                cli.codex(stream, "m", "/tmp")("task", record, None)
+            self.assertIsNone(record["total_tokens"])
+            self.assertEqual(record["observed_usage"], usage)
+
+    def test_claude_session_cost_counted_once(self):
+        stream = Mock()
+        stream.receive.side_effect = [
+            dict(
+                claude(""),
+                type="result",
+                session_id="s",
+                result="[]",
+                num_turns=1,
+                is_error=False,
+                total_cost_usd=cost,
+            )
+            for cost in (0.07, 0.09)
+        ]
+        decide = cli.claude(stream)
+        records = [{}, {}]
+        for record in records:
+            decide("step", record, None)
+        self.assertAlmostEqual(records[0]["cost_usd"], 0.07)
+        self.assertAlmostEqual(records[1]["cost_usd"], 0.02)
+
     def test_refuse_unexpected_tools_and_preserve_usage(self):
         stream = Mock()
         stream.rpc.side_effect = [

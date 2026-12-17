@@ -340,9 +340,6 @@ def evaluate(tools, args, trial, start, *, task_prompt=None, verifier=verify, ex
     except (RuntimeError, OSError, subprocess.SubprocessError, http.client.HTTPException) as error:
         row["status"] = "infrastructure_error"
         row["error"] = str(error) if type(error) is RuntimeError else type(error).__name__
-    finally:
-        if begin is not None:
-            row["elapsed_ms"] = round((time.perf_counter() - begin) * 1000, 3)
     if tools.task == "rename":
         try:
             row["files_exact"] = (
@@ -352,6 +349,8 @@ def evaluate(tools, args, trial, start, *, task_prompt=None, verifier=verify, ex
             row.update(files_exact=None, status="infrastructure_error", error=type(error).__name__)
         if row["status"] == "pass" and row["files_exact"] is not True:
             row["status"] = "wrong"
+    if begin is not None:
+        row["elapsed_ms"] = round((time.perf_counter() - begin) * 1000, 3)
     usage = totals(row["requests"])
     if args.provider != "replay" and not row["requests"]:
         usage = dict.fromkeys(api.METRICS, 0)
