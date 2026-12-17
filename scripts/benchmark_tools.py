@@ -218,29 +218,35 @@ class Tools:
             return "\n".join(f"{i}:{line}" for i, line in enumerate(lines, 1))
         if self.task == "rename" and self.rename_mode == "native":
             if op == "preview":
-                path, line, column = args
-                self.file(path)
-                self.used_ast = True
                 self.preview_token = None
+                if len(args) == 3:  # Older positional action.
+                    path, line, column = args
+                    self.file(path)
+                    request = [path, str(position(line)), str(position(column)), "persistOrder"]
+                else:
+                    name, path = args
+                    if name != self.name:
+                        raise ValueError("wrong rename target")
+                    self.file(path)
+                    request = [name, "persistOrder", "--preview", "--from", path]
+                self.used_ast = True
                 plan = json.loads(
-                    self.run(
-                        [
-                            self.binary,
-                            "rename",
-                            str(self.root),
-                            path,
-                            str(position(line)),
-                            str(position(column)),
-                            "persistOrder",
-                            "--json",
-                        ]
-                    )
+                    self.run([self.binary, "rename", str(self.root), *request, "--json"])
                 )
-                self.preview_token = plan.pop("token", None)
+                token = plan.pop("token", None) if isinstance(plan, dict) else None
+                if not (
+                    isinstance(token, str)
+                    and re.fullmatch("[0-9a-f]{64}", token)
+                    and plan.get("outcome") == "approval_required"
+                    and isinstance(plan.get("result"), dict)
+                    and plan["result"]
+                ):
+                    raise RuntimeError("native rename preview unavailable or incomplete")
+                self.preview_token = token
                 return json.dumps(plan, separators=(",", ":"))
             if op == "apply" and not args and self.preview_token:
                 token, self.preview_token = self.preview_token, None
-                return self.run([self.binary, "apply", str(self.root), token])
+                return self.run([self.binary, "apply", str(self.root), token, "--json"])
             if op == "edit":
                 raise ValueError("manual edits disabled")
         if op == "edit":

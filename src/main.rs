@@ -19,6 +19,7 @@ use std::{
     time::Duration,
 };
 mod output;
+mod rename_response;
 mod token_budget;
 
 const OPS:&str="batch expand languages index status verify clean compact doctor symbols definitions references types implementations imports callers callees impact diagnostics diff review tests path explain effects purity determinism idempotence transactions invariants dependency lsp rename apply route find";
@@ -173,27 +174,8 @@ fn call(home: &Path, q: Value) -> Result<Value> {
         q["cross_check"] != true || resp["ok"]["cross_check"].is_object(),
         "daemon did not return a cross-check, run astlynx stop and retry"
     );
-    // Older daemons ignore the symbol and default missing coordinates to 1:1.
-    // Never expose a positional token as approval for a symbol request.
-    if q["op"] == "rename"
-        && (q.get("name").is_some() || q.get("handle").is_some())
-        && resp["ok"].get("token").is_some()
-    {
-        ensure!(
-            resp["ok"]["definition"].is_object()
-                && (q.get("handle").is_some() || resp["ok"]["summary"]["old_name"] == q["name"]),
-            "daemon did not confirm the requested definition; restart Astlynx after upgrading"
-        );
-    }
-    if q["op"] == "apply" && resp["ok"]["verification"]["matches_plan"] == false {
-        bail!(
-            "Post-write verification failed. Inspect changed files before retrying. {}",
-            if q["format"] == "agent" {
-                output::rename::render(&resp["ok"])
-            } else {
-                resp["ok"].to_string()
-            }
-        );
+    if matches!(q["op"].as_str(), Some("rename" | "apply")) {
+        return rename_response::checked(home, &q, resp);
     }
     Ok(resp["ok"].clone())
 }
@@ -238,7 +220,7 @@ fn mcp(home: &Path) -> Result<()> {
             "tools/list" => {
                 let mut tools = json!({"tools":[{
                     "name":"astlynx",
-                    "description":"Local code queries. Always supply absolute root. Batch runs read-only parser queries on one generation. Watch opts into potentially stale parser reads for up to five seconds. Compact rewrites the shared database for all roots. Optional file selects a definition for definitions, effects and property queries. Use name for symbol queries. For Git changes use diff or review, or set changed=true on impact, effects or tests. Optional base defaults to HEAD. Path takes source name and either target or to_effect. Path and explain accept file for source scope and format text for readable output. Dependency: module, exported name, optional importer file and require flag. LSP: file, method, 1-based line and UTF-16 column. Rename previews new_name at file/line/column or by name with optional file. Review edits, residuals and warnings. Only apply with the approved token writes files and verifies the result.",
+                    "description":"Local code queries. Always supply absolute root. Batch runs read-only parser queries on one generation. Watch opts into potentially stale parser reads for up to five seconds. Compact rewrites the shared database for all roots. Optional file selects a definition for definitions, effects and property queries. Use name for symbol queries. For Git changes use diff or review, or set changed=true on impact, effects or tests. Optional base defaults to HEAD. Path takes source name and either target or to_effect. Path and explain accept file for source scope and format text for readable output. Dependency: module, exported name, optional importer file and require flag. LSP: file, method, 1-based line and UTF-16 column. To rename any number of sites, call op rename with name and new_name (optional declaration file, no coordinates needed). Review all edits, residuals and warnings. Only after approval call op apply with the same root and token. It writes and checks every changed file automatically. Outcome verified confirms plan bytes only. Positional previews also accept file/line/column instead of name.",
                     "inputSchema":{"type":"object","required":["root","op"],"properties":{
                         "root":{"type":"string"},
                         "op":{"type":"string","enum":OPS.split_whitespace().collect::<Vec<_>>()},
@@ -258,6 +240,7 @@ fn mcp(home: &Path) -> Result<()> {
                 }]});
                 output::extend_schema(&mut tools["tools"][0]["inputSchema"]["properties"]);
                 let fields = &mut tools["tools"][0]["inputSchema"]["properties"];
+                fields["token"]["description"] = json!("Only for apply. Use the exact token from an approved rename preview in this root.");
                 fields["preview"] = json!({"type":"boolean","const":true,"description":"Optional for rename by name. Rename always previews. Use op apply with the reviewed token to write."});
                 fields["task"] = json!({"type":"string","enum":route::TASKS,"description":"Required with name for find or route. Find returns definitions, call sites and evidence in one read. Rename discovery is read-only. Only route supports verify_lsp here."});
                 fields["cross_check"] = json!({"type":"boolean","description":"Compare callers, references or impact with bounded exact text matches in indexed sources. No language server unless verify_lsp is true."});
@@ -297,7 +280,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if matches!(op.as_str(), "" | "--help" | "help" | "-h") {
-        println!("astlynx --version\nastlynx OP ROOT [NAME] [--json] [--limit N] [--watch]\nastlynx batch ROOT JSON_ARRAY|- [--watch]\nastlynx diff|review ROOT [--base REF]\nastlynx impact|effects|tests ROOT --changed [--base REF]\nastlynx path ROOT SOURCE (TARGET | --to-effect KIND) [--from FILE]\nastlynx explain ROOT SYMBOL [--from FILE]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nastlynx rename ROOT NAME NEW_NAME --preview [--from FILE]\nastlynx rename ROOT --apply TOKEN\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nastlynx model list | check SOURCE | install SOURCE | remove ID\nService: serve | stop | mcp");
+        println!("astlynx --version\nastlynx OP ROOT [NAME] [--json] [--limit N] [--watch]\nastlynx batch ROOT JSON_ARRAY|- [--watch]\nastlynx diff|review ROOT [--base REF]\nastlynx impact|effects|tests ROOT --changed [--base REF]\nastlynx path ROOT SOURCE (TARGET | --to-effect KIND) [--from FILE]\nastlynx explain ROOT SYMBOL [--from FILE]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nRename by symbol (any edit count, no coordinate lookup):\nastlynx rename ROOT NAME NEW_NAME --preview [--from FILE] [--json]\nReview all sites and warnings. Only after approval:\nastlynx rename ROOT --apply TOKEN [--json]  (automatically verifies all written files)\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nastlynx model list | check SOURCE | install SOURCE | remove ID\nService: serve | stop | mcp");
         println!("astlynx find ROOT NAME --task locate|references|impact|rename [--from FILE] [--budget N] [--max-tokens N]");
         println!("astlynx route ROOT NAME --task locate|references|impact|rename [--verify-lsp]");
         println!("{}", output::HELP);
