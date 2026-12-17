@@ -11,6 +11,8 @@ use tempfile::{tempdir, TempDir};
 mod agent;
 #[path = "cases/context.rs"]
 mod context;
+#[path = "cases/find.rs"]
+mod find;
 #[path = "cases/graph.rs"]
 mod graph;
 #[path = "cases/route.rs"]

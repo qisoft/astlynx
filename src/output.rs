@@ -1,5 +1,6 @@
 //! Client-side views over a complete daemon response. Filters never alter the
 //! traversal, property assessments, or memoized evidence.
+mod find;
 use crate::token_budget;
 use anyhow::{ensure, Result};
 use serde::Deserialize;
@@ -9,7 +10,7 @@ mod agent;
 pub(crate) mod items;
 
 pub const HELP: &str =
-    "Item searches and route: --format agent [--expand N] [--budget N] [--max-tokens N]
+    "Item searches, find and route: --format agent [--expand N] [--budget N] [--max-tokens N]
 Effects, property and dependency views (also with --json):
   --summary  --limit 1..500  --budget 1024..1048576 (UTF-8 bytes)
   --depth 0..32 (direct = 0)  --only KIND[,KIND...]  --exclude-tests
@@ -28,7 +29,7 @@ pub fn extend_schema(properties: &mut Value) {
         "only":{"type":"string","description":"Comma-separated exact effect kinds"},
         "exclude_tests":{"type":"boolean","description":"Hide effects with test paths in their chain or site"},
         "confidence":{"type":"string","enum":CONFIDENCE,"description":"Exact effect evidence label"},
-        "expand":{"type":"integer","minimum":1,"maximum":1500,"description":"One ranked effect or item (agent or max_tokens). 1..500, up to 1500 only for agent route."},
+        "expand":{"type":"integer","minimum":1,"maximum":1500,"description":"One ranked effect or item (agent or max_tokens). 1..500, up to 1500 for agent route and find."},
         "limit":{"type":"integer","description":"Rows per section. For effects, properties and dependencies, 1..500 selects compact output."}
     }).as_object().unwrap().clone());
 }
@@ -110,7 +111,7 @@ impl Options {
             (
                 "expand",
                 1,
-                if q["op"] == "route" && q["format"] == "agent" {
+                if matches!(q["op"].as_str(), Some("route" | "find")) && q["format"] == "agent" {
                     1500
                 } else {
                     500
@@ -135,8 +136,8 @@ impl View {
         let op = q["op"].as_str().unwrap_or("");
         let agent = q["format"] == "agent";
         ensure!(
-            !agent || op == "route" || token_budget::item_query(q).is_some(),
-            "format agent requires an item search or route"
+            !agent || matches!(op, "route" | "find") || token_budget::item_query(q).is_some(),
+            "format agent requires an item search, find or route"
         );
         let tokens = q.get("max_tokens").is_some();
         let context = astlynx::context::parse(q)?.is_some();
@@ -147,13 +148,13 @@ impl View {
         let filters = ["summary", "depth", "only", "exclude_tests", "confidence"]
             .iter()
             .any(|key| q.get(key).is_some());
-        if page {
+        if page || op == "find" {
             ensure!(
                 q["changed"] != true && !filters,
                 "item views do not support --changed or effect filters"
             );
             ensure!(
-                agent || tokens || q.get("expand").is_none(),
+                agent || (tokens && op != "find") || q.get("expand").is_none(),
                 "item expansion requires max_tokens or format agent"
             );
         } else if q["changed"] == true
@@ -176,7 +177,8 @@ impl View {
             return Ok(None);
         }
         let options = Options::parse(q)?;
-        if !page && !text && options == Options::default() {
+        let text = text || (op == "find" && q["format"] == "text");
+        if op != "find" && !page && !text && options == Options::default() {
             return Ok(None);
         }
         if let Some(label) = &options.confidence {
@@ -223,6 +225,9 @@ impl View {
             return agent::render(v, o);
         }
         if v.get("items").is_some() {
+            if self.op == "find" {
+                return find::render(v, self.text, o.max_tokens, o.budget);
+            }
             return match o.max_tokens {
                 Some(max) => token_budget::items(v, self.text, max, o.budget, o.expand),
                 None => items::render(v, self.text, o.budget),

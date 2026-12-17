@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, fmt::Write};
 
 pub(super) fn render(mut v: Value, options: &Options) -> String {
-    if v.get("strategy").is_some() {
+    if v.get("item_kind").is_some() {
         // Route can return three independently limited pages. Keep the primary
         // answer first and give the supplemental rows distinct ranks.
         let kind = v["item_kind"].take();
@@ -123,6 +123,9 @@ fn write_groups(out: &mut String, items: &[Value], show_names: bool, expanded: b
                 if let Some(reason) = context["unavailable"].as_str() {
                     write!(out, "\n  context unavailable ({reason})").unwrap();
                 }
+                if context["clipped"] == true {
+                    out.push_str(" [clipped]");
+                }
                 let start = context["start_line"].as_u64().unwrap_or(1);
                 for (offset, line) in rows(&context["lines"]).iter().enumerate() {
                     write!(out, "\n  {} | \"", start + offset as u64).unwrap();
@@ -155,6 +158,9 @@ fn write_metadata(out: &mut String, label: &str, value: &Value) {
 
 fn write_warnings(out: &mut String, v: &Value) {
     let summary = &v["summary"];
+    for warning in rows(&v["warnings"]).iter().filter_map(Value::as_str) {
+        write!(out, "\n! {}", warning.escape_debug()).unwrap();
+    }
     for key in [
         "truncated",
         "incomplete",

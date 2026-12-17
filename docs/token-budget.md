@@ -26,6 +26,8 @@ Astlynx uses the final UTF-8 byte length as a conservative token upper bound. A 
 
 The cap covers rendered data, JSON escaping, separators, counters, notices and the CLI newline. MCP reserves the same newline byte for consistent page cuts and measures the decoded `result.content[0].text` string. JSON-RPC framing, client-added prompts, errors and model overhead are outside the bound. If both `--budget` and `--max-tokens` are present, the smaller value wins. Ties use `max_tokens`.
 
+[Find](find.md) accepts both output bounds. It returns one task page. Ranked expansion on this page requires the agent format.
+
 ## Reading and expanding a page
 
 - Item queries include `callers`, `callees`, `references`, `impact`, `symbols`, `definitions`, `types`, `implementations`, `imports` and `diagnostics`. With a token cap, each item gets a one-based `rank`. Repeat the query with the same scope and `--limit` plus `--expand N` to select that item from the original daemon page. The default page contains up to 40 candidates. A rank outside the page selects no items. Increase `--limit` up to 500 to query more.

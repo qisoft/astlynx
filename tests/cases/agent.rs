@@ -162,6 +162,7 @@ fn mcp_matches_cli_and_rejects_unsupported_views() {
     );
     for op in [
         "route",
+        "find",
         "definitions",
         "references",
         "callers",
@@ -176,7 +177,7 @@ fn mcp_matches_cli_and_rejects_unsupported_views() {
         let mut args =
             json!({"op":op,"root":s.root,"name":"save","format":"agent","max_tokens":512});
         let mut flags = vec!["save", "--format", "agent", "--max-tokens", "512"];
-        if op == "route" {
+        if matches!(op, "route" | "find") {
             args["task"] = json!("locate");
             flags.extend(["--task", "locate"]);
         }
@@ -275,4 +276,31 @@ fn compare_complete_cli_payloads() {
             );
         }
     }
+}
+
+#[test]
+fn find_agent_preserves_each_kind_and_rename_warnings() {
+    let s = Sandbox::new();
+    s.write("a.ts", "export function save() {}");
+    s.write("b.ts", "import {save} from './a';\nsave()");
+    let args = ["save", "--task", "rename", "--format", "agent"];
+    let all = report(&s, "find", &args);
+    assert!(
+        all.contains("definition [declaration]")
+            && all.contains("reference [spelling]")
+            && all.contains("call [import]"),
+        "{all}"
+    );
+    let one = report(
+        &s,
+        "find",
+        &[&args[..], &["--expand", "2", "--budget", "1024"]].concat(),
+    );
+    assert!(
+        one.contains("#2 2:1 call [import]")
+            && one.contains("target ")
+            && one.contains("Discovery only.")
+            && !one.contains("#1 "),
+        "{one}"
+    );
 }
