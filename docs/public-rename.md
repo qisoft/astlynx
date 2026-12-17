@@ -1,0 +1,72 @@
+# Public TypeScript rename benchmark
+
+Use [public_rename.py](../scripts/public_rename.py) to compare three workflows on the same frozen tasks. It uses the [public attempt adapter and subscription CLI sessions](agent-benchmark.md). This experiment is separate from the synthetic benchmark.
+
+| Mode | What the model can do | Decision budget |
+| --- | --- | --- |
+| `rg` | Search literal identifiers with ripgrep, read windows, edit individual identifiers, submit | 12 |
+| `agent` | Use Astlynx Agent `find --task rename`, definitions, references, callers or impact, with the same reads, edits and submission | 12 |
+| `native` | Request a [symbol preview](rename.md), inspect the plan, approve or decline | 2 |
+
+Manual searches see the initial snapshot. Reads show the in-memory edits and up to ten lines on either side. Each edit changes one whole identifier on a 1-based line. Searches and reads are capped at 24,000 characters. Both manual conditions use the same cap and edit rules and permit one protocol correction within the 12 turns. Native uses a strict two-turn cap without correction. Native preview always uses the real CLI and language server. The first decision must be `["preview",name,origin]`. The harness supplies the requested replacement and `--preview --from`, retains the local token and sends the plan without that token. An oversized plan fails closed. Only a separate `["apply"]` authorizes that exact token once. Native `["done",[]]` declines. There is no model request after apply, fallback edit, replay or automatic retry.
+
+## Inputs and trust boundary
+
+Supply clean local public Git checkouts of Angular and VS Code with complete trees. Select each repository separately by its exact lowercase 40-digit commit. Review the snapshots and external manifest before allowing source to reach a provider. The driver verifies local pins and cleanliness. The caller establishes public provenance and semantic ground truth. Use only trusted binaries and public data in an isolated environment. The harness limits actions and subprocess environments but provides no OS sandbox.
+
+The external UTF-8 JSON array follows the previous public task schema. For example, a small fixture record looks like this.
+
+```json
+{"repo":"angular","task":"rename","name":"archive","new":"persist",
+ "origin":"src/orders.ts","line":1,"scope":["src/"],
+ "sites":["src/orders.ts:1","src/caller.ts:1","src/caller.ts:2"]}
+```
+
+Include at least ten unique rename symbols per selected repository (`angular` or `vscode`). Other tasks and auxiliary fields are ignored. Verify each site independently using TypeScript symbol identity and source inspection. Include the declaration, imports and uses, exclude aliases that keep their local spelling, and choose tasks that fit the manual budget. Use case-sensitive directory prefixes ending in `/` and tracked regular `.ts` files. Each site must identify exactly one occurrence on its line. Freeze both the manifest and repository commits before running. Only the name, replacement, origin file and scope appear in the task text. The sites and declaration line remain private to scoring.
+
+The model only sees search rows and direct reads from eligible tracked TypeScript files inside the task scope. The local index still covers the full checkout. The driver excludes links, common generated and credential paths, binary files and recognizable secret markers. These checks supplement manual review of the public tree. A native plan with any out-of-scope file is rejected before approval.
+
+The worker makes a temporary full checkout from the local pinned Git objects, with links checked out as inert text, under a private directory outside the input. It never edits the input checkout. Keep the input available and unchanged throughout the run. Each worker owns a separate Astlynx daemon, home and warm index. Reuse it serially across jobs. A fresh overlay and provider session are created per attempt. The driver checks Git status including ignored and untracked files, compares target bytes against the original before and after each job and restores tracked modifications only in its temporary checkout. Stop using a worker after a cleanup error.
+
+## Run
+
+Use Python 3.11+, Git, ripgrep, Node 24, TypeScript 5.9.3 and typescript-language-server 6.1.0 on PATH. Record tool and provider CLI versions alongside the output. Build the pinned Astlynx revision and check the offline fixture with real tools and scripted decisions.
+
+```sh
+cargo build --locked --release
+TEST_BIN="$PWD/target/release/astlynx" python3 -m unittest discover -s scripts -p 'test_public_rename.py'
+state=$(mktemp -d /tmp/ar.XXXXXX)
+python3 scripts/public_rename.py cases.json angular "$ANGULAR" "$ANGULAR_SHA" --state "$state"
+python3 scripts/public_rename.py cases.json vscode "$VSCODE" "$VSCODE_SHA" --state "$state"
+```
+
+Without `--live` the driver validates all selected cases and prints the configuration without contacting a model. Use short state paths for Unix sockets. The default private memory budget is 8192 MiB per worker, adjustable with `--mib`. The default preview is JSON. Use `--preview-format agent` with a binary supporting compact rename and set `TEST_FORMAT=agent` for the corresponding fixture. Keep formats separate. Apply always requests JSON verification.
+
+The following **consumes subscription quota**. Authenticate the selected CLIs first. By default the seeded schedule shuffles all three modes and both providers within each trial, then advances to the next trial. Options include `--provider codex` or `--provider claude` and `--trials 1` through `5` (default 5). Requests use `gpt-6.3-astra` and `sonnet` at low effort. CLI aliases, cache state and model responses can vary. Preserve the observed model identifiers.
+
+```sh
+python3 scripts/public_rename.py cases.json angular "$ANGULAR" "$ANGULAR_SHA" \
+  --state "$state" --live > angular.jsonl
+python3 scripts/public_rename.py cases.json vscode "$VSCODE" "$VSCODE_SHA" \
+  --state "$state" --live > vscode.jsonl
+```
+
+For a caller-managed schedule, put `scripts` on `PYTHONPATH`. A single call can omit `snapshot` to allocate its own worker. This API also requires explicit live opt-in.
+
+```python
+from public_rename import manifest, run_job, worker
+
+cases = manifest(manifest_path.read_bytes(), "vscode")
+with worker(root, sha, binary, state) as snapshot:
+    row = run_job(cases[0], root, sha, "native", "codex", 1, binary, state,
+                  live=True, preview_format="agent", snapshot=snapshot)
+```
+
+## Interpretation
+
+JSONL starts with the commit, model options, seed and SHA-256 fingerprints of scripts, binary and manifest. Match attempts by repository, commit, case, provider and trial. Report all attempts including failures. Keep interrupted rows and missing counters explicit. The command flushes each attempt before stopping on infrastructure errors or missing total usage.
+
+* `model_completed` records a valid manual submission or native approval, independent of write success. Manual `["done",[]]` is the strict submission. A nonempty string list is advisory and fails strict scoring.
+* `apply_verified` requires a successful CLI exit, nonempty changed list and explicit positive verification with no failed files. `files_exact` independently checks the changed set and full expected bytes, even after a failure or a missing submission.
+* `status=pass` requires completion, exact bytes and native verification where applicable. Rejected, oversized and unverifiable plans count as `workflow_failure` and do not interrupt the remaining schedule after successful cleanup. The underlying public loop reports `loop_status=turn_limit` after two non-submission actions. Only the precise preview and approval sequence with verified apply can complete that way. `strict` additionally checks response formatting.
+* Summaries separate provider and mode. Use `tokens_per_success_including_failures` for aggregate observed token spend divided by verified successes. Unknown counters stay null. Tool sizes and estimates are separate from provider usage. The terminal apply report counts toward tool output bytes even though there is no further model request. Offline fixtures establish protocol behavior only.
