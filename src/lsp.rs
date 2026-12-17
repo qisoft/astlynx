@@ -69,6 +69,7 @@ struct Client {
     diagnostics: Option<Value>,
     deadline: Instant,
     peak: u64,
+    reference_requests: usize,
 }
 impl Drop for Client {
     fn drop(&mut self) {
@@ -158,10 +159,41 @@ impl Client {
         for retry in 0..=4 {
             let seq = id * 10 + retry;
             self.send(json!({"jsonrpc":"2.0","id":seq,"method":method,"params":params}))?;
+            if method == "textDocument/references" {
+                self.reference_requests += 1;
+            }
             match self.receive(seq, self.deadline) {
                 Err(e) if retry < 4 && e.to_string().contains("-32801") => self.pause(1200)?,
                 result => return result,
             }
+        }
+        unreachable!()
+    }
+    fn query_document(&mut self, method: &str, params: Value) -> Result<Value> {
+        let request = format!("textDocument/{method}");
+        for id in 3..=5 {
+            let response = self.request(id, &request, params.clone())?;
+            if id == 5 {
+                return Ok(response);
+            }
+            if response.is_null() || response.as_array().is_some_and(Vec::is_empty) {
+                self.pause(1200)?;
+                continue;
+            }
+            // includeDeclaration can make a still-indexing server look ready.
+            // Keep the first answer if this one optional probe fails or regresses.
+            if method == "references" && reference_scope(&response, &self.uri) == "document_only" {
+                self.deadline = self.deadline.min(Instant::now() + Duration::from_secs(4));
+                let probe = self
+                    .pause(1200)
+                    .and_then(|_| self.request(id + 1, &request, params));
+                if let Ok(warm) = probe {
+                    if extends_references(&response, &warm) {
+                        return Ok(warm);
+                    }
+                }
+            }
+            return Ok(response);
         }
         unreachable!()
     }
@@ -214,19 +246,20 @@ pub fn run(home: &Path, root: &Path, q: &Value, modules: &[languages::Language])
     if errors.is_empty() {
         errors.push(format!("no matching provider configured for {lang}"));
     }
-    Ok(
-        json!({"evidence":"unknown","unavailable":errors,"language":lang,"fallback":"use parser operations for syntax only"}),
-    )
+    let mut unavailable = json!({"evidence":"unknown","unavailable":errors,"language":lang,"fallback":"use parser operations for syntax only"});
+    if q["op"] == "lsp" && q["method"] == "references" {
+        unavailable["completeness"] = json!("unknown");
+    }
+    Ok(unavailable)
 }
-fn session(
+
+fn open_document(
     root: &Path,
     path: &Path,
     lang: &str,
-    q: &Value,
     p: &Provider,
     cmd: PathBuf,
-    module: Option<&languages::Language>,
-) -> Result<Value> {
+) -> Result<(Client, Value, Option<String>)> {
     let uri = Url::from_file_path(path).unwrap().to_string();
     let base = Url::from_directory_path(root).unwrap().to_string();
     let mut options = if p.options.is_null() {
@@ -269,6 +302,7 @@ fn session(
         diagnostics: None,
         deadline: Instant::now() + Duration::from_secs(60),
         peak: 0,
+        reference_requests: 0,
     };
     let init=c.request(1,"initialize",json!({"processId":std::process::id(),"rootUri":base,"workspaceFolders":[{"uri":base,"name":"project"}],"capabilities":{"general":{"positionEncodings":["utf-16"]},"workspace":{"configuration":true,"workspaceFolders":true},"textDocument":{"rename":{"prepareSupport":true},"publishDiagnostics":{},"hover":{"contentFormat":["plaintext"]}}},"initializationOptions":options}))?;
     let caps = &init["capabilities"];
@@ -281,6 +315,49 @@ fn session(
     c.send(json!({"jsonrpc":"2.0","method":"initialized","params":{}}))?;
     let source = fs::read_to_string(path)?;
     c.send(json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":lang,"version":1,"text":source}}}))?;
+    Ok((c, init, package_version))
+}
+
+fn initial_wait(module: Option<&languages::Language>) -> u64 {
+    module
+        .map(|m| m.package.meta.wait_ms)
+        .filter(|ms| *ms > 0)
+        .unwrap_or(150)
+        .min(10000)
+}
+
+fn extends_references(first: &Value, warm: &Value) -> bool {
+    let (Some(first), Some(warm)) = (first.as_array(), warm.as_array()) else {
+        return false;
+    };
+    if warm.len() <= first.len() {
+        return false;
+    }
+    let sites: std::collections::HashSet<_> = warm.iter().collect();
+    sites.len() > first.len() && first.iter().all(|loc| sites.contains(loc))
+}
+
+fn reference_scope(result: &Value, uri: &str) -> &'static str {
+    match result {
+        Value::Null => "empty",
+        Value::Array(rows) if rows.is_empty() => "empty",
+        Value::Array(rows) if rows.iter().all(|loc| loc["uri"] == uri) => "document_only",
+        Value::Array(rows) if rows.iter().all(|loc| loc["uri"].is_string()) => "cross_file",
+        _ => "unknown",
+    }
+}
+
+fn session(
+    root: &Path,
+    path: &Path,
+    lang: &str,
+    q: &Value,
+    p: &Provider,
+    cmd: PathBuf,
+    module: Option<&languages::Language>,
+) -> Result<Value> {
+    let (mut c, init, package_version) = open_document(root, path, lang, p, cmd)?;
+    let caps = &init["capabilities"];
     let op = strv(q, "op");
     let method = match op {
         "rename" => "rename",
@@ -298,17 +375,11 @@ fn session(
         method == "diagnostics" || (!cap.is_null() && cap != false),
         "unsupported {method}"
     );
-    let mut params = json!({"textDocument":{"uri":uri},"position":{"line":q["line"].as_u64().unwrap_or(1).saturating_sub(1),"character":q["column"].as_u64().unwrap_or(1).saturating_sub(1)}});
+    let mut params = json!({"textDocument":{"uri":c.uri},"position":{"line":q["line"].as_u64().unwrap_or(1).saturating_sub(1),"character":q["column"].as_u64().unwrap_or(1).saturating_sub(1)}});
     if method == "references" {
         params["context"] = json!({"includeDeclaration":true})
     }
-    c.pause(
-        module
-            .map(|m| m.package.meta.wait_ms)
-            .filter(|ms| *ms > 0)
-            .unwrap_or(150)
-            .min(10000),
-    )?;
+    c.pause(initial_wait(module))?;
     let result = if method == "diagnostics" && cap.is_null() {
         c.pause(1800)?;
         c.diagnostics.clone().context("no diagnostics published")?
@@ -336,16 +407,7 @@ fn session(
         } else {
             method
         };
-        let mut id = 3;
-        loop {
-            let response = c.request(id, &format!("textDocument/{method}"), params.clone());
-            match response {
-                Ok(v) if id < 5 && (v.is_null() || v.as_array().is_some_and(Vec::is_empty)) => {}
-                other => break other?,
-            }
-            id += 1;
-            c.pause(1200)?;
-        }
+        c.query_document(method, params)?
     };
     let reported = init["serverInfo"]["version"].as_str();
     let nested = reported
@@ -357,10 +419,19 @@ fn session(
         .or(reported)
         .or(package_version.as_deref())
         .or_else(|| (!p.version.is_empty()).then_some(p.version.as_str()));
-    Ok(json!({
+    let mut reply = json!({
         "server":p.command, "version":version, "language":lang,
         "capability":cap, "method":method, "result":result,
         "tree_peak_mib":c.peak, "evidence":"inferred",
         "basis":"language server; zero-based UTF-16 ranges"
-    }))
+    });
+    if method == "references" {
+        reply["completeness"] = json!("unknown");
+        reply["reference_scope"] = json!(reference_scope(&result, &c.uri));
+        reply["reference_attempts"] = json!(c.reference_requests);
+    }
+    Ok(reply)
 }
+
+#[cfg(test)]
+mod readiness;
