@@ -92,6 +92,7 @@ fn serve(dir: PathBuf) -> Result<()> {
             fs::remove_file(&path)?;
             // A client may launch a replacement as soon as it sees the
             // reply. Release the singleton lock before acknowledging stop.
+            drop(ledger);
             drop(listener);
             drop(lock);
             writeln!(stream, "{}", json!({"ok":{"stopped":true}}))?;
@@ -109,6 +110,7 @@ fn serve(dir: PathBuf) -> Result<()> {
                 Err(e) => json!({"error":format!("{e:#}")}),
             };
             let _ = writeln!(stream, "{result}");
+            drop(ledger);
             count.fetch_sub(1, Ordering::Release);
         });
     }
@@ -257,6 +259,7 @@ fn mcp(home: &Path) -> Result<()> {
                 fields["preview"] = json!({"type":"boolean","const":true,"description":"Optional for rename by name. Rename always previews. Use op apply with the reviewed token to write."});
                 fields["task"] = json!({"type":"string","enum":route::TASKS,"description":"Required with name for find or route. Find returns definitions, call sites and evidence in one read. Rename discovery is read-only. Only route supports verify_lsp here."});
                 fields["cross_check"] = json!({"type":"boolean","description":"Compare callers, references or impact with bounded exact text matches in indexed sources. No language server unless verify_lsp is true."});
+                fields["reuse_lsp"] = json!({"type":"boolean","description":"Opt into short-lived server reuse for lsp, rename previews or verify_lsp. Diagnostics stay cold. Does not enable verification or apply edits."});
                 fields["verify_lsp"] = json!({"type":"boolean","description":"Request a language server definition for one ambiguous call in callers, callees or impact, or one ambiguous reference with cross_check."});
                 fields["file"]["description"]=json!("Select the declaration file for callers, callees, impact and find, or the source or importer for other queries.");
                 astlynx::context::extend_schema(fields);
@@ -293,7 +296,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if matches!(op.as_str(), "" | "--help" | "help" | "-h") {
-        println!("astlynx --version\nastlynx OP ROOT [NAME] [--json] [--limit N] [--watch]\nastlynx batch ROOT JSON_ARRAY|- [--watch]\nastlynx diff|review ROOT [--base REF]\nastlynx impact|effects|tests ROOT --changed [--base REF]\nastlynx path ROOT SOURCE (TARGET | --to-effect KIND) [--from FILE]\nastlynx explain ROOT SYMBOL [--from FILE]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD]\nastlynx rename ROOT NAME NEW_NAME --preview [--from FILE]\nastlynx rename ROOT --apply TOKEN\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nastlynx model list | check SOURCE | install SOURCE | remove ID\nService: serve | stop | mcp");
+        println!("astlynx --version\nastlynx OP ROOT [NAME] [--json] [--limit N] [--watch]\nastlynx batch ROOT JSON_ARRAY|- [--watch]\nastlynx diff|review ROOT [--base REF]\nastlynx impact|effects|tests ROOT --changed [--base REF]\nastlynx path ROOT SOURCE (TARGET | --to-effect KIND) [--from FILE]\nastlynx explain ROOT SYMBOL [--from FILE]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD] [--reuse-lsp]\nastlynx rename ROOT NAME NEW_NAME --preview [--from FILE] [--reuse-lsp]\nastlynx rename ROOT --apply TOKEN\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nastlynx model list | check SOURCE | install SOURCE | remove ID\nService: serve | stop | mcp");
         println!("astlynx find ROOT NAME --task locate|references|impact|rename [--from FILE] [--budget N] [--max-tokens N]");
         println!("astlynx route ROOT NAME --task locate|references|impact|rename [--verify-lsp]");
         println!("{}", output::HELP);
@@ -399,6 +402,7 @@ fn main() -> Result<()> {
             }
             "--provider" => q["provider"] = json!(args.next().context("command")?),
             "--cross-check" => q["cross_check"] = json!(true),
+            "--reuse-lsp" => q["reuse_lsp"] = json!(true),
             "--verify-lsp" => q["verify_lsp"] = json!(true),
             "--summary" | "--exclude-tests" => q[a[2..].replace('-', "_")] = json!(true),
             "--context" => {

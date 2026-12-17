@@ -8,7 +8,9 @@ use tempfile::TempDir;
 
 const SOURCE: &str = "\"😀\"; const old = old; // old\r\nold('old');\r\n";
 const SERVER: &str = r#"
-import json, sys, pathlib
+import json, sys, pathlib, os
+ids = set()
+document = None
 stream = sys.stdin.buffer
 while True:
     for header in stream:
@@ -19,10 +21,30 @@ while True:
     else:
         break
     msg = json.loads(stream.read(length))
+    if msg['method'] == 'textDocument/didOpen':
+        assert document is None
+        document = msg['params']['textDocument']
+    if msg['method'] == 'textDocument/didClose':
+        assert document['uri'] == msg['params']['textDocument']['uri']
+        document = None
     if 'id' not in msg:
         continue
+    assert msg['id'] not in ids
+    ids.add(msg['id'])
     if msg['method'] == 'initialize':
-        result = {'capabilities': {'renameProvider': {'prepareProvider': True}}}
+        dep = pathlib.Path('node_modules/lib/index.ts')
+        dependency = dep.read_text() if dep.exists() else ''
+        result = {'capabilities': {'renameProvider': {'prepareProvider': True},
+                  'referencesProvider': True, 'hoverProvider': True},
+                  'serverInfo': {'version': str(os.getpid())}}
+    elif msg['method'] == 'textDocument/references':
+        assert document['uri'] == msg['params']['textDocument']['uri']
+        start = {'line':0,'character':0}
+        result = [{'uri': pathlib.Path('other.ts').resolve().as_uri(),
+                   'range': {'start':start,'end':start},
+                   'source':document['text'], 'dependency':dependency}]
+    elif msg['method'] == 'textDocument/hover':
+        sys.exit(1)
     elif msg['method'] == 'textDocument/prepareRename':
         assert msg['params']['position'] == {'line':0, 'character':12}
         result = {'defaultBehavior': True}
@@ -547,4 +569,113 @@ fn saved_declaration_uses_utf16_and_still_requires_approved_apply() {
         .unwrap()
         .contains("const updated = updated"));
     assert!(!preview("other").status.success());
+}
+
+fn refs(file: &str) -> Value {
+    json!({"op":"lsp", "file":file, "method":"references", "line":1, "column":13,
+        "reuse_lsp":true, "provider":"python3"})
+}
+
+#[test]
+fn opt_in_shares_a_worker_across_cli_mcp_and_native_previews_until_apply() {
+    let f = Fixture::new();
+    let first = success(
+        f.cmd()
+            .arg("lsp")
+            .arg(&f.root)
+            .args([
+                "a.ts",
+                "1",
+                "13",
+                "references",
+                "--reuse-lsp",
+                "--provider",
+                "python3",
+                "--json",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(first["lsp_reused"], false, "{first}");
+    let warm = f.mcp(refs("a.ts"), false);
+    assert_eq!(warm["lsp_reused"], true, "{warm}");
+    assert_eq!(warm["version"], first["version"]);
+    assert_eq!(warm["reference_attempts"], 1);
+    let preview = success(f.rename(&[
+        "old",
+        "updated",
+        "--preview",
+        "--reuse-lsp",
+        "--provider",
+        "python3",
+        "--json",
+    ]));
+    assert_eq!(preview["lsp_reused"], true, "{preview}");
+    assert_eq!(preview["version"], first["version"]);
+    let second = f.mcp(json!({"op":"rename","name":"old","new_name":"another","reuse_lsp":true,"provider":"python3"}), false);
+    assert_eq!(second["version"], first["version"]);
+    assert_ne!(second["token"], preview["token"]);
+    assert_eq!(fs::read_to_string(f.root.join("a.ts")).unwrap(), SOURCE);
+    assert!(f.apply(preview["token"].as_str().unwrap()).status.success());
+    let after = f.mcp(refs("a.ts"), false);
+    assert_eq!(after["lsp_reused"], false);
+    assert_ne!(after["version"], first["version"]);
+    assert!(after["result"][0]["source"]
+        .as_str()
+        .unwrap()
+        .contains("updated"));
+    assert!(f.cmd().arg("stop").output().unwrap().status.success());
+    let pid = after["version"].as_str().unwrap().parse::<i32>().unwrap();
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+}
+
+#[test]
+fn warm_worker_checks_documents_dependencies_configuration_and_root() {
+    let f = Fixture::new();
+    let dependency = f.root.join("node_modules/lib/index.ts");
+    fs::create_dir_all(dependency.parent().unwrap()).unwrap();
+    fs::write(&dependency, "one").unwrap();
+    fs::write(f.root.join("other.ts"), "other").unwrap();
+    let first = f.mcp(refs("a.ts"), false);
+    let other = f.mcp(refs("other.ts"), false);
+    assert_eq!(other["version"], first["version"]);
+    assert_eq!(other["result"][0]["source"], "other");
+    fs::write(f.root.join("other.ts"), "edits").unwrap();
+    let changed = f.mcp(refs("other.ts"), false);
+    assert_eq!(changed["lsp_reused"], false);
+    assert_eq!(changed["result"][0]["source"], "edits");
+    fs::write(&dependency, "two").unwrap();
+    let changed = f.mcp(refs("other.ts"), false);
+    assert_eq!(changed["lsp_reused"], false);
+    assert_eq!(changed["result"][0]["dependency"], "two");
+    fs::write(f.root.join("tsconfig.json"), "{}").unwrap();
+    assert_eq!(f.mcp(refs("other.ts"), false)["lsp_reused"], false);
+    let providers = json!([{
+        "language":"typescript", "command":"python3", "args":["-c", SERVER], "options":{"strict":true}
+    }]);
+    fs::write(f.home.join("providers.json"), providers.to_string()).unwrap();
+    assert_eq!(f.mcp(refs("other.ts"), false)["lsp_reused"], false);
+    let mut second = Fixture::new();
+    second.home = f.home.clone();
+    assert_eq!(second.mcp(refs("a.ts"), false)["lsp_reused"], false);
+    assert_eq!(second.mcp(refs("a.ts"), false)["lsp_reused"], true);
+}
+
+#[test]
+fn default_is_cold_and_failed_servers_are_discarded() {
+    let f = Fixture::new();
+    let mut cold = refs("a.ts");
+    cold.as_object_mut().unwrap().remove("reuse_lsp");
+    let first = f.mcp(cold.clone(), false);
+    assert!(first.get("lsp_reused").is_none());
+    cold["reuse_lsp"] = json!(false);
+    let second = f.mcp(cold.clone(), false);
+    assert_ne!(first["version"], second["version"]);
+    cold["reuse_lsp"] = json!("true");
+    assert!(f.mcp(cold, true).as_str().unwrap().contains("boolean"));
+    assert_eq!(f.mcp(refs("a.ts"), false)["lsp_reused"], false);
+    let mut broken = refs("a.ts");
+    broken["method"] = json!("hover");
+    assert!(f.mcp(broken, false)["unavailable"].is_array());
+    assert_eq!(f.mcp(refs("a.ts"), false)["lsp_reused"], false);
 }

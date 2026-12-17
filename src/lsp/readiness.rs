@@ -191,17 +191,21 @@ fn measure(ext: &str) -> Result<()> {
     let graph = ledger.query(&json!({"root":root,"op":"callers","name":"leaf"}))?;
     let (file, line, col) = &labels[0];
     let start = Instant::now();
-    let (mut client, init, version) =
-        open_document(&root, &root.join(file), &module.id, provider, cmd)?;
+    let Session {
+        mut client,
+        init,
+        package_version: version,
+    } = super::start(&root, provider, &cmd, options(&root, provider, &cmd)?)?;
+    open_document(&mut client, &root.join(file), &module.id, false)?;
     let params = json!({"textDocument":{"uri":client.uri},"position":{"line":line,"character":col},"context":{"includeDeclaration":true}});
     let mut report = json!({"ext":ext,"provider":provider.command,
         "version":init["serverInfo"]["version"].as_str().or(version.as_deref()),
         "graph_callers":graph["items"].as_array().context("missing graph rows")?.len()});
-    for (phase, id, wait) in [("cold", 3, initial_wait(Some(module))), ("warm", 4, 2400)] {
+    for (phase, wait) in [("cold", initial_wait(Some(module))), ("warm", 2400)] {
         client.pause(wait)?;
         let before = client.reference_requests;
         let sent = Instant::now();
-        let result = client.request(id, "textDocument/references", params.clone())?;
+        let result = client.request("textDocument/references", params.clone())?;
         let elapsed = sent.elapsed();
         let total = start.elapsed();
         report[phase] = score(&root, &labels, &result)?;

@@ -7,7 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 use url::Url;
-static SLOT: Mutex<()> = Mutex::new(());
+mod pool;
+pub(crate) use pool::Pool;
 #[derive(serde::Deserialize, serde::Serialize, Clone)]
 pub struct Provider {
     #[serde(default)]
@@ -66,10 +67,13 @@ struct Client {
     child: Child,
     rx: mpsc::Receiver<Value>,
     uri: String,
+    source_hash: Option<blake3::Hash>,
     diagnostics: Option<Value>,
     deadline: Instant,
     peak: u64,
     reference_requests: usize,
+    sequence: i64,
+    reusable: bool,
 }
 impl Drop for Client {
     fn drop(&mut self) {
@@ -155,9 +159,10 @@ impl Client {
             }
         }
     }
-    fn request(&mut self, id: i64, method: &str, params: Value) -> Result<Value> {
+    fn request(&mut self, method: &str, params: Value) -> Result<Value> {
         for retry in 0..=4 {
-            let seq = id * 10 + retry;
+            self.sequence += 1;
+            let seq = self.sequence;
             self.send(json!({"jsonrpc":"2.0","id":seq,"method":method,"params":params}))?;
             if method == "textDocument/references" {
                 self.reference_requests += 1;
@@ -171,9 +176,9 @@ impl Client {
     }
     fn query_document(&mut self, method: &str, params: Value) -> Result<Value> {
         let request = format!("textDocument/{method}");
-        for id in 3..=5 {
-            let response = self.request(id, &request, params.clone())?;
-            if id == 5 {
+        for attempt in 1..=3 {
+            let response = self.request(&request, params.clone())?;
+            if attempt == 3 {
                 return Ok(response);
             }
             if response.is_null() || response.as_array().is_some_and(Vec::is_empty) {
@@ -186,11 +191,13 @@ impl Client {
                 self.deadline = self.deadline.min(Instant::now() + Duration::from_secs(4));
                 let probe = self
                     .pause(1200)
-                    .and_then(|_| self.request(id + 1, &request, params));
+                    .and_then(|_| self.request(&request, params));
                 if let Ok(warm) = probe {
                     if extends_references(&response, &warm) {
                         return Ok(warm);
                     }
+                } else {
+                    self.reusable = false;
                 }
             }
             return Ok(response);
@@ -202,14 +209,17 @@ impl Client {
         Ok(())
     }
 }
-pub fn run(home: &Path, root: &Path, q: &Value, modules: &[languages::Language]) -> Result<Value> {
-    let _guard = SLOT
-        .lock()
-        .map_err(|_| anyhow::anyhow!("worker unavailable"))?;
+pub fn run(
+    ledger: &Ledger,
+    root: &Path,
+    q: &Value,
+    modules: &[languages::Language],
+) -> Result<Value> {
+    let mut slot = ledger.lsp.lock()?;
     let path = root.join(strv(q, "file")).canonicalize()?;
     ensure!(path.starts_with(root) && path.is_file(), "invalid document");
     let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("");
-    let providers = registry(home, modules)?;
+    let providers = registry(&ledger.home, modules)?;
     let module = languages::find(modules, ext);
     let lang = module
         .map(|m| m.package.meta.id.as_str())
@@ -238,7 +248,15 @@ pub fn run(home: &Path, root: &Path, q: &Value, modules: &[languages::Language])
             errors.push(format!("{} missing", p.command));
             continue;
         };
-        match session(root, &path, document_id, q, p, cmd, module) {
+        let document = pool::Document {
+            root,
+            path: &path,
+            lang: document_id,
+            provider: p,
+            cmd: &cmd,
+            wait_ms: initial_wait(module),
+        };
+        match ledger.lsp.query(&mut slot, document, q) {
             Ok(v) => return Ok(v),
             Err(e) => errors.push(format!("{}: {e:#}", p.command)),
         }
@@ -253,15 +271,7 @@ pub fn run(home: &Path, root: &Path, q: &Value, modules: &[languages::Language])
     Ok(unavailable)
 }
 
-fn open_document(
-    root: &Path,
-    path: &Path,
-    lang: &str,
-    p: &Provider,
-    cmd: PathBuf,
-) -> Result<(Client, Value, Option<String>)> {
-    let uri = Url::from_file_path(path).unwrap().to_string();
-    let base = Url::from_directory_path(root).unwrap().to_string();
+fn options(root: &Path, p: &Provider, cmd: &Path) -> Result<Value> {
     let mut options = if p.options.is_null() {
         json!({})
     } else {
@@ -269,8 +279,19 @@ fn open_document(
     };
     if p.tsserver {
         ensure!(options.is_object(), "expected an options object");
-        crate::packages::configure_server(root, &cmd, &mut options)?;
+        crate::packages::configure_server(root, cmd, &mut options)?;
     }
+    Ok(options)
+}
+
+struct Session {
+    client: Client,
+    init: Value,
+    package_version: Option<String>,
+}
+
+fn start(root: &Path, p: &Provider, cmd: &Path, options: Value) -> Result<Session> {
+    let base = Url::from_directory_path(root).unwrap().to_string();
     let package_version = cmd.canonicalize().ok().and_then(|path| {
         path.ancestors().skip(1).take(2).find_map(|dir| {
             let package: Value =
@@ -298,13 +319,16 @@ fn open_document(
     let mut c = Client {
         child,
         rx,
-        uri: uri.clone(),
+        uri: String::new(),
+        source_hash: None,
         diagnostics: None,
         deadline: Instant::now() + Duration::from_secs(60),
         peak: 0,
         reference_requests: 0,
+        sequence: 0,
+        reusable: true,
     };
-    let init=c.request(1,"initialize",json!({"processId":std::process::id(),"rootUri":base,"workspaceFolders":[{"uri":base,"name":"project"}],"capabilities":{"general":{"positionEncodings":["utf-16"]},"workspace":{"configuration":true,"workspaceFolders":true},"textDocument":{"rename":{"prepareSupport":true},"publishDiagnostics":{},"hover":{"contentFormat":["plaintext"]}}},"initializationOptions":options}))?;
+    let init=c.request("initialize",json!({"processId":std::process::id(),"rootUri":base,"workspaceFolders":[{"uri":base,"name":"project"}],"capabilities":{"general":{"positionEncodings":["utf-16"]},"workspace":{"configuration":true,"workspaceFolders":true},"textDocument":{"rename":{"prepareSupport":true},"publishDiagnostics":{},"hover":{"contentFormat":["plaintext"]}}},"initializationOptions":options}))?;
     let caps = &init["capabilities"];
     ensure!(
         caps["positionEncoding"]
@@ -313,9 +337,23 @@ fn open_document(
         "unsupported encoding"
     );
     c.send(json!({"jsonrpc":"2.0","method":"initialized","params":{}}))?;
+    Ok(Session {
+        client: c,
+        init,
+        package_version,
+    })
+}
+
+fn open_document(c: &mut Client, path: &Path, lang: &str, track: bool) -> Result<()> {
+    let uri = Url::from_file_path(path).unwrap().to_string();
+    if !c.uri.is_empty() {
+        c.send(json!({"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":c.uri}}}))?;
+    }
     let source = fs::read_to_string(path)?;
+    c.source_hash = track.then(|| blake3::hash(source.as_bytes()));
     c.send(json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":lang,"version":1,"text":source}}}))?;
-    Ok((c, init, package_version))
+    c.uri = uri;
+    Ok(())
 }
 
 fn initial_wait(module: Option<&languages::Language>) -> u64 {
@@ -381,16 +419,18 @@ fn reference_scope(result: &Value, uri: &str) -> &'static str {
     scope
 }
 
-fn session(
-    root: &Path,
-    path: &Path,
+fn query(
+    session: &mut Session,
     lang: &str,
     q: &Value,
     p: &Provider,
-    cmd: PathBuf,
-    module: Option<&languages::Language>,
+    wait_ms: u64,
 ) -> Result<Value> {
-    let (mut c, init, package_version) = open_document(root, path, lang, p, cmd)?;
+    let Session {
+        client: c,
+        init,
+        package_version,
+    } = session;
     let caps = &init["capabilities"];
     let op = strv(q, "op");
     let method = match op {
@@ -413,7 +453,9 @@ fn session(
     if method == "references" {
         params["context"] = json!({"includeDeclaration":true})
     }
-    c.pause(initial_wait(module))?;
+    if wait_ms > 0 {
+        c.pause(wait_ms)?;
+    }
     let result = if method == "diagnostics" && cap.is_null() {
         c.pause(1800)?;
         c.diagnostics.clone().context("no diagnostics published")?
@@ -429,7 +471,7 @@ fn session(
             );
             if cap["prepareProvider"] == true {
                 ensure!(
-                    !c.request(2, "textDocument/prepareRename", params.clone())?
+                    !c.request("textDocument/prepareRename", params.clone())?
                         .is_null(),
                     "rename refused"
                 )
