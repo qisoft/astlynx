@@ -44,9 +44,12 @@ def serve():
                 }
 
             rows = [location(opened[0], 0)]
-            if scenario == "empty":
+            if scenario == "alternate" and attempts == 1:
+                rows[0]["uri"] = opened[0].replace("file:///", "file:/")
+                rows *= 2
+            elif scenario == "empty":
                 rows = []
-            elif scenario == "cross" or (scenario == "recover" and attempts == 2):
+            elif scenario == "cross" or (scenario in ("recover", "alternate") and attempts == 2):
                 rows.append(location(Path("consumer.py").resolve().as_uri(), 1))
             elif scenario == "failure" and attempts == 2:
                 return
@@ -127,6 +130,11 @@ class References(unittest.TestCase):
         self.assertEqual(reply["reference_attempts"], 2)
         self.assertEqual(reply["reference_scope"], "cross_file")
         self.assertEqual(len(reply["result"]), 2)
+
+    def test_alternate_uri_and_duplicate_declarations(self):
+        reply = self.query("alternate", mcp=True)
+        self.assertEqual(reply["reference_attempts"], 2)
+        self.assertEqual(reply["reference_scope"], "cross_file")
 
     def test_mcp_cross_file_still_uncertain(self):
         reply = self.query("cross", mcp=True)

@@ -326,25 +326,59 @@ fn initial_wait(module: Option<&languages::Language>) -> u64 {
         .min(10000)
 }
 
-fn extends_references(first: &Value, warm: &Value) -> bool {
-    let (Some(first), Some(warm)) = (first.as_array(), warm.as_array()) else {
-        return false;
-    };
-    if warm.len() <= first.len() {
-        return false;
+// A provider may vary URI spelling or add metadata between requests.
+// Compare only normalized document identifiers and UTF-16 ranges.
+fn document_uri(uri: &str) -> Option<Url> {
+    let url = Url::parse(uri).ok()?;
+    if url.scheme() == "file" {
+        return Url::from_file_path(url.to_file_path().ok()?).ok();
     }
-    let sites: std::collections::HashSet<_> = warm.iter().collect();
-    sites.len() > first.len() && first.iter().all(|loc| sites.contains(loc))
+    Some(url)
+}
+
+fn location(row: &Value) -> Option<(Url, [u64; 4])> {
+    let range = &row["range"];
+    let coords = [
+        range["start"]["line"].as_u64()?,
+        range["start"]["character"].as_u64()?,
+        range["end"]["line"].as_u64()?,
+        range["end"]["character"].as_u64()?,
+    ];
+    if coords[..2] > coords[2..] {
+        return None;
+    }
+    Some((document_uri(row["uri"].as_str()?)?, coords))
+}
+
+fn extends_references(first: &Value, warm: &Value) -> bool {
+    use std::collections::HashSet;
+    let sites = |result: &Value| {
+        result
+            .as_array()?
+            .iter()
+            .map(location)
+            .collect::<Option<HashSet<_>>>()
+    };
+    matches!((sites(first), sites(warm)), (Some(old), Some(new)) if old.len() < new.len() && old.is_subset(&new))
 }
 
 fn reference_scope(result: &Value, uri: &str) -> &'static str {
-    match result {
-        Value::Null => "empty",
-        Value::Array(rows) if rows.is_empty() => "empty",
-        Value::Array(rows) if rows.iter().all(|loc| loc["uri"] == uri) => "document_only",
-        Value::Array(rows) if rows.iter().all(|loc| loc["uri"].is_string()) => "cross_file",
-        _ => "unknown",
+    if result.is_null() || result.as_array().is_some_and(Vec::is_empty) {
+        return "empty";
     }
+    let (Some(rows), Some(requested)) = (result.as_array(), document_uri(uri)) else {
+        return "unknown";
+    };
+    let mut scope = "document_only";
+    for row in rows {
+        let Some((document, _)) = location(row) else {
+            return "unknown";
+        };
+        if document != requested {
+            scope = "cross_file";
+        }
+    }
+    scope
 }
 
 fn session(

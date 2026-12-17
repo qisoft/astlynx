@@ -106,19 +106,24 @@ fn score(root: &Path, labels: &[Site], result: &Value) -> Result<Value> {
 
 #[test]
 fn probe_must_add_distinct_locations_without_losing_the_first() {
-    let first = json!([{"uri":"a"}]);
-    assert!(extends_references(
-        &first,
-        &json!([{"uri":"b"},{"uri":"a"}])
-    ));
-    assert!(!extends_references(
-        &first,
-        &json!([{"uri":"a"},{"uri":"a"}])
-    ));
-    assert!(!extends_references(
-        &first,
-        &json!([{"uri":"b"},{"uri":"c"}])
-    ));
+    let a = json!({"uri":"file:///a.py","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":2}}});
+    let mut b = a.clone();
+    b["uri"] = json!("file:///b.py");
+    let mut alternate = a.clone();
+    alternate["uri"] = json!("file:/%61.py");
+    alternate["metadata"] = json!(1);
+    let first = json!([a, a]);
+    assert_eq!(
+        reference_scope(&json!([alternate]), "file:///a.py"),
+        "document_only"
+    );
+    assert_eq!(
+        reference_scope(&json!([{"uri":"file:///a.py"}]), "file:///a.py"),
+        "unknown"
+    );
+    assert!(extends_references(&first, &json!([b, alternate])));
+    assert!(!extends_references(&json!([a]), &json!([a, alternate])));
+    assert!(!extends_references(&first, &json!([b, b])));
     assert!(!extends_references(&first, &Value::Null));
 }
 
