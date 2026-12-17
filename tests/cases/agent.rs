@@ -75,7 +75,7 @@ fn agent_limits_coverage_and_route_verification() {
         "unavailable",
         "incomplete",
         "partial",
-        "skipped.ts",
+        "skipped 1",
         "truncated",
     ] {
         assert!(result.contains(marker), "{marker}: {result}");
@@ -111,7 +111,7 @@ fn agent_limits_coverage_and_route_verification() {
     }
     let diag = report(&s, "diagnostics", &["--format", "agent"]);
     assert!(
-        diag.contains("partial") && diag.contains("skipped.ts"),
+        diag.contains("partial") && diag.contains("skipped 1") && !diag.contains("skipped.ts"),
         "{diag}"
     );
     let out = report(
@@ -130,6 +130,77 @@ fn agent_limits_coverage_and_route_verification() {
     assert!(
         out.len() <= 512 && out.contains("context omitted") && out.contains("#1 "),
         "{out}"
+    );
+}
+
+fn add_coverage_gaps(s: &Sandbox) {
+    let deep = format!("{}other(){}", "(".repeat(260), ")".repeat(260));
+    for i in 0..30 {
+        s.write(&format!("unrelated-{i:02}.ts"), &deep);
+    }
+    for i in 0..2 {
+        fs::write(s.root.join(format!("skipped-{i}.ts")), [255]).unwrap();
+    }
+}
+
+#[test]
+fn rename_coverage_summary_keeps_source_under_budget() {
+    let s = Sandbox::new();
+    add_coverage_gaps(&s);
+    let mut bytes = 0;
+    for i in 0..8 {
+        s.write(
+            &format!("orders{i}.ts"),
+            &format!("export function save{i}() {{}}\nfunction use{i}() {{ save{i}() }}"),
+        );
+    }
+    for i in 0..8 {
+        let name = format!("save{i}");
+        let args = [name.as_str(), "--task", "rename", "--format", "agent"];
+        let full = report(&s, "find", &args);
+        bytes += full.len();
+        for bound in ["--budget", "--max-tokens"] {
+            let bounded = report(&s, "find", &[&args[..], &[bound, "1024"]].concat());
+            assert_eq!(bounded, full);
+        }
+        for marker in [
+            "2/2",
+            "#1 1:17",
+            "#2 2:19",
+            "function use",
+            "Discovery only.",
+            "incomplete",
+            "partial 30",
+            "skipped 2",
+        ] {
+            assert!(full.contains(marker), "{full}");
+        }
+        assert!(
+            !full.contains("unrelated-") && !full.contains("skipped-"),
+            "{full}"
+        );
+    }
+    eprintln!("8 rename queries with 30 gaps and 2 skipped files: {bytes} bytes");
+
+    let args = ["save0", "--task", "rename", "--limit", "3"];
+    let agent = report(
+        &s,
+        "find",
+        &[&args[..], &["--format", "agent", "--expand", "2"]].concat(),
+    );
+    assert!(
+        agent.contains("partial 3")
+            && agent.contains("coverage_truncated")
+            && agent.contains("1 omitted")
+            && !agent.contains("unrelated-"),
+        "{agent}"
+    );
+    let text = report(&s, "find", &args);
+    assert!(
+        text.contains("3 gaps")
+            && text.contains("coverage_truncated")
+            && !text.contains("... truncated"),
+        "{text}"
     );
 }
 
@@ -160,6 +231,13 @@ fn mcp_matches_cli_and_rejects_unsupported_views() {
             .unwrap()
             .contains(&json!("agent"))
     );
+    let mut check_agent = |op: &str, args: Value, flags: &[&str]| {
+        let reply = request("tools/call", args);
+        assert_eq!(reply["isError"], false, "{reply}");
+        let body = reply["content"][0]["text"].as_str().unwrap();
+        assert_eq!(report(&s, op, flags), format!("{body}\n"));
+        body.to_owned()
+    };
     for op in [
         "route",
         "find",
@@ -181,10 +259,7 @@ fn mcp_matches_cli_and_rejects_unsupported_views() {
             args["task"] = json!("locate");
             flags.extend(["--task", "locate"]);
         }
-        let reply = request("tools/call", args);
-        assert_eq!(reply["isError"], false, "{reply}");
-        let body = reply["content"][0]["text"].as_str().unwrap();
-        assert_eq!(report(&s, op, &flags), format!("{body}\n"));
+        let body = check_agent(op, args, &flags);
         assert!(body.len() < 512 && body.contains("inferred"));
         if op == "route" {
             assert!(
@@ -194,6 +269,49 @@ fn mcp_matches_cli_and_rejects_unsupported_views() {
             );
         }
     }
+    add_coverage_gaps(&s);
+    let args = json!({"op":"find","root":s.root,"name":"save","task":"rename"});
+    let mut agent_args = args.clone();
+    agent_args["format"] = json!("agent");
+    agent_args["max_tokens"] = json!(1024);
+    let flags = [
+        "save",
+        "--task",
+        "rename",
+        "--format",
+        "agent",
+        "--max-tokens",
+        "1024",
+    ];
+    let body = check_agent("find", agent_args.clone(), &flags);
+    assert!(
+        body.contains("partial 30")
+            && !body.contains("unrelated-")
+            && !body.contains("Selected file"),
+        "{body}"
+    );
+    for (file, warning) in [
+        ("./skipped-0.ts", "Selected file was skipped."),
+        ("unrelated-00.ts", "Selected file has partial extraction."),
+    ] {
+        agent_args["file"] = json!(file);
+        let scoped = check_agent(
+            "find",
+            agent_args.clone(),
+            &[&flags[..], &["--from", file]].concat(),
+        );
+        assert!(scoped.contains(warning) && scoped.len() <= 1024, "{scoped}");
+    }
+    let details = request("tools/call", args);
+    let page: Value =
+        serde_json::from_str(details["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        page,
+        s.query_with(&s.root, "find", "save", &["--task", "rename"])
+    );
+    assert_eq!(page["partial_extraction"].as_array().unwrap().len(), 30);
+    assert_eq!(page["partial_extraction"][0]["path"], "unrelated-00.ts");
+    assert_eq!(page["skipped"].as_array().unwrap().len(), 2);
     for op in ["apply", "rename", "batch", "effects"] {
         let mut args = json!({"op":op,"root":s.root,"format":"agent"});
         if matches!(op, "rename" | "apply") {
