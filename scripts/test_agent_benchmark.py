@@ -139,7 +139,7 @@ class ProtocolTests(unittest.TestCase):
     @patch.object(Tools, "run", return_value="{}")
     @patch.object(api, "request", side_effect=AssertionError)
     def test_scripted_matrix(self, request, run, semantic):
-        args = bench.parse()
+        args = bench.parse([])
         for regime in REGIMES:
             for task in bench.TASKS:
                 for naming in bench.NAMES:
@@ -196,7 +196,7 @@ class AccountingTests(unittest.TestCase):
                 self.assertNotIn("tools", json.loads(body))
 
     def run_stub(self, provider, responses):
-        args = bench.parse()
+        args = bench.parse([])
         args.provider = provider
         with patch.object(api, "request", side_effect=responses) as send:
             row = bench.attempt(args, "rg", "locate", "unique", "cold", "plain", 1)
@@ -214,7 +214,7 @@ class AccountingTests(unittest.TestCase):
 
     @patch.object(Tools, "warm", side_effect=TimeoutError)
     def test_failed_warmup_does_not_hide_measured_spend(self, _warm):
-        args = bench.parse()
+        args = bench.parse([])
         args.provider = "codex"
         failed = bench.attempt(args, "rg", "locate", "unique", "warm", "plain", 1)
         self.assertEqual(failed["status"], "infrastructure_error")
