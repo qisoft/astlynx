@@ -49,23 +49,31 @@ fn position(site: &Value) -> Position {
 
 // Some grammars anchor the call on the receiver, others on the identifier.
 // Only shift the position when the actual source contains that prefix.
-fn terminal(site: &Value, source: &str, hits: &BTreeMap<Position, usize>) -> Position {
+fn terminal(site: &Value, source: &str, hits: &BTreeMap<Position, usize>) -> Option<Position> {
     let (line, col) = position(site);
-    if site.get("match").is_some() {
-        if let Some(prefix) = strv(site, "detail").strip_suffix(strv(site, "name")) {
-            let end = match prefix.rsplit_once('\n') {
-                Some((_, tail)) => (line + prefix.matches('\n').count(), tail.len() + 1),
-                None => (line, col + prefix.len()),
-            };
-            if hits
-                .get(&end)
-                .is_some_and(|&offset| source[..offset].ends_with(prefix))
-            {
-                return end;
-            }
-        }
+    if site.get("match").is_none() {
+        return Some((line, col));
     }
-    (line, col)
+    let detail = strv(site, "detail");
+    if detail.chars().count() >= crate::parser::DETAIL_LIMIT {
+        return None;
+    }
+    let Some(prefix) = detail.strip_suffix(strv(site, "name")) else {
+        return Some((line, col));
+    };
+    let end = match prefix.rsplit_once('\n') {
+        Some((_, tail)) => (line + prefix.matches('\n').count(), tail.len() + 1),
+        None => (line, col + prefix.len()),
+    };
+    // A hit cap can separate a receiver from a same-spelled method.
+    // Never use the receiver itself as corroboration in that case.
+    if hits
+        .get(&end)
+        .is_some_and(|&offset| !source[..offset].ends_with(prefix))
+    {
+        return None;
+    }
+    Some(end)
 }
 
 #[derive(Default)]
@@ -111,7 +119,9 @@ impl Scan {
         }
         let mut accounted = BTreeSet::new();
         for site in sites {
-            let pos = terminal(site, source, &hits);
+            let Some(pos) = terminal(site, source, &hits) else {
+                continue;
+            };
             if hits.contains_key(&pos) {
                 accounted.insert(pos);
                 site["text_match"] = json!("exact");

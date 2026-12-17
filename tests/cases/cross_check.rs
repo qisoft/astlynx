@@ -265,3 +265,27 @@ fn graph_page_files_take_priority_over_the_scan_limit() {
     assert_eq!(v["cross_check"]["warnings"], json!(["scan_limit"]));
     assert_eq!(v["cross_check"]["lsp"], "no_eligible_site");
 }
+
+#[test]
+fn truncated_receiver_or_scan_does_not_corroborate_a_method() {
+    let s = Sandbox::new();
+    s.write(
+        "app.ts",
+        &format!(
+            "function run() {{ client('{}')\n.a()\n.b()\n.c()\n.save(); }}",
+            "x".repeat(340)
+        ),
+    );
+    let v = s.query_with(&s.root, "callers", "save", CHECK);
+    assert_eq!(v["items"][0]["text_match"], "unchecked", "{v}");
+    s.write(
+        "app.ts",
+        &format!(
+            "// {}\nfunction run() {{ save.save(); }}",
+            "save ".repeat(4095)
+        ),
+    );
+    let v = s.query_with(&s.root, "callers", "save", CHECK);
+    assert_eq!(v["items"][0]["text_match"], "unchecked", "{v}");
+    assert_eq!(v["cross_check"]["exact"], 0);
+}
