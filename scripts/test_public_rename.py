@@ -275,18 +275,52 @@ class PublicRename(unittest.TestCase):
             for plan in [
                 dict(PLAN, token=None),
                 dict(PLAN, result={}),
+                dict(
+                    PLAN,
+                    review={
+                        "locations": {"src/orders.ts": ["1:17"], "theme.ts": ["1:1"]}
+                    },
+                ),
                 dict(PLAN, warnings="x" * public.CAP),
             ]:
                 with patch.object(public.Rename, "run", return_value=json.dumps(plan)):
                     row, _ = self.attempt(job, "native", [PREVIEW])
-                    self.assertEqual(row["status"], "infrastructure_error")
+                    self.assertEqual(row["status"], "workflow_failure")
+
+    def test_scoped_search_and_native_plan(self):
+        with self.worker() as job:
+            manual = public.Rename(job, CASE, "agent", "agent")
+            with patch.object(
+                manual,
+                "run",
+                return_value='"theme.ts"\n #1 secret\n"src/orders.ts"\n #2 ok',
+            ):
+                result = manual.ast("find", "archive")
+                self.assertIn("ok", result)
+                self.assertNotIn("secret", result)
+            with patch.object(
+                manual, "run", return_value="theme.ts:1:secret\nsrc/orders.ts:1:ok"
+            ):
+                self.assertEqual(manual.grep("archive"), "src/orders.ts:1:ok")
+            plan = (
+                'archive → persist · edits=2 files=2\ndefinition "src/orders.ts":1:17\n'
+                f'"src/orders.ts" 1:17\n"theme.ts" 1:9\nToken: {TOKEN}\n'
+            )
+            with patch.object(public.Rename, "run", return_value=plan) as run:
+                row, _ = self.attempt(
+                    job, "native", [PREVIEW, ["apply"]], preview_format="agent"
+                )
+                self.assertEqual(row["error"], "outside_scope")
+                self.assertFalse(
+                    any("--apply" in call.args[0] for call in run.call_args_list)
+                )
 
     def test_verified_apply_and_byte_oracle_are_independent(self):
         with self.worker() as job:
             for verification, extra, status in [
                 (VERIFIED, False, "pass"),
                 (VERIFIED, True, "wrong"),
-                ({}, False, "infrastructure_error"),
+                ({}, False, "workflow_failure"),
             ]:
 
                 def run(args, extra=extra, verification=verification):
