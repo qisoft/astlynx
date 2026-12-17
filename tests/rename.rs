@@ -229,3 +229,23 @@ fn edits_are_scoped_by_file_and_checked_again_before_writing() {
         "updated();   // changed"
     );
 }
+
+#[test]
+fn tracked_edit_document_is_scanned_even_if_ignored() {
+    let f = Fixture::new();
+    fs::write(f.root.join("a.ts"), format!("{SOURCE}obj['old'];\n")).unwrap();
+    for args in [["init", "-q"], ["add", "a.ts"]] {
+        assert!(Command::new("git")
+            .current_dir(&f.root)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    fs::write(f.root.join(".gitignore"), "a.ts\n").unwrap();
+    let preview = f.preview();
+    let residuals = &preview["residuals"];
+    assert_eq!(residuals["scanned"], 1);
+    assert_eq!(residuals["hits"][3]["context"], "dynamic_access");
+    assert_eq!(residuals["hits"][3]["path"], "a.ts");
+}

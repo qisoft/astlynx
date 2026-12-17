@@ -16,6 +16,10 @@ struct Rename {
     documents: BTreeMap<PathBuf, Document>,
 }
 
+fn identifier(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '$')
+}
+
 fn offset(s: &str, pos: &Value) -> Result<usize> {
     let line = pos["line"].as_u64().context("missing line")? as usize;
     let col = pos["character"].as_u64().context("missing column")? as usize;
@@ -73,11 +77,7 @@ fn files(root: &Path, edit: &Value, new: &str) -> Result<Rename> {
             let b = offset(&before, &edit["range"]["end"])?;
             ensure!(a < b, "empty or invalid range");
             let old = &before[a..b];
-            ensure!(
-                old.chars()
-                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$')),
-                "non-identifier range"
-            );
+            ensure!(old.chars().all(identifier), "non-identifier range");
             ensure!(
                 original.get_or_insert_with(|| old.to_owned()) == old,
                 "inconsistent identifiers"

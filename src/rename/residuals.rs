@@ -1,5 +1,5 @@
 //! Advisory only. All positions refer to the unmodified preview source.
-use super::Rename;
+use super::{identifier, Rename};
 use crate::{index::IGNORED, languages, *};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -79,10 +79,6 @@ fn context(tree: Option<&tree_sitter::Tree>, start: usize, end: usize) -> &'stat
     kind
 }
 
-fn identifier(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '_' | '$')
-}
-
 fn collect(
     hits: &mut Vec<Value>,
     path: &str,
@@ -129,6 +125,7 @@ pub(super) fn scan(
     rename: &Rename,
 ) -> Value {
     let home = home.canonicalize().unwrap_or_else(|_| home.to_owned());
+    let data_dir = home.clone();
     let walk = ignore::WalkBuilder::new(root)
         .require_git(false)
         .parents(false)
@@ -136,29 +133,55 @@ pub(super) fn scan(
         .sort_by_file_name(Ord::cmp)
         .filter_entry(move |e| {
             e.depth() == 0
-                || (e.path() != home && e.file_name().to_str().is_some_and(|s| !excluded(s)))
+                || (e.path() != data_dir && e.file_name().to_str().is_some_and(|s| !excluded(s)))
         })
         .build();
     let mut hits = vec![];
     let (mut scanned, mut skipped, mut bytes) = (0, 0, 0);
     let mut limit = None;
-    for (n, entry) in walk.enumerate() {
+    // Scan validated snapshots first. Git may track a document that a
+    // later ignore rule hides from the advisory walk.
+    enum Candidate<'a> {
+        Edited(&'a Path),
+        Discovered(ignore::DirEntry),
+    }
+    let edited = rename.documents.keys().map(|p| Ok(Candidate::Edited(p)));
+    let discovered = walk.map(|entry| entry.map(Candidate::Discovered));
+    for (n, entry) in edited.chain(discovered).enumerate() {
         if n == MAX_ENTRIES {
             limit = Some("entries");
             break;
         }
-        let Ok(entry) = entry else {
-            skipped += 1;
-            continue;
+        let path = match &entry {
+            Ok(Candidate::Edited(path)) => *path,
+            Ok(Candidate::Discovered(e)) => {
+                if e.error().is_some() {
+                    skipped += 1;
+                }
+                if e.file_type().is_some_and(|t| t.is_dir())
+                    || rename.documents.contains_key(e.path())
+                {
+                    continue;
+                }
+                if !e.file_type().is_some_and(|t| t.is_file()) {
+                    skipped += 1;
+                    continue;
+                }
+                e.path()
+            }
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
         };
-        if entry.file_type().is_some_and(|t| t.is_dir()) {
-            continue;
-        }
-        let path = entry.path();
         let Some(rel) = path.strip_prefix(root).ok().and_then(Path::to_str) else {
             skipped += 1;
             continue;
         };
+        if path.starts_with(&home) || rel.split('/').any(excluded) {
+            skipped += 1;
+            continue;
+        }
         let language = languages::for_path(modules, rel).filter(|m| m.parses());
         if language.is_none()
             && !matches!(
@@ -168,7 +191,7 @@ pub(super) fn scan(
         {
             continue;
         }
-        if !entry.file_type().is_some_and(|t| t.is_file()) || rel.len() > 512 {
+        if rel.len() > 512 {
             skipped += 1;
             continue;
         }

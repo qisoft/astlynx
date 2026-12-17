@@ -21,7 +21,7 @@ Matching is case-sensitive and treats alphanumeric characters, underscores and d
 
 ## Coverage and limits
 
-The advisory scan walks visible files under the checkout in sorted directory order. It covers installed parser extensions, Markdown (`.md`) and plain text (`.txt`). It respects ignore files, omits standard build and dependency directories, the Astlynx data directory and common sensitive names such as `credentials` and `secrets`. It includes no source excerpts. Filename filters cannot identify every sensitive file. Keep private paths outside the checkout or ignored.
+The advisory scan checks validated edit documents first, including tracked sources covered by a later ignore rule. Safety and size exclusions still apply. It then walks other visible files under the checkout in sorted directory order. It covers installed parser extensions, Markdown (`.md`) and plain text (`.txt`). It respects ignore files, omits standard build and dependency directories, the Astlynx data directory and common sensitive names such as `credentials` and `secrets`. It includes no source excerpts. Filename filters cannot identify every sensitive file. Keep private paths outside the checkout or ignored.
 
 - `scanned` counts files searched. `skipped` counts walk errors and candidates skipped for safety, read errors, invalid UTF-8, NUL bytes, paths over 512 bytes or files over 2 MiB. Links are never followed. Excluded directories and out-of-scope files are outside these counts.
 - `truncated` signals an early stop. The `limit` field identifies the first exceeded limit of 100 hits, 50,000 walk entries or 64 MiB of input. An empty list cannot establish semantic completeness.
