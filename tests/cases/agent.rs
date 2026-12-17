@@ -195,10 +195,11 @@ fn mcp_matches_cli_and_rejects_unsupported_views() {
         }
     }
     for op in ["apply", "rename", "batch", "effects"] {
-        let result = request(
-            "tools/call",
-            json!({"op":op,"root":s.root,"format":"agent"}),
-        );
+        let mut args = json!({"op":op,"root":s.root,"format":"agent"});
+        if matches!(op, "rename" | "apply") {
+            args["budget"] = json!(1024);
+        }
+        let result = request("tools/call", args);
         assert_eq!(result["isError"], true);
         assert!(result["content"][0]["text"]
             .as_str()

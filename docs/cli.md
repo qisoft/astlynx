@@ -70,7 +70,9 @@ astlynx route "$root" persist --task references --format agent --budget 2048
 {"op":"callers","root":"/absolute/path/to/checkout","name":"persist","format":"agent","expand":1}
 ```
 
-The view supports `references`, `definitions`, `callers`, `callees`, `impact`, `symbols`, `types`, `implementations`, `imports`, `diagnostics`, `find` and `route`. It excludes Git change reports. Existing file scope, context and verification rules still apply.
+For [native rename previews and apply](rename.md#compact-agent-view), agent output lists all edit sites and rejects budgets, limits and expansion. The following ranking and paging rules apply to searches.
+
+The ranked view supports `references`, `definitions`, `callers`, `callees`, `impact`, `symbols`, `types`, `implementations`, `imports`, `diagnostics`, `find` and `route`. It excludes Git change reports. Existing file scope, context and verification rules still apply.
 
 - The header gives the evidence, any shared name and the number shown over the page total. Each `#N line:column` keeps its original rank even when sorting paths changes display order. A repeated detail such as a signature appears as `=#N`, pointing to the displayed row that carries it.
 - Repeat the query with the same scope and limit plus `--expand N` (MCP `expand`) for one row, including its detail and any resolved target. No token cap is required. Ranks can change after edits. An out-of-page rank shows zero rows.

@@ -21,7 +21,12 @@ pub(super) fn checked(home: &Path, q: &Value, mut response: Value) -> Result<Val
                 && reply.get("unavailable").is_none()
                 && reply.get("token").is_none()
                 && valid_report(&root, reply, true),
-            "Post-write verification failed or incomplete. Files may have changed. Inspect the diff before retrying. {reply}"
+            "Post-write verification failed or incomplete. Files may have changed. Inspect the diff before retrying. {}",
+            if q["format"] == "agent" {
+                crate::output::rename::render(reply)
+            } else {
+                reply.to_string()
+            }
         );
         reply["outcome"] = json!("verified");
     } else if reply["unavailable"].is_array()

@@ -234,7 +234,7 @@ fn mcp(home: &Path) -> Result<()> {
                         },
                         "file":{"type":"string"},"module":{"type":"string"},"require":{"type":"boolean"},
                         "method":{"type":"string"},"provider":{"type":"string"},"name":{"type":"string"},
-                        "target":{"type":"string"},"to_effect":{"type":"string"},"format":{"type":"string","enum":["json","text","agent"],"description":"Agent groups parser items, find and route results by file. Use expand for one rank."},"base":{"type":"string"},"changed":{"type":"boolean"},"new_name":{"type":"string"},"token":{"type":"string"},
+                        "target":{"type":"string"},"to_effect":{"type":"string"},"format":{"type":"string","enum":["json","text","agent"],"description":"Agent groups parser items, find and route by file (expand for one rank). Rename and apply show every edit grouped by file, without budgets or expansion."},"base":{"type":"string"},"changed":{"type":"boolean"},"new_name":{"type":"string"},"token":{"type":"string"},
                         "line":{"type":"integer"},"column":{"type":"integer"}
                     }}
                 }]});
@@ -474,7 +474,11 @@ fn main() -> Result<()> {
         }
         "rename" if q.get("token").is_some() => {
             ensure!(
-                values.is_empty() && q.as_object().unwrap().len() == 3,
+                values.is_empty()
+                    && q.as_object()
+                        .unwrap()
+                        .keys()
+                        .all(|k| matches!(k.as_str(), "op" | "root" | "token" | "format")),
                 "expected rename ROOT --apply TOKEN"
             );
             q["op"] = json!("apply");

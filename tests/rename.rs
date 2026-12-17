@@ -106,7 +106,7 @@ impl Fixture {
             serde_json::from_slice(&child.wait_with_output().unwrap().stdout).unwrap();
         assert_eq!(reply["result"]["isError"], error, "{reply}");
         let text = reply["result"]["content"][0]["text"].as_str().unwrap();
-        if error || args["format"] == "text" {
+        if error || args["format"] == "text" || args["format"] == "agent" {
             json!(text)
         } else {
             serde_json::from_str(text).unwrap()
@@ -531,6 +531,20 @@ fn incomplete_or_contradictory_verification_fails_cli_and_mcp() {
 }
 
 #[test]
+fn agent_verification_failure_reaches_cli_and_mcp() {
+    let f = Fixture::new();
+    let failure = json!({"verification":{"matches_plan":false,"failed":[{"path":"bad.ts"}]}});
+    let responder = stale_daemon(&f, vec![failure]);
+    let token = "a".repeat(64);
+    let response = f.rename(&["--apply", &token, "--format", "agent"]);
+    assert!(!response.status.success());
+    assert!(String::from_utf8_lossy(&response.stderr).contains("matches_plan=false"));
+    let err = f.mcp(json!({"op":"apply","token":token,"format":"agent"}), true);
+    assert!(err.as_str().unwrap().contains("bad.ts"));
+    responder.join().unwrap();
+}
+
+#[test]
 fn malformed_symbol_previews_never_expose_approval_tokens() {
     let f = Fixture::new();
     let plan = success(f.rename(&["old", "updated", "--preview", "--json"]));
@@ -637,6 +651,11 @@ fn saved_declaration_uses_utf16_and_still_requires_approved_apply() {
     let mcp: Value =
         serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(mcp["token"], token);
+    let agent = f.mcp(
+        json!({"op":"rename","handle":handle,"new_name":"updated","format":"agent"}),
+        false,
+    );
+    assert!(agent.as_str().unwrap().contains(token));
     assert!(!f.apply(handle).status.success());
     assert_eq!(fs::read_to_string(f.root.join("a.ts")).unwrap(), SOURCE);
     assert!(f.apply(token).status.success());
@@ -644,4 +663,165 @@ fn saved_declaration_uses_utf16_and_still_requires_approved_apply() {
         .unwrap()
         .contains("const updated = updated"));
     assert!(!preview("other").status.success());
+}
+
+fn agent_text(out: Output) -> String {
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn agent_preview_and_apply_keep_all_sites_and_verification() {
+    let f = Fixture::new();
+    fs::write(f.root.join("extra.ts"), "old();").unwrap();
+    let preview = f.preview();
+    let token = preview["token"].as_str().unwrap();
+    let positional = agent_text(f.rename(&["a.ts", "1", "13", "updated", "--format", "agent"]));
+    assert!(
+        positional.contains("position \"a.ts\":1:13"),
+        "{positional}"
+    );
+    assert!(positional.contains(token));
+    let args = ["old", "updated", "--preview"];
+    let text = agent_text(f.rename(&args));
+    let json = agent_text(f.rename(&[&args[..], &["--json"]].concat()));
+    let agent = agent_text(f.rename(&[&args[..], &["--format", "agent"]].concat()));
+    eprintln!(
+        "rename preview bytes: text={} json={} agent={}",
+        text.len(),
+        json.len(),
+        agent.len()
+    );
+    assert!(
+        agent.len() < text.len() && agent.len() < json.len(),
+        "{agent}"
+    );
+    let mcp = f.mcp(
+        json!({"op":"rename","name":"old","new_name":"updated","format":"agent"}),
+        false,
+    );
+    assert_eq!(agent.trim_end(), mcp.as_str().unwrap());
+    assert!(agent.contains("definition \"a.ts\":1:13"));
+    assert!(agent.trim_end().ends_with(token));
+    assert_eq!(fs::read_to_string(f.root.join("a.ts")).unwrap(), SOURCE);
+    let applied = agent_text(f.rename(&["--apply", token, "--format", "agent"]));
+    for report in [&agent, &applied] {
+        for expected in [
+            "old → updated",
+            "edits=3 files=2",
+            "UTF-16",
+            "\"a.ts\" 1:13 1:19",
+            "\"extra.ts\" 1:1",
+            "Unresolved references unknown",
+            "residuals=3 comment=1 other=1 string=1",
+            "Semantic coverage is unknown",
+        ] {
+            assert!(report.contains(expected), "{expected} in {report}");
+        }
+        for raw in ["documentChanges", "newText", "file://", "range", "changes"] {
+            assert!(!report.contains(raw), "{report}");
+        }
+    }
+    assert!(applied.contains("matches_plan=true"));
+    assert!(!applied.contains(token));
+    assert_eq!(
+        fs::read_to_string(f.root.join("extra.ts")).unwrap(),
+        "updated();"
+    );
+    assert!(!f.apply(token).status.success());
+}
+
+#[test]
+fn agent_keeps_scan_limits_separate_from_edits() {
+    let f = Fixture::new();
+    fs::write(f.root.join("long.md"), "old ".repeat(110)).unwrap();
+    fs::write(f.root.join("bad.txt"), [0xff]).unwrap();
+    let preview = f.preview();
+    let token = preview["token"].as_str().unwrap();
+    let request = json!({"op":"rename","file":"a.ts","line":1,"column":13,"new_name":"updated","format":"agent"});
+    let agent = f.mcp(request, false);
+    let agent = agent.as_str().unwrap();
+    for piece in [
+        "residuals=100",
+        "truncated (\"hits\")",
+        "skipped=1",
+        "Residual scan truncated",
+        "1:13 1:19",
+        token,
+    ] {
+        assert!(agent.contains(piece), "{agent}");
+    }
+    let applied = f.mcp(json!({"op":"apply","format":"agent","token":token}), false);
+    assert!(applied.as_str().unwrap().contains("matches_plan=true"));
+    assert!(applied.as_str().unwrap().contains("1:13 1:19"));
+    assert_eq!(
+        fs::read_to_string(f.root.join("a.ts")).unwrap(),
+        SOURCE.replacen("old", "updated", 2)
+    );
+}
+
+#[test]
+fn agent_rejects_partial_views_before_writes() {
+    let f = Fixture::new();
+    let unavailable = agent_text(f.rename(&[
+        "old",
+        "updated",
+        "--preview",
+        "--format",
+        "agent",
+        "--provider",
+        "missing",
+    ]));
+    assert!(unavailable.contains("unavailable") && !unavailable.contains("Token:"));
+    let preview = f.preview();
+    let token = preview["token"].as_str().unwrap();
+    for (flag, field, value) in [
+        ("--budget", "budget", 1024),
+        ("--max-tokens", "max_tokens", 1024),
+        ("--limit", "limit", 1),
+        ("--expand", "expand", 1),
+    ] {
+        let out = f.rename(&[
+            "old",
+            "updated",
+            "--preview",
+            "--format",
+            "agent",
+            flag,
+            &value.to_string(),
+        ]);
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(token));
+        let out = f
+            .cmd()
+            .arg("apply")
+            .arg(&f.root)
+            .args([token, "--format", "agent", flag, &value.to_string()])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let err = f.mcp(
+            json!({"op":"rename","name":"old","new_name":"updated","format":"agent",field:value}),
+            true,
+        );
+        assert!(!err.as_str().unwrap().contains(token));
+        f.mcp(
+            json!({"op":"apply","token":token,"format":"agent",field:value}),
+            true,
+        );
+    }
+    assert_eq!(fs::read_to_string(f.root.join("a.ts")).unwrap(), SOURCE);
+    let applied = agent_text(
+        f.cmd()
+            .arg("apply")
+            .arg(&f.root)
+            .args([token, "--format", "agent"])
+            .output()
+            .unwrap(),
+    );
+    assert!(applied.contains("matches_plan=true"));
 }

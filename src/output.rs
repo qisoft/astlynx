@@ -8,9 +8,11 @@ use serde_json::{json, Value};
 use std::fmt::Write;
 mod agent;
 pub(crate) mod items;
+pub(crate) mod rename;
 
 pub const HELP: &str =
     "Item searches, find and route: --format agent [--expand N] [--budget N] [--max-tokens N]
+Rename and apply: --format agent (all edits, no budgets or expansion)
 Effects, property and dependency views (also with --json):
   --summary  --limit 1..500  --budget 1024..1048576 (UTF-8 bytes)
   --depth 0..32 (direct = 0)  --only KIND[,KIND...]  --exclude-tests
@@ -136,9 +138,21 @@ impl View {
     pub fn parse(q: &mut Value, text: bool) -> Result<Option<Self>> {
         let op = q["op"].as_str().unwrap_or("");
         let agent = q["format"] == "agent";
+        let rename = agent && matches!(op, "rename" | "apply");
+        if rename {
+            ensure!(
+                ["budget", "max_tokens", "limit", "expand"]
+                    .iter()
+                    .all(|k| q.get(k).is_none()),
+                "format agent for rename and apply does not support budgets, limits or expansion"
+            );
+        }
         ensure!(
-            !agent || matches!(op, "route" | "find") || token_budget::item_query(q).is_some(),
-            "format agent requires an item search, find or route"
+            !agent
+                || rename
+                || matches!(op, "route" | "find")
+                || token_budget::item_query(q).is_some(),
+            "format agent requires an item search, find, route, rename or apply"
         );
         let tokens = q.get("max_tokens").is_some();
         let context = astlynx::context::parse(q)?.is_some();
@@ -210,7 +224,7 @@ impl View {
             options,
         };
         // Keep display options local. In particular route validates its wire fields strictly.
-        if agent {
+        if agent && !rename {
             for key in ["format", "expand", "budget", "max_tokens"] {
                 q.as_object_mut().unwrap().remove(key);
             }
@@ -231,6 +245,9 @@ impl View {
 
     pub fn render(&self, mut v: Value) -> String {
         let o = &self.options;
+        if self.agent && matches!(self.op.as_str(), "rename" | "apply") {
+            return rename::render(&v);
+        }
         if self.agent {
             return agent::render(v, o);
         }

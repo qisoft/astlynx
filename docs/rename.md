@@ -42,6 +42,32 @@ For example, renaming a function called `save` can leave a comment mentioning `s
 
 Matching is case-sensitive and treats alphanumeric characters, underscores and dollar signs as identifier characters. The scan removes only exact validated edit spans, including when several occurrences share a line. Escaped text, computed names, language-specific identifier rules and aliases can lead to missed or unrelated hits. The full name is used for matching even when `identifier_truncated` indicates that the display name exceeded 128 characters.
 
+## Compact agent view
+
+Use `--format agent` for symbol, position or saved declaration previews and for either apply command. MCP accepts `"format":"agent"` on each call independently. The default CLI and MCP formats stay the same.
+
+```sh
+astlynx rename "$root" persist store --preview --from orders.ts --format agent
+# Only after reviewing the complete preview
+astlynx rename "$root" --apply TOKEN_FROM_PREVIEW --format agent
+```
+
+```json
+{"op":"rename","root":"/absolute/project","name":"persist","file":"orders.ts","new_name":"store","format":"agent"}
+```
+
+```json
+{"op":"apply","root":"/absolute/project","token":"TOKEN_FROM_PREVIEW","format":"agent"}
+```
+
+Each quoted path groups all replacement starts in the **original** file, including in the apply report. Read `"orders.ts" 2:10 8:3` as two replacements of the full old name, starting at line 2 column 10 and line 8 column 3. Lines and UTF-16 columns start at 1. The preview identifies the selected definition or requested position. Apply shows the byte verification result and any failures.
+
+Agent output summarizes collected residuals by context. Warnings, skipped files and scan limits still matter. The unresolved reference count is unknown even with zero residuals. A truncated residual scan concerns advisory matches only. Use JSON for individual hits and the preview's raw WorkspaceEdit.
+
+The token appears last, after all planned sites. Missing or inconsistent edit coordinates suppress it. Both interfaces reject `budget`, `max_tokens`, `limit` and `expand` for this view before dispatch. If your client clips output, review the complete plan before applying.
+
+Run `cargo test --locked --test rename agent_preview_and_apply_keep_all_sites_and_verification -- --nocapture` to compare complete CLI previews in UTF-8 bytes including the trailing newline. One macOS run with three replacements across two files and three residuals produced 355 bytes in agent format, 590 in text and 1,721 in JSON. Absolute paths in the WorkspaceEdit affect JSON size.
+
 ## Coverage and limits
 
 The advisory scan checks validated edit documents first, including tracked sources covered by a later ignore rule. Safety and size exclusions still apply. It then walks other visible files under the checkout in sorted directory order. It covers installed parser extensions, Markdown (`.md`) and plain text (`.txt`). It respects ignore files, omits standard build and dependency directories, the Astlynx data directory and common sensitive names such as `credentials` and `secrets`. It includes no source excerpts. Filename filters cannot identify every sensitive file. Keep private paths outside the checkout or ignored.
