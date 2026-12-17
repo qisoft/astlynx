@@ -38,11 +38,28 @@ fn rows(v: &Value) -> &[Value] {
 }
 
 pub fn items(
-    mut v: Value,
+    v: Value,
     text: bool,
     max: usize,
     bytes: Option<usize>,
     expand: Option<usize>,
+) -> String {
+    ranked_items(v, text, Some(max), bytes, expand, |page| {
+        if text {
+            item_text(page)
+        } else {
+            page.to_string()
+        }
+    })
+}
+
+pub fn ranked_items(
+    mut v: Value,
+    text: bool,
+    tokens: Option<usize>,
+    bytes: Option<usize>,
+    expand: Option<usize>,
+    serialize: impl Fn(&Value) -> String,
 ) -> String {
     let count = rows(&v["items"]).len();
     let checked = rows(&v["items"])
@@ -59,7 +76,7 @@ pub fn items(
         "partial":rows(&v["partial_extraction"]).len(), "budget_truncated":false});
     fit(
         v,
-        Some(max),
+        tokens,
         bytes,
         text,
         &["items", "partial_extraction", "skipped"],
@@ -72,13 +89,14 @@ pub fn items(
             {
                 page["summary"]["verification_omitted"] = json!(true);
             }
-            if text {
-                item_text(page)
-            } else {
-                page.to_string()
-            }
+            serialize(page)
         },
         |page, _| {
+            // Keep text warnings in text. If even an empty page is too large,
+            // fit falls through to the fixed-size incomplete-evidence notice.
+            if text {
+                return serialize(page);
+            }
             json!({"evidence":page["evidence"],"items":[],"summary":page["summary"],
                "truncated":page["truncated"],"coverage_truncated":page["coverage_truncated"]})
             .to_string()

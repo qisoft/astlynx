@@ -31,6 +31,7 @@ The cap covers rendered data, JSON escaping, separators, counters, notices and t
 - Item queries include `callers`, `callees`, `references`, `impact`, `symbols`, `definitions`, `types`, `implementations`, `imports` and `diagnostics`. With a token cap, each item gets a one-based `rank`. Repeat the query with the same scope and `--limit` plus `--expand N` to select that item from the original daemon page. The default page contains up to 40 candidates. A rank outside the page selects no items. Increase `--limit` up to 500 to query more.
 - `effects`, `dependency`, `purity`, `determinism`, `idempotence`, `transactions` and `invariants` use the [compact report](cli.md). Filters and ranking precede the display limit. Repeat the same filters with `--expand N` for one complete chain. The default display limit is eight effects, or four with `--summary`.
 - Both kinds accept ranks 1–500. An expanded row still has to fit. Raise the cap for a long row. Ranks can change after edits or a refresh.
+- The [agent format](cli.md#agent-format) also accepts both budgets on `route`. Its combined page can have up to 1500 ranked rows. Agent views allow expansion without a token cap.
 - Other operations, including `--changed` reports, batch, LSP, rename previews and apply, do not accept this option. Query validation runs before dispatch. Approval tokens and edit controls never pass through the output limiter.
 
 ## Interpreting omissions
