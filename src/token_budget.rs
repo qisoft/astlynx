@@ -198,15 +198,18 @@ pub fn fit(
         "budget"
     };
     v["summary"]["budget_truncated"] = json!(true);
-    let dropped = tokens.is_some() && remove_context(&mut v);
-    if tokens.is_some() {
+    // Byte-only ranked item views use the same excerpt policy as token limits.
+    // Preserve the existing byte-only effects renderer and its own notices.
+    let report_limit = tokens.is_some() || v["items"].is_array();
+    let dropped = report_limit && remove_context(&mut v);
+    if report_limit {
         v["summary"]["truncated_by"] = json!(reason);
         if dropped {
             v["summary"]["context_omitted"] = json!(true);
         }
     }
     let render = |mut out: String| {
-        if text && tokens.is_some() {
+        if text && report_limit {
             write!(out, "\nTruncated by {reason}").unwrap();
             if dropped {
                 out.push_str(" · context omitted");
@@ -307,6 +310,8 @@ fn tiny(v: &Value, text: bool, reason: &str, max: usize) -> String {
     if v["properties"].is_object() {
         add("risks", &json!(crate::output::risk_names(v)));
     }
+    add("scan_incomplete", &v["scan_incomplete"]);
+    add("incomplete", &v["incomplete"]);
     add("truncated", &v["truncated"]);
     add("coverage_truncated", &v["coverage_truncated"]);
     for key in [

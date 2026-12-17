@@ -125,13 +125,15 @@ fn write_groups(out: &mut String, items: &[Value], show_names: bool, expanded: b
                 }
                 let start = context["start_line"].as_u64().unwrap_or(1);
                 for (offset, line) in rows(&context["lines"]).iter().enumerate() {
-                    write!(
-                        out,
-                        "\n  {} | {:?}",
-                        start + offset as u64,
-                        line.as_str().unwrap_or("")
-                    )
-                    .unwrap();
+                    write!(out, "\n  {} | \"", start + offset as u64).unwrap();
+                    for ch in line.as_str().unwrap_or("").chars() {
+                        if ch == '\t' {
+                            out.push(ch);
+                        } else {
+                            out.extend(ch.escape_debug());
+                        }
+                    }
+                    out.push('"');
                 }
             }
         }
@@ -179,17 +181,64 @@ fn write_warnings(out: &mut String, v: &Value) {
         )
         .unwrap();
     }
+    let hidden = summary["skipped"]
+        .as_u64()
+        .unwrap_or_default()
+        .saturating_sub(rows(&v["skipped"]).len() as u64);
+    if hidden > 0 {
+        write!(out, "\nskipped_omitted {hidden}").unwrap();
+    }
     for path in rows(&v["skipped"]) {
         write!(out, "\n skipped {:?}", path.as_str().unwrap_or("?")).unwrap();
-    }
-    if summary["budget_truncated"] == true && summary.get("truncated_by").is_none() {
-        out.push_str("\nTruncated by budget");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_preserves_tabs_and_yields_to_coordinates() {
+        let mut query = json!({"op":"references","format":"agent","budget":1024});
+        let mut v = json!({"basis":"syntax","evidence":"inferred","items":[
+            {"path":"a.ts","line":2,"column":3,"context":{"lines":["\tcall();\x1b"]}}
+        ]});
+        let full = render(v.clone(), &Options::parse(&query).unwrap());
+        assert!(
+            full.contains("\tcall();") && !full.contains('\x1b'),
+            "{full}"
+        );
+        v["items"][0]["context"]["lines"] = json!(["x".repeat(1200)]);
+        v["skipped"] = json!(["bad.ts", "y".repeat(1200)]);
+        for expand in [false, true] {
+            if expand {
+                query["expand"] = json!(1);
+            }
+            let out = render(v.clone(), &Options::parse(&query).unwrap());
+            assert!(
+                out.len() < 1024 && out.contains("#1 2:3") && out.contains("context omitted"),
+                "{out}"
+            );
+            assert!(
+                out.contains("skipped 2") && out.contains("skipped_omitted 1"),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn warning_only_route_retains_scan_uncertainty() {
+        let v = json!({"strategy":"lexical","basis":"x".repeat(200),"items":[],
+            "scan_incomplete":true,"incomplete":true,"truncated":true});
+        let q = json!({"op":"route","format":"agent","max_tokens":128});
+        let out = render(v, &Options::parse(&q).unwrap());
+        assert!(
+            out.len() < 128
+                && out.contains("scan_incomplete true")
+                && out.contains("· incomplete true"),
+            "{out}"
+        );
+    }
 
     #[test]
     fn supplemental_route_ranks_and_untrusted_metadata() {
