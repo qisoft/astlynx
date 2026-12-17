@@ -1,11 +1,11 @@
 //! Client-side views over a complete daemon response. Filters never alter the
 //! traversal, property assessments, or memoized evidence.
+mod find;
 use crate::token_budget;
 use anyhow::{ensure, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fmt::Write;
-mod find;
 pub(crate) mod items;
 
 pub const HELP: &str = "Effects, property and dependency views (also with --json):
@@ -124,14 +124,13 @@ impl View {
         let op = q["op"].as_str().unwrap_or("");
         let tokens = q.get("max_tokens").is_some();
         let context = astlynx::context::parse(q)?.is_some();
-        let text = text || ((context || tokens || op == "find") && q["format"] == "text");
-        let page = op == "find"
-            || (context && op != "effects")
-            || (tokens && token_budget::item_query(q).is_some());
+        let text = text || ((context || tokens) && q["format"] == "text");
+        let page =
+            (context && op != "effects") || (tokens && token_budget::item_query(q).is_some());
         let filters = ["summary", "depth", "only", "exclude_tests", "confidence"]
             .iter()
             .any(|key| q.get(key).is_some());
-        if page {
+        if page || op == "find" {
             ensure!(
                 q["changed"] != true && !filters,
                 "item views do not support --changed or effect filters"
@@ -160,7 +159,8 @@ impl View {
             return Ok(None);
         }
         let options = Options::parse(q)?;
-        if !page && !text && options == Options::default() {
+        let text = text || (op == "find" && q["format"] == "text");
+        if op != "find" && !page && !text && options == Options::default() {
             return Ok(None);
         }
         if let Some(label) = &options.confidence {
@@ -195,10 +195,10 @@ impl View {
 
     pub fn render(&self, mut v: Value) -> String {
         let o = &self.options;
-        if self.op == "find" {
-            return find::render(v, self.text, o.max_tokens, o.budget);
-        }
         if v.get("items").is_some() {
+            if self.op == "find" {
+                return find::render(v, self.text, o.max_tokens, o.budget);
+            }
             return match o.max_tokens {
                 Some(max) => token_budget::items(v, self.text, max, o.budget, o.expand),
                 None => items::render(v, self.text, o.budget),
