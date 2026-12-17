@@ -195,31 +195,15 @@ fn write_warnings(out: &mut String, v: &Value) {
             write!(out, "\n{key}").unwrap();
         }
     }
+    // Use counts from the original page. Listing project-wide gaps here can
+    // push source excerpts out of the budget before a single row is cut.
     for key in ["partial", "skipped", "verification_omitted"] {
         if let Some(value) = summary.get(key).filter(|n| **n != 0) {
             write!(out, "\n{key} {value}").unwrap();
         }
     }
-    for site in rows(&v["partial_extraction"]) {
-        write!(
-            out,
-            "\n partial {:?}:{}:{} {:?}",
-            field(site, "path"),
-            site["line"],
-            site["column"],
-            field(site, "detail")
-        )
-        .unwrap();
-    }
-    let hidden = summary["skipped"]
-        .as_u64()
-        .unwrap_or_default()
-        .saturating_sub(rows(&v["skipped"]).len() as u64);
-    if hidden > 0 {
-        write!(out, "\nskipped_omitted {hidden}").unwrap();
-    }
-    for path in rows(&v["skipped"]) {
-        write!(out, "\n skipped {:?}", path.as_str().unwrap_or("?")).unwrap();
+    if summary["partial"] != 0 || summary["skipped"] != 0 {
+        out.push_str("\nCoverage details in JSON");
     }
 }
 
@@ -250,7 +234,7 @@ mod tests {
                 "{out}"
             );
             assert!(
-                out.contains("skipped 2") && out.contains("skipped_omitted 1"),
+                out.contains("skipped 2") && !out.contains("bad.ts"),
                 "{out}"
             );
         }
@@ -288,6 +272,7 @@ mod tests {
             out.contains("LSP") && out.contains("target") && out.contains("coverage_truncated")
         );
         assert!(!out.contains(['\u{202e}', '\u{2028}', '\u{9b}', '\x1b']));
-        assert_eq!(out.matches(r"\u{202e}").count(), 4);
+        assert!(out.contains("partial 1"));
+        assert_eq!(out.matches(r"\u{202e}").count(), 2);
     }
 }
