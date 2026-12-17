@@ -249,3 +249,80 @@ fn tracked_edit_document_is_scanned_even_if_ignored() {
     assert_eq!(residuals["hits"][3]["context"], "dynamic_access");
     assert_eq!(residuals["hits"][3]["path"], "a.ts");
 }
+
+#[test]
+fn saved_declaration_uses_utf16_and_still_requires_approved_apply() {
+    let f = Fixture::new();
+    let server = SERVER
+        .replace(
+            "def edit(col):",
+            r#"assert msg['params']['position'] == {'line':0,'character':12}
+        def edit(col):"#,
+        )
+        .replace(
+            "[edit(18), edit(12)]",
+            "[edit(18)] if msg['params']['newName']=='wrong' else [edit(18), edit(12)]",
+        );
+    fs::write(
+        f.home.join("providers.json"),
+        json!([{
+            "language":"typescript","command":"python3","args":["-c",server]
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let search = f
+        .cmd()
+        .arg("definitions")
+        .arg(&f.root)
+        .args(["old", "--save-result", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        search.status.success(),
+        "{}",
+        String::from_utf8_lossy(&search.stderr)
+    );
+    let page: Value = serde_json::from_slice(&search.stdout).unwrap();
+    let handle = page["handle"].as_str().unwrap_or_else(|| panic!("{page}"));
+    let preview = |new: &str| {
+        f.cmd()
+            .arg("rename")
+            .arg(&f.root)
+            .args(["--handle", handle, new, "--provider", "python3", "--json"])
+            .output()
+            .unwrap()
+    };
+    let rejected = preview("wrong");
+    assert!(
+        !rejected.status.success()
+            && String::from_utf8_lossy(&rejected.stderr).contains("saved declaration"),
+        "{rejected:?}"
+    );
+    let out = preview("updated");
+    assert!(out.status.success(), "{out:?}");
+    let plan: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(plan["residuals"]["identifier"], "old", "{plan}");
+    let token = plan["token"].as_str().unwrap();
+    let mut child = f
+        .cmd()
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(),"{}",json!({"id":1,"method":"tools/call","params":{
+        "name":"astlynx","arguments":{"op":"rename","root":f.root,"handle":handle,"new_name":"updated","provider":"python3"}
+    }})).unwrap();
+    let reply: Value = serde_json::from_slice(&child.wait_with_output().unwrap().stdout).unwrap();
+    let mcp: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(mcp["token"], token);
+    assert!(!f.apply(handle).status.success());
+    assert_eq!(fs::read_to_string(f.root.join("a.ts")).unwrap(), SOURCE);
+    assert!(f.apply(token).status.success());
+    assert!(fs::read_to_string(f.root.join("a.ts"))
+        .unwrap()
+        .contains("const updated = updated"));
+    assert!(!preview("other").status.success());
+}

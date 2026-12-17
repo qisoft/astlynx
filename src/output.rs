@@ -123,9 +123,11 @@ impl View {
         let op = q["op"].as_str().unwrap_or("");
         let tokens = q.get("max_tokens").is_some();
         let context = astlynx::context::parse(q)?.is_some();
-        let text = text || ((context || tokens) && q["format"] == "text");
-        let page =
-            (context && op != "effects") || (tokens && token_budget::item_query(q).is_some());
+        let save = q["save_result"] == true;
+        let text = text || ((context || tokens || save) && q["format"] == "text");
+        let page = save
+            || (context && op != "effects")
+            || (tokens && token_budget::item_query(q).is_some());
         let filters = ["summary", "depth", "only", "exclude_tests", "confidence"]
             .iter()
             .any(|key| q.get(key).is_some());

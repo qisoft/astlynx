@@ -177,7 +177,8 @@ pub fn refresh(
     op: &str,
     watched: bool,
 ) -> Result<(Value, Arc<bindings::Paths>)> {
-    let force = matches!(op, "apply" | "rename" | "verify");
+    let verify = matches!(op, "apply" | "rename" | "verify");
+    let force = verify || op == "handle";
     let r = root.to_str().context("non UTF-8 root")?;
     let revision = git(root, &["rev-parse", "--show-prefix", "HEAD"]);
     let head = revision.lines().last().unwrap_or("");
@@ -274,6 +275,16 @@ pub fn refresh(
         }
         let bytes = fs::read(&path)?;
         let id = blob_id(module, &bytes);
+        // Handle reads still hash the file, but unchanged rows need no writes
+        // or watch invalidation.
+        if op == "handle"
+            && prior
+                .as_ref()
+                .is_some_and(|(old, blob)| *old == stamp && *blob == id)
+        {
+            snapshot.insert(rel.to_owned(), id);
+            continue;
+        }
         let summary = if let Some(s) = c
             .query_row("SELECT summary FROM blobs WHERE id=?", [&id], |row| {
                 row.get::<_, String>(0)
@@ -355,8 +366,8 @@ pub fn refresh(
     if c.total_changes() != before {
         c.execute("DELETE FROM watched WHERE root=?", [r])?;
     }
-    let summary = force || matches!(op, "index" | "status");
-    if !summary && !watched && op != "batch" {
+    let summary = verify || matches!(op, "index" | "status");
+    if !summary && !watched && !matches!(op, "batch" | "handle") {
         return Ok((json!({"skipped":skipped}), paths));
     }
     let generation = hash(&serde_json::to_vec(&(config, &snapshot))?);

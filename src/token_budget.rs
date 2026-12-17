@@ -79,9 +79,12 @@ pub fn items(
             }
         },
         |page, _| {
-            json!({"evidence":page["evidence"],"items":[],"summary":page["summary"],
-               "truncated":page["truncated"],"coverage_truncated":page["coverage_truncated"]})
-            .to_string()
+            let mut minimal = json!({"evidence":page["evidence"],"items":[],"summary":page["summary"],
+               "truncated":page["truncated"],"coverage_truncated":page["coverage_truncated"]});
+            if let Some(id) = page.get("handle") {
+                minimal["handle"] = id.clone();
+            }
+            minimal.to_string()
         },
     )
 }
@@ -94,6 +97,9 @@ fn item_text(v: &Value) -> String {
         s["omitted"],
         v["truncated"]
     );
+    if let Some(id) = v["handle"].as_str() {
+        write!(out, "\nResult: {id}").unwrap();
+    }
     for r in rows(&v["items"]) {
         let field = |key: &str| crate::output::items::escaped(r[key].as_str().unwrap_or(""));
         write!(
@@ -283,6 +289,7 @@ fn tiny(v: &Value, text: bool, reason: &str, max: usize) -> String {
             }
         }
     };
+    add("handle", &v["handle"]);
     add("unknown", &s["unknown"]);
     add("skipped", &s["skipped"]);
     add("possible_conflicts", &v["possible_conflicts"]);

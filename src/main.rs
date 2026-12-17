@@ -21,7 +21,7 @@ use std::{
 mod output;
 mod token_budget;
 
-const OPS:&str="batch languages index status verify clean compact doctor symbols definitions references types implementations imports callers callees impact diagnostics diff review tests path explain effects purity determinism idempotence transactions invariants dependency lsp rename apply route";
+const OPS:&str="batch expand languages index status verify clean compact doctor symbols definitions references types implementations imports callers callees impact diagnostics diff review tests path explain effects purity determinism idempotence transactions invariants dependency lsp rename apply route";
 fn home() -> Result<PathBuf> {
     let p =
         if let Some(path) = env::var_os("ASTLYNX_HOME").or_else(|| env::var_os("SEMLEDGER_HOME")) {
@@ -115,6 +115,7 @@ fn serve(dir: PathBuf) -> Result<()> {
     Ok(())
 }
 fn call(home: &Path, q: Value) -> Result<Value> {
+    astlynx::handles::validate(&q)?;
     if q["op"] == "batch" {
         ensure!(
             serde_json::to_vec(&q)?.len() < 1024 * 1024,
@@ -231,6 +232,7 @@ fn mcp(home: &Path) -> Result<()> {
                 fields["verify_lsp"] = json!({"type":"boolean","description":"Verify the first ambiguous call in callers, callees or impact using a language server."});
                 fields["file"]["description"]=json!("Select the declaration file for callers, callees and impact, or the source or importer for other queries.");
                 astlynx::context::extend_schema(fields);
+                astlynx::handles::extend_schema(fields);
                 tools
             }
             "tools/call" if req["params"]["name"] == "astlynx" => {
@@ -272,6 +274,7 @@ fn main() -> Result<()> {
         );
         println!("astlynx callers|callees|impact ROOT NAME [--from FILE] [--verify-lsp]");
         println!("{}", token_budget::HELP);
+        println!("{}", astlynx::handles::HELP);
         return Ok(());
     }
     let dir = home()?;
@@ -299,7 +302,8 @@ fn main() -> Result<()> {
         }
         _ => {}
     }
-    let root = PathBuf::from(args.next().context("project root required")?).canonicalize()?;
+    let input_root = PathBuf::from(args.next().context("project root required")?);
+    let root = input_root.canonicalize()?;
     let mut q = json!({"op":op,"root":root});
     let mut as_json = false;
     let mut values = vec![];
@@ -308,6 +312,18 @@ fn main() -> Result<()> {
             "--task" if op == "route" => {
                 ensure!(q.get("task").is_none(), "expected one --task");
                 q["task"] = json!(args.next().context("task required")?);
+            }
+            "--save-result" => q["save_result"] = json!(true),
+            "--handle" => {
+                ensure!(q.get("handle").is_none(), "expected one --handle");
+                q["handle"] = json!(args.next().context("result handle required")?);
+            }
+            "--item" => {
+                ensure!(q.get("item").is_none(), "expected one --item");
+                q["item"] = json!(args
+                    .next()
+                    .context("item number required")?
+                    .parse::<u64>()?);
             }
             "--base" => q["base"] = json!(args.next().context("base revision")?),
             "--changed" => q["changed"] = json!(true),
@@ -339,7 +355,38 @@ fn main() -> Result<()> {
             _ => values.push(a),
         }
     }
+    if q["save_result"] == true || q.get("handle").is_some() || op == "expand" {
+        ensure!(
+            input_root.is_absolute(),
+            "absolute project directory required for result handles"
+        );
+        if q["save_result"] == true {
+            ensure!(values.len() <= 1, "expected at most one name");
+        }
+    }
     match op.as_str() {
+        "expand" => {
+            ensure!(
+                q.get("handle").is_none() && (1..=2).contains(&values.len()),
+                "expected expand ROOT HANDLE [N]"
+            );
+            q["handle"] = json!(values[0]);
+            if let Some(item) = values.get(1) {
+                ensure!(q.get("item").is_none(), "expected one item");
+                q["item"] = json!(item.parse::<u64>()?);
+            }
+        }
+        "impact" if q.get("handle").is_some() => ensure!(
+            values.is_empty(),
+            "expected impact ROOT --handle HANDLE [--item N]"
+        ),
+        "rename" if q.get("handle").is_some() => {
+            ensure!(
+                values.len() == 1,
+                "expected rename ROOT --handle HANDLE [--item N] NEW_NAME"
+            );
+            q["new_name"] = json!(values[0]);
+        }
         "route" => {
             ensure!(values.len() == 1, "expected route ROOT NAME --task TASK");
             q["name"] = json!(values[0]);

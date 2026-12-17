@@ -21,19 +21,19 @@ const RESPONSE_BYTES: usize = 64 << 10;
 
 pub fn extend_schema(fields: &mut Value) {
     fields["context"] = json!({"type":"integer","minimum":0,"maximum":MAX_LINES,
-        "description":"Project source lines around each callers, references, impact or effects match. Zero includes only the matching line. Symbol queries only."});
+        "description":"Project source lines around each callers, references, impact, effects or expand match. Zero includes only the matching line. Symbol queries only."});
 }
 
 pub fn parse(q: &Value) -> Result<Option<usize>> {
     let Some(value) = q.get("context") else {
-        return Ok(None);
+        return Ok((q["op"] == "expand").then_some(2));
     };
     ensure!(
         matches!(
             strv(q, "op"),
-            "callers" | "references" | "impact" | "effects"
+            "callers" | "references" | "impact" | "effects" | "expand"
         ) && q["changed"] != true,
-        "context requires callers, references, impact or effects without --changed"
+        "context requires callers, references, impact, effects or expand without --changed"
     );
     let radius = value.as_u64().filter(|n| *n <= MAX_LINES);
     ensure!(
@@ -45,7 +45,12 @@ pub fn parse(q: &Value) -> Result<Option<usize>> {
 
 type SourceResult<T> = std::result::Result<T, &'static str>;
 
-fn read(root: &Path, path: &str, blob: &str, remaining: &mut u64) -> SourceResult<String> {
+pub(crate) fn read(
+    root: &Path,
+    path: &str,
+    blob: &str,
+    remaining: &mut u64,
+) -> SourceResult<String> {
     if path.is_empty()
         || !Path::new(path)
             .components()

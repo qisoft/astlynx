@@ -37,7 +37,13 @@ fn serialize(v: &Value, text: bool) -> String {
         return v.to_string();
     }
     let mut out = format!("{} · {}\n", field(v, "evidence"), field(v, "basis"));
-    for row in rows(&v["items"]) {
+    if let Some(id) = v["handle"].as_str() {
+        writeln!(out, "Result: {id}").unwrap();
+    }
+    for (i, row) in rows(&v["items"]).iter().enumerate() {
+        if v.get("handle").is_some() {
+            write!(out, "#{} ", i + 1).unwrap();
+        }
         if let Some(reason) = row["match"].as_str() {
             write!(out, "[{reason}] ").unwrap();
         }

@@ -109,11 +109,26 @@ pub fn preview(
     home: &Path,
     root: &Path,
     generation: &Value,
-    new: &str,
+    q: &Value,
     modules: &[languages::Language],
     answer: &mut Value,
 ) -> Result<()> {
+    let new = strv(q, "new_name");
     let rename = files(root, &answer["result"], new)?;
+    if q.get("handle").is_some() {
+        let doc = rename
+            .documents
+            .get(&root.join(strv(q, "file")))
+            .context("rename omitted saved declaration")?;
+        let pos = json!({"line": q["line"].as_u64().context("missing line")? - 1,
+            "character": q["column"].as_u64().context("missing column")? - 1});
+        let start = offset(&doc.before, &pos)?;
+        ensure!(
+            rename.original == q["name"]
+                && doc.ranges.contains(&(start, start + rename.original.len())),
+            "rename did not edit the saved declaration"
+        );
+    }
     let mut hashes = BTreeMap::new();
     for (path, doc) in &rename.documents {
         let id: String = tx
