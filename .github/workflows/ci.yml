@@ -31,6 +31,11 @@ jobs:
       - run: cargo build --locked --release
       - run: python3 scripts/plugins.py
       - run: npm install --prefix "$RUNNER_TEMP/servers" typescript@5.9.3 typescript-language-server@6.1.0 pyright@1.1.414
+      - name: Test public rename with scripted decisions and real tools
+        run: |
+          command -v rg || sudo apt-get install -y ripgrep
+          PATH="$RUNNER_TEMP/servers/node_modules/.bin:$PATH" TEST_BIN="$PWD/target/release/astlynx" \
+            python3 -m unittest discover -s scripts -p 'test_public_rename.py'
       - run: dotnet tool install --tool-path "$RUNNER_TEMP/bin" csharp-ls --version 0.22.0
       - run: PATH="$RUNNER_TEMP/servers/node_modules/.bin:$RUNNER_TEMP/bin:$PATH" RUSTUP_TOOLCHAIN=1.91.0 python3 scripts/live.py
   version-check:
