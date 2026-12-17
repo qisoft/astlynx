@@ -17,6 +17,7 @@ pub mod handles;
 mod index;
 pub mod languages;
 mod lsp;
+mod memory;
 mod packages;
 pub mod parser;
 mod path;
@@ -39,13 +40,7 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path, default: T) -> Result<
         Err(e) => Err(e.into()),
     }
 }
-pub fn budget() -> u64 {
-    std::env::var("ASTLYNX_MIB")
-        .or_else(|_| std::env::var("SEMLEDGER_MIB"))
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(2048)
-}
+pub use memory::budget;
 pub struct Ledger {
     handles: handles::Cache,
     scans: scan::Cache,
@@ -145,12 +140,13 @@ impl Ledger {
             return languages::manage(&self.home, "list", "");
         }
         if op == "doctor" {
+            let memory = memory::Budget::estimate(&root, &modules);
             return Ok(
-                json!({"providers":lsp::doctor(&self.home,&modules)?,"budget_mib":budget(),"pid":std::process::id()}),
+                json!({"providers":lsp::doctor(&self.home,&modules)?,"budget_mib":memory.tree_mib,"memory":memory,"pid":std::process::id()}),
             );
         }
         if op == "lsp" {
-            return lsp::run(&self.home, &root, q, &modules);
+            return lsp::run(&self.home, &root, q, &modules, None);
         }
         let route_reason = if matches!(op, "route" | "find") {
             match route::plan(&root, &modules, q)? {
@@ -232,7 +228,13 @@ impl Ledger {
                 };
                 let request = rename::resolve(&graph, q)?;
                 tx.commit()?;
-                let mut v = lsp::run(&self.home, &root, &request, &modules)?;
+                let mut v = lsp::run(
+                    &self.home,
+                    &root,
+                    &request,
+                    &modules,
+                    status["files"].as_u64().map(|n| n as usize),
+                )?;
                 if v.get("result").is_some() {
                     let tx =
                         c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
