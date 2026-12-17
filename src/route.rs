@@ -14,7 +14,7 @@ pub(crate) enum Plan {
     Graph(&'static str),
 }
 
-fn identifier(c: char) -> bool {
+pub(crate) fn identifier(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '$')
 }
 

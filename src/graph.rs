@@ -3,7 +3,7 @@ pub(crate) mod edges;
 mod verify;
 use rusqlite::{params, Connection};
 use std::collections::{BTreeSet, VecDeque};
-pub(crate) use verify::verify_call;
+pub(crate) use verify::{verify_call, verify_site};
 
 pub struct Graph<'a> {
     pub modules: &'a [languages::Language],

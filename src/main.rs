@@ -168,6 +168,10 @@ fn call(home: &Path, q: Value) -> Result<Value> {
     if let Some(msg) = resp["error"].as_str() {
         bail!("{msg}")
     }
+    ensure!(
+        q["cross_check"] != true || resp["ok"]["cross_check"].is_object(),
+        "daemon did not return a cross-check, run astlynx stop and retry"
+    );
     Ok(resp["ok"].clone())
 }
 fn mcp_output(home: &Path, q: Value) -> Result<String> {
@@ -228,7 +232,8 @@ fn mcp(home: &Path) -> Result<()> {
                 output::extend_schema(&mut tools["tools"][0]["inputSchema"]["properties"]);
                 let fields = &mut tools["tools"][0]["inputSchema"]["properties"];
                 fields["task"] = json!({"type":"string","enum":route::TASKS,"description":"Required with name for route. Rename analysis is read-only. verify_lsp opts into checking one ambiguous call."});
-                fields["verify_lsp"] = json!({"type":"boolean","description":"Verify the first ambiguous call in callers, callees or impact using a language server."});
+                fields["cross_check"] = json!({"type":"boolean","description":"Compare callers, references or impact with bounded exact text matches in indexed sources. No language server unless verify_lsp is true."});
+                fields["verify_lsp"] = json!({"type":"boolean","description":"Request a language server definition for one ambiguous call in callers, callees or impact, or one ambiguous reference with cross_check."});
                 fields["file"]["description"]=json!("Select the declaration file for callers, callees and impact, or the source or importer for other queries.");
                 astlynx::context::extend_schema(fields);
                 tools
@@ -269,6 +274,9 @@ fn main() -> Result<()> {
         println!(
             "astlynx callers|references|impact|effects ROOT NAME [--context 0..{}] [--budget N]",
             astlynx::context::MAX_LINES
+        );
+        println!(
+            "astlynx callers|references|impact ROOT NAME --cross-check [--verify-lsp] [--budget N]"
         );
         println!("astlynx callers|callees|impact ROOT NAME [--from FILE] [--verify-lsp]");
         println!("{}", token_budget::HELP);
@@ -327,6 +335,7 @@ fn main() -> Result<()> {
                 q["max_tokens"] = json!(args.next().context("--max-tokens")?.parse::<u64>()?)
             }
             "--provider" => q["provider"] = json!(args.next().context("command")?),
+            "--cross-check" => q["cross_check"] = json!(true),
             "--verify-lsp" => q["verify_lsp"] = json!(true),
             "--summary" | "--exclude-tests" => q[a[2..].replace('-', "_")] = json!(true),
             "--context" => q["context"] = json!(args.next().context("context")?.parse::<u64>()?),

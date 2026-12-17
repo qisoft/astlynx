@@ -45,7 +45,12 @@ pub fn parse(q: &Value) -> Result<Option<usize>> {
 
 type SourceResult<T> = std::result::Result<T, &'static str>;
 
-fn read(root: &Path, path: &str, blob: &str, remaining: &mut u64) -> SourceResult<String> {
+pub(crate) fn read(
+    root: &Path,
+    path: &str,
+    blob: &str,
+    remaining: &mut u64,
+) -> SourceResult<String> {
     if path.is_empty()
         || !Path::new(path)
             .components()

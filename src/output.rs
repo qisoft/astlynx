@@ -123,9 +123,11 @@ impl View {
         let op = q["op"].as_str().unwrap_or("");
         let tokens = q.get("max_tokens").is_some();
         let context = astlynx::context::parse(q)?.is_some();
-        let text = text || ((context || tokens) && q["format"] == "text");
-        let page =
-            (context && op != "effects") || (tokens && token_budget::item_query(q).is_some());
+        let check = q["cross_check"] == true;
+        let text = text || ((context || tokens || check) && q["format"] == "text");
+        let page = check
+            || (context && op != "effects")
+            || (tokens && token_budget::item_query(q).is_some());
         let filters = ["summary", "depth", "only", "exclude_tests", "confidence"]
             .iter()
             .any(|key| q.get(key).is_some());
@@ -194,9 +196,10 @@ impl View {
     pub fn render(&self, mut v: Value) -> String {
         let o = &self.options;
         if v.get("items").is_some() {
-            return match o.max_tokens {
-                Some(max) => token_budget::items(v, self.text, max, o.budget, o.expand),
-                None => items::render(v, self.text, o.budget),
+            return if o.max_tokens.is_some() || v.get("cross_check").is_some() {
+                token_budget::items(v, self.text, o.max_tokens, o.budget, o.expand)
+            } else {
+                items::render(v, self.text, o.budget)
             };
         }
         let limit = o.limit.unwrap_or(if o.summary { 4 } else { 8 });
