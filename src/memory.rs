@@ -29,6 +29,16 @@ pub(crate) struct Budget {
     tsserver_mib: Option<u64>,
 }
 
+fn exhausted(message: String) -> anyhow::Error {
+    std::io::Error::new(std::io::ErrorKind::OutOfMemory, message).into()
+}
+
+pub fn exhausted_budget(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::OutOfMemory)
+}
+
 impl Budget {
     fn choose(files: usize, limit: Option<u64>, ceiling: Option<u64>) -> Self {
         let target = match files {
@@ -36,7 +46,7 @@ impl Budget {
             MEDIUM.. => 5120,
             _ => BASE,
         };
-        let adaptive = target.min(ceiling.unwrap_or(BASE)).max(BASE);
+        let adaptive = target.min(ceiling.unwrap_or(BASE));
         let (tree_mib, source) = match limit {
             Some(mib) => (mib, "environment"),
             None if target > BASE && ceiling.is_none() => (BASE, "pressure_or_unknown"),
@@ -54,7 +64,7 @@ impl Budget {
 
     pub fn for_files(files: usize) -> Self {
         let limit = explicit();
-        let ceiling = if files >= MEDIUM && limit.is_none() {
+        let ceiling = if limit.is_none() {
             host_ceiling()
         } else {
             None
@@ -97,9 +107,11 @@ impl Budget {
     }
 
     pub fn check(&self, peak: u64, phase: &str) -> Result<()> {
-        ensure!(peak < self.tree_mib,
+        if peak >= self.tree_mib {
+            return Err(exhausted(format!(
             "{phase} process tree exceeded memory budget (RSS {peak} MiB, limit {} MiB, {}). Narrow the root or restart the daemon with a higher ASTLYNX_MIB if RAM permits",
-            self.tree_mib, self.source);
+            self.tree_mib, self.source)));
+        }
         Ok(())
     }
 
@@ -108,7 +120,7 @@ impl Budget {
             || "provider default or environment".into(),
             |m| format!("{m} MiB"),
         );
-        anyhow::anyhow!("language server out of memory ({signal}, tree limit {} MiB, {}, sampled peak {peak} MiB, heap {heap}). Narrow the project or check provider heap settings (maxTsServerMemory for tsserver) and restart with sufficient ASTLYNX_MIB if RAM permits", self.tree_mib, self.source)
+        exhausted(format!("language server out of memory ({signal}, tree limit {} MiB, {}, sampled peak {peak} MiB, heap {heap}). Narrow the project or check provider heap settings (maxTsServerMemory for tsserver) and restart with sufficient ASTLYNX_MIB if RAM permits", self.tree_mib, self.source))
     }
 }
 
@@ -218,7 +230,7 @@ fn signature(message: &str) -> Option<&'static str> {
 
 pub fn notification(v: &Value) -> Option<&'static str> {
     match v["method"].as_str() {
-        Some("window/logMessage" | "window/showMessage") => {
+        Some("window/logMessage" | "window/showMessage") if v["params"]["type"] == 1 => {
             signature(v["params"]["message"].as_str()?)
         }
         None => signature(v["error"]["message"].as_str()?),
@@ -260,7 +272,9 @@ mod tests {
             (2500, None, host, 5120, Some(4096)),
             (15823, None, host, 10240, Some(8192)),
             (15823, None, Some(3840), 3840, Some(3072)),
-            (15823, None, Some(512), BASE, None),
+            (15823, None, Some(512), 512, None),
+            (1, None, Some(256), 256, None),
+            (1, None, Some(0), 0, None),
             (15823, None, None, BASE, None),
             (15823, Some(1024), host, 1024, None),
             (15823, Some(4096), host, 4096, Some(3276)),
@@ -322,6 +336,10 @@ mod tests {
     #[test]
     fn only_diagnostic_channels_and_known_signatures_count() {
         let msg = "JavaScript heap out of memory";
+        assert!(notification(&json!({"method":"window/logMessage","params":{"type":3,"message":"Registered OutOfMemoryError handler"}})).is_none());
+        let guard = Budget::choose(1, None, Some(10));
+        assert!(exhausted_budget(&guard.check(12, "LSP").unwrap_err()));
+        assert!(exhausted_budget(&guard.oom("heap out of memory", 5)));
         assert!(notification(&json!({"error":{"message":msg}})).is_some());
         assert!(notification(
             &json!({"method":"textDocument/publishDiagnostics","params":{"message":msg}})

@@ -116,8 +116,14 @@ impl Client {
     fn send(&mut self, v: Value) -> Result<()> {
         let data = v.to_string();
         let w = self.child.stdin.as_mut().unwrap();
-        write!(w, "Content-Length: {}\r\n\r\n{}", data.len(), data)?;
-        w.flush()?;
+        if let Err(error) =
+            write!(w, "Content-Length: {}\r\n\r\n{}", data.len(), data).and_then(|_| w.flush())
+        {
+            if let Ok(signal) = self.stderr.recv_timeout(Duration::from_millis(100)) {
+                return Err(self.memory.oom(signal, self.peak));
+            }
+            return Err(error.into());
+        }
         Ok(())
     }
     fn receive(&mut self, id: i64, until: Instant) -> Result<Value> {
@@ -202,10 +208,10 @@ impl Client {
                 let probe = self
                     .pause(1200)
                     .and_then(|_| self.request(id + 1, &request, params));
-                if let Ok(warm) = probe {
-                    if extends_references(&response, &warm) {
-                        return Ok(warm);
-                    }
+                match probe {
+                    Ok(warm) if extends_references(&response, &warm) => return Ok(warm),
+                    Err(error) if memory::exhausted_budget(&error) => return Err(error),
+                    _ => {}
                 }
             }
             return Ok(response);
