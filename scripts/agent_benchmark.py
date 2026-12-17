@@ -6,15 +6,17 @@ import json
 import math
 import os
 import random
+import re
 import subprocess
 import tempfile
 import time
 from collections import Counter, defaultdict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from itertools import product
 from pathlib import Path
 
 import benchmark_providers as api
+from benchmark_session import session
 from benchmark_tools import REGIMES, Tools
 
 TASKS = {
@@ -50,27 +52,52 @@ def fixture(name):
     }
 
 
-def verify(root, name, task, answer):
+def files_match(root, name, task):
     expected = fixture(name)
     if task == "rename":
         for path in ("orders.ts", "checkout.ts", "retry.ts"):
             expected[path] = expected[path].replace(name, "persistOrder")
-    return (
-        isinstance(answer, list)
-        and all(isinstance(s, str) for s in answer)
-        and sorted(answer) == sorted(SITES[task])
-        and all((root / path).read_bytes() == text.encode() for path, text in expected.items())
+    return all((root / path).read_bytes() == text.encode() for path, text in expected.items())
+
+
+def valid_answer(answer):
+    return isinstance(answer, list) and all(isinstance(item, str) for item in answer)
+
+
+def verify(root, name, task, answer):
+    if not valid_answer(answer):
+        return False
+    return (task == "rename" or sorted(answer) == sorted(SITES[task])) and files_match(
+        root, name, task
     )
 
 
+def decode_action(raw):
+    """Allow a single Markdown wrapper, including a stray closing fence."""
+    text = raw.strip()
+    fenced = text.endswith("```")
+    if fenced:
+        text = text[:-3].strip()
+        first, _, rest = text.partition("\n")
+        if first.strip().lower() in ("```", "```json"):
+            text = rest
+    return json.loads(text), fenced
+
+
 def prompt(tools):
+    edits = '["edit",file,line,old,new] replaces one whole identifier on one line for rename tasks only.'
+    if tools.rename_mode == "native":
+        edits = (
+            '["preview",file,line,column] previews the native rename to persistOrder. '
+            'Review it, then ["apply"] applies the latest preview. Manual edits are disabled.'
+        )
     return f"""Work in this TypeScript project. Files: {", ".join(sorted(tools.sources))}.
 Target the order storage function {tools.name}. Exclude the theme function.
 {TASKS[tools.task]} Ignore comments, strings and unrelated names.
 Reply with exactly one JSON array per turn, no prose or fences.
-["read",file] reads a numbered file. ["edit",file,line,old,new] replaces one
-whole identifier on one line for rename tasks only. Positions are 1-based. ["done",["file.ts:line",...]]
-finishes with the complete list of unique sites. Do not execute code.
+["read",file] reads a numbered file. {edits} Positions are 1-based. ["done",["file.ts:line",...]]
+finishes a lookup with the complete list of unique sites. For rename finish with ["done",[]].
+Do not execute code.
 Allowed navigation: {", ".join(tools.allowed)}.
 {("First action required before read, edit or done: " + " or ".join(tools.first)) if tools.first else ""}
 ["rg",name] searches literal text. ["find_symbol",name] searches LSP symbols
@@ -78,7 +105,7 @@ Allowed navigation: {", ".join(tools.allowed)}.
 ["go_to_definition",file,line,column] query LSP. Astlynx accepts
 ["definitions",name], ["references",name], ["callers",name], ["impact",name].
 ["route"] requests Astlynx guidance for the target and task once, as first search.
-Only use actions in the allowed set plus read, edit and done. Use identifiers as names."""
+Only use actions in the allowed set plus read, the described rename actions and done. Use identifiers as names."""
 
 
 def replay(tools):
@@ -92,7 +119,10 @@ def replay(tools):
     yield ["read", "orders.ts"]
     if tools.regime == "agent-lsp":
         yield ["find_references", "orders.ts", 2, 17]
-    if tools.task == "rename":
+    if tools.rename_mode == "native":
+        yield ["preview", "orders.ts", 2, 17]
+        yield ["apply"]
+    elif tools.task == "rename":
         for path, line in [
             ("orders.ts", 2),
             ("checkout.ts", 1),
@@ -103,24 +133,52 @@ def replay(tools):
     yield ["done", SITES[tools.task]]
 
 
-def play(tools, args, row):
-    messages = [{"role": "user", "content": prompt(tools)}]
+def measure(text):
+    size = len(text.encode("utf-8"))
+    return size, (size + 3) // 4
+
+
+def play(tools, args, row, *, task_prompt=None, verifier=verify):
+    text = task_prompt or prompt(tools)
+    row["prompt_bytes"], row["prompt_tokens_estimate"] = measure(text)
+    if args.provider != "replay" and (not args.live or not args.model):
+        raise ValueError("live decisions require opt-in and model")
+    cli = args.transport == "cli"
+    with session(args.provider, args.model, live=args.live) if cli else nullcontext() as decide:
+        return loop(tools, args, row, text, verifier, decide)
+
+
+def loop(tools, args, row, text, verifier, decide):
+    messages = []
+    history_estimate = 0
     script = replay(tools) if args.provider == "replay" else None
     for _ in range(args.turns):
         if script is not None:
             action = next(script)
         else:
             # Even a failed request may have incurred unknown usage.
-            row["requests"].append(api.usage(args.provider, {}))
-            response = api.request(args.provider, args.model, messages)
-            row["requests"][-1] = dict(
-                api.usage(args.provider, response, args.rates),
-                model=response.get("model"),
-                reported_usage=response.get("usage"),
-            )
-            raw = api.decision(args.provider, response)
-            messages.append({"role": "assistant", "content": raw})
-            action = json.loads(raw)
+            record = api.usage(args.provider, {})
+            history_estimate += measure(text)[1]
+            record["visible_input_tokens_estimate"] = history_estimate
+            row["requests"].append(record)
+            if decide:
+                raw = decide(text, record, args.rates)
+            else:
+                messages.append({"role": "user", "content": text})
+                response = api.request(args.provider, args.model, messages)
+                record.update(
+                    api.usage(args.provider, response, args.rates),
+                    model=response.get("model"),
+                    reported_usage=response.get("usage"),
+                )
+                raw = api.decision(args.provider, response)
+                messages.append({"role": "assistant", "content": raw})
+            if not isinstance(raw, str):
+                raise ValueError("invalid decision")
+            history_estimate += measure(raw)[1]
+            action, fenced = decode_action(raw)
+            if fenced:
+                row["fenced_turns"] += 1
         if not isinstance(action, list) or not action or not isinstance(action[0], str):
             return "invalid_action"
         op, *params = action
@@ -128,12 +186,19 @@ def play(tools, args, row):
             if tools.first or len(params) != 1:
                 return "invalid_action"
             row["answer"] = params[0]
-            return "pass" if verify(tools.root, tools.name, tools.task, params[0]) else "wrong"
+            row["rename_report_mismatch"] = tools.task == "rename" and params[0] != []
+            answer = params[0]
+            correct = valid_answer(answer) and verifier(tools.root, tools.name, tools.task, answer)
+            return "pass" if correct else "wrong"
         row["calls"].append(action)
         result = tools.invoke(op, *params)
         if op == "read":
             row["reads"] += 1
-        messages.append({"role": "user", "content": result or "(empty result)"})
+        text = result or "(empty result)"
+        size, estimate = measure(text)
+        row["tool_outputs"].append({"bytes": size, "tokens_estimate": estimate})
+        row["tool_output_bytes"] += size
+        row["tool_output_tokens_estimate"] += estimate
     return "turn_limit"
 
 
@@ -184,6 +249,12 @@ def preflight(args):
                 has_neighbor = "export function checkout()" in result
                 if (has_line, has_neighbor) != (context != "plain", context == "2"):
                     raise ValueError(f"unverified context {context}, check the Astlynx build")
+        if args.rename_mode == "native":
+            tools.task = "rename"
+            tools.rename_mode = "native"
+            tools.invoke("preview", "orders.ts", 2, 17)
+            if not tools.preview_token:
+                raise RuntimeError("native rename unavailable")
         if "route" in allowed:
             for task in args.task:
                 tools.task = task
@@ -193,44 +264,105 @@ def preflight(args):
 
 def attempt(args, regime, task, naming, start, context, trial):
     name = NAMES[naming]
-    row = {
-        "regime": regime,
-        "task": task,
-        "naming": naming,
-        "start": start,
-        "context": context,
-        "trial": trial,
-        "calls": [],
-        "reads": 0,
-        "requests": [],
-        "elapsed_ms": None,
-    }
+    row = {}
     with project(args.binary, regime, task, name, context, row) as tools:
-        begin = None
+        tools.rename_mode = args.rename_mode
+        row.update(evaluate(tools, args, trial, start, naming=naming))
+    return row
+
+
+def public_attempt(
+    tools, args, *, public_repo, commit, case_id, trial, start, task_prompt, verifier, exact=None
+):
+    """Run a caller-selected public case. Caller owns the tool boundary and cleanup."""
+    if not (
+        re.fullmatch(r"[\w.-]+/[\w.-]+", public_repo)
+        and re.fullmatch("[0-9a-f]{40}", commit)
+        and case_id
+        and task_prompt
+        and callable(verifier)
+        and start in ("warm", "cold")
+        and trial > 0
+    ):
+        raise ValueError("select a pinned public repository, case and trial")
+    if args.provider == "replay" or not args.live or not args.model:
+        raise ValueError("public attempts require an explicit live provider and model")
+    if tools.task == "rename" and not callable(exact):
+        raise ValueError("rename requires an independent exact check")
+    return evaluate(
+        tools,
+        args,
+        trial,
+        start,
+        task_prompt=task_prompt,
+        verifier=verifier,
+        exact=exact,
+        repo=public_repo,
+        commit=commit,
+        case_id=case_id,
+    )
+
+
+def evaluate(tools, args, trial, start, *, task_prompt=None, verifier=verify, exact=None, **labels):
+    row = dict(
+        labels,
+        provider=args.provider,
+        transport=args.transport,
+        model=args.model,
+        regime=tools.regime,
+        task=tools.task,
+        symbol=tools.name,
+        start=start,
+        rename_mode=tools.rename_mode if tools.task == "rename" else None,
+        context=tools.context,
+        trial=trial,
+        calls=[],
+        reads=0,
+        requests=[],
+        fenced_turns=0,
+        rename_report_mismatch=False,
+        elapsed_ms=None,
+        tool_outputs=[],
+        tool_output_bytes=0,
+        tool_output_tokens_estimate=0,
+        prompt_bytes=0,
+        prompt_tokens_estimate=0,
+    )
+    begin = None
+    try:
+        if start == "warm":
+            tools.warm()
+        begin = time.perf_counter()
+        row["status"] = play(tools, args, row, task_prompt=task_prompt, verifier=verifier)
+    except (ValueError, KeyError, TypeError, IndexError) as error:
+        row["status"] = "invalid_response"
+        row["error"] = type(error).__name__
+    except (RuntimeError, OSError, subprocess.SubprocessError, http.client.HTTPException) as error:
+        row["status"] = "infrastructure_error"
+        row["error"] = str(error) if type(error) is RuntimeError else type(error).__name__
+    finally:
+        if begin is not None:
+            row["elapsed_ms"] = round((time.perf_counter() - begin) * 1000, 3)
+    if tools.task == "rename":
         try:
-            if start == "warm":
-                tools.warm()
-            begin = time.perf_counter()
-            row["status"] = play(tools, args, row)
-        except (ValueError, KeyError, TypeError, IndexError) as error:
-            row["status"] = "invalid_response"
-            row["error"] = type(error).__name__
-        except (
-            RuntimeError,
-            OSError,
-            subprocess.SubprocessError,
-            http.client.HTTPException,
-        ) as error:
-            row["status"] = "infrastructure_error"
-            row["error"] = str(error) if type(error) is RuntimeError else type(error).__name__
-        finally:
-            if begin is not None:
-                row["elapsed_ms"] = round((time.perf_counter() - begin) * 1000, 3)
+            row["files_exact"] = (
+                exact() if exact else files_match(tools.root, tools.name, tools.task)
+            )
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            row.update(files_exact=None, status="infrastructure_error", error=type(error).__name__)
+        if row["status"] == "pass" and row["files_exact"] is not True:
+            row["status"] = "wrong"
     usage = totals(row["requests"])
     if args.provider != "replay" and not row["requests"]:
         usage = dict.fromkeys(api.METRICS, 0)
+    visible = api.complete_sum([r["visible_input_tokens_estimate"] for r in row["requests"]])
     return dict(
         row,
+        overhead_tokens_estimate=(
+            usage["input_tokens"] - visible
+            if usage["input_tokens"] is not None and visible is not None
+            else None
+        ),
         **usage,
         tool_calls=len(row["calls"]),
         model_calls=len(row["requests"]),
@@ -242,11 +374,32 @@ def summarize(rows):
     successes = len(passed)
     all_usage = totals(rows)
     successful_usage = totals(passed)
+    counts = {
+        key: api.complete_sum([r[key] for r in rows])
+        for key in (
+            "reads",
+            "tool_calls",
+            "model_calls",
+            "elapsed_ms",
+            "tool_output_bytes",
+            "tool_output_tokens_estimate",
+            "overhead_tokens_estimate",
+            "prompt_bytes",
+            "prompt_tokens_estimate",
+        )
+    }
     return dict(
         attempts=len(rows),
         successes=successes,
         statuses=dict(Counter(r["status"] for r in rows)),
         pass_at_1=successes / len(rows),
+        strict_pass_at_1=sum(
+            not r["fenced_turns"] and not r["rename_report_mismatch"] for r in passed
+        )
+        / len(rows),
+        fenced_turns=sum(r["fenced_turns"] for r in rows),
+        rename_report_mismatches=sum(r["rename_report_mismatch"] for r in rows),
+        exact_renames=sum(r.get("files_exact") is True for r in rows),
         all_attempts=all_usage,
         successful_attempts=successful_usage,
         tokens_per_success=(
@@ -259,10 +412,11 @@ def summarize(rows):
             if successes and all_usage["total_tokens"] is not None
             else None
         ),
-        **{
-            key: api.complete_sum([r[key] for r in rows])
-            for key in ("reads", "tool_calls", "model_calls", "elapsed_ms")
+        per_success_including_failures={
+            key: value / successes if successes and value is not None else None
+            for key, value in {**all_usage, **counts}.items()
         },
+        **counts,
     )
 
 
@@ -271,6 +425,8 @@ def parse(argv=None):
     parser.add_argument("--provider", choices=["replay", *api.KEYS], default="replay")
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--model")
+    parser.add_argument("--transport", choices=["api", "cli"], default="api")
+    parser.add_argument("--rename-mode", choices=["manual", "native"], default="manual")
     parser.add_argument(
         "--rates", nargs=4, type=float, metavar=("INPUT", "READ", "WRITE", "OUTPUT")
     )
@@ -292,13 +448,17 @@ def parse(argv=None):
         parser.error("trials and turns must be positive")
     if args.rates and any(not math.isfinite(n) or n < 0 for n in args.rates):
         parser.error("rates must be finite and nonnegative")
+    if args.rename_mode == "native" and (args.task != ["rename"] or args.regime != ["astlynx"]):
+        parser.error("native rename requires --task rename --regime astlynx")
     if args.provider != "replay":
-        if not args.live or not args.model or not os.getenv(api.KEYS[args.provider]):
-            parser.error(
-                "live runs require --live, --model and the provider key in the environment"
-            )
-    elif args.live or args.model or args.rates:
+        if not args.live or not args.model:
+            parser.error("live runs require --live and --model")
+        if args.transport == "api" and not os.getenv(api.KEYS[args.provider]):
+            parser.error("API transport requires the provider key in the environment")
+    elif args.live or args.model or args.rates or args.transport == "cli":
         parser.error("replay does not accept live options")
+    else:
+        args.transport = "replay"
     return args
 
 
@@ -315,16 +475,18 @@ def main():
     )
     random.Random(args.seed).shuffle(jobs)
     groups = defaultdict(list)
-    print(json.dumps(dict(type="config", protocol=1, **vars(args))), flush=True)
+    print(json.dumps(dict(type="config", protocol=2, **vars(args))), flush=True)
     for job in jobs:
         row = attempt(args, *job)
-        groups[row["regime"], row["naming"], row["start"], row["context"]].append(row)
+        groups[row["regime"], row["task"], row["naming"], row["start"], row["context"]].append(row)
         print(json.dumps(dict(type="attempt", **row)), flush=True)
-    for (regime, naming, start, context), rows in groups.items():
+    for (regime, task, naming, start, context), rows in groups.items():
         print(
             json.dumps(
                 dict(
                     type="summary",
+                    task=task,
+                    rename_mode=rows[0]["rename_mode"],
                     regime=regime,
                     naming=naming,
                     start=start,

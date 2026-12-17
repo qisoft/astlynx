@@ -4,11 +4,15 @@ import contextlib
 import io
 import json
 import os
+import sys
+import tempfile
 import unittest
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import Mock, patch
 
 import agent_benchmark as bench
 import benchmark_providers as api
+import benchmark_session as cli
 from benchmark_tools import REGIMES, Tools
 
 
@@ -165,6 +169,236 @@ class ProtocolTests(unittest.TestCase):
                     bench.parse(argv)
 
 
+class SessionTests(unittest.TestCase):
+    # Exercise actual pipes and process teardown without a provider binary or login.
+    FAKE = r"""
+import json, os, sys
+assert not os.listdir()
+assert not set(os.environ).intersection({"OPENAI_API_KEY", "ANTHROPIC_API_KEY"})
+def emit(**event):
+    print(json.dumps(event), flush=True)
+if sys.argv[1] == "auth":
+    emit(authMethod="claude.ai")
+    sys.exit(0)
+n = 0
+actions = iter(['["read","orders.ts"]', '["done",["orders.ts:2"]]'])
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "method" in msg:
+        assert "shell_tool" in sys.argv and "hooks" in sys.argv
+        method = msg["method"]
+        if method == "initialized":
+            continue
+        if method != "turn/start":
+            if method == "thread/start":
+                assert msg["params"]["ephemeral"] and msg["params"]["sandbox"] == "read-only"
+            emit(id=msg["id"], result=dict(account=dict(type="chatgpt"), thread=dict(id="t"), model="m"))
+            continue
+        assert msg["params"]["threadId"] == "t"
+        text = msg["params"]["input"][0]["text"]
+        turn = dict(id=str(msg["id"]), status="completed")
+        emit(id=msg["id"], result=dict(turn=turn))
+        emit(method="item/completed", params=dict(threadId="t", turnId="other", item=dict(type="agentMessage", text="bad")))
+        n += 1
+        for _ in range(2):
+            emit(method="thread/tokenUsage/updated", params=dict(threadId="t", turnId=turn["id"],
+                 tokenUsage=dict(total=dict(inputTokens=10*n, outputTokens=5*n,
+                                            cachedInputTokens=4*n, reasoningOutputTokens=n))))
+        emit(method="item/completed", params=dict(threadId="t", item=dict(type="agentMessage", text=next(actions))))
+        emit(method="turn/completed", params=dict(threadId="t", turn=turn))
+    else:
+        assert "--restricted" in sys.argv and "--no-session-persistence" in sys.argv
+        assert sys.argv[sys.argv.index("--tools")+1] == ""
+        text = msg["message"]["content"]
+        emit(type="system", subtype="init", tools=[], mcp_servers=[])
+        emit(type="result", session_id="s", result=next(actions), num_turns=1, is_error=False,
+             stop_reason="end_turn", modelUsage={"m":{}}, usage=dict(input_tokens=6,
+             output_tokens=5, cache_creation_input_tokens=1, cache_read_input_tokens=3))
+    if "export function" in text:
+        assert "Allowed navigation" not in text and "Work in" not in text
+    else:
+        assert "Allowed navigation" in text
+"""
+
+    def args(self, provider):
+        return bench.parse(["--live", "--transport", "cli", "--provider", provider, "--model", "m"])
+
+    @patch.dict(os.environ, {"OPENAI_API_KEY": "unused", "ANTHROPIC_API_KEY": "unused"})
+    @patch.object(api, "request", side_effect=AssertionError)
+    def test_persistent_session_and_fresh_trials(self, _request):
+        with tempfile.TemporaryDirectory() as path:
+            for provider in api.KEYS:
+                binary = Path(path) / provider
+                binary.write_text(f"#!{sys.executable}\n" + self.FAKE)
+                binary.chmod(0o700)
+                with patch.dict(os.environ, {"PATH": path, "CODEX_HOME": path}):
+                    for trial in (1, 2):
+                        row = bench.attempt(
+                            self.args(provider), "rg", "locate", "unique", "cold", "plain", trial
+                        )
+                        self.assertEqual(row["status"], "pass", row)
+                        self.assertEqual(row["model_calls"], 2)
+                        self.assertEqual(row["total_tokens"], 30)
+                        self.assertEqual(row["cache_read_tokens"], 8 if provider == "codex" else 6)
+                        self.assertEqual(
+                            row["uncached_input_tokens"], 12 if provider == "codex" else 14
+                        )
+                        self.assertEqual(
+                            row["reasoning_tokens"], 2 if provider == "codex" else None
+                        )
+                        self.assertEqual(row["requests"][1]["model"], "m")
+                        self.assertIsNone(row["cost_usd"])
+
+    def test_session_change_and_cli_failure(self):
+        stream = Mock()
+        result = dict(
+            claude(""),
+            type="result",
+            modelUsage={"m": {}},
+            result="[]",
+            is_error=False,
+            num_turns=1,
+        )
+        stream.receive.side_effect = [dict(result, session_id=s) for s in ("first", "different")]
+        decide = cli.claude(stream)
+        self.assertEqual(decide("first", {}, None), "[]")
+        with self.assertRaises(RuntimeError):
+            decide("second", {}, None)
+        with patch.object(bench, "session", side_effect=TimeoutError):
+            row = bench.attempt(self.args("codex"), "rg", "locate", "unique", "cold", "plain", 1)
+        self.assertEqual(row["status"], "infrastructure_error")
+        self.assertEqual(row["model_calls"], 0)
+        self.assertEqual(row["total_tokens"], 0)
+
+    def test_refuse_unexpected_tools_and_preserve_usage(self):
+        stream = Mock()
+        stream.rpc.side_effect = [
+            {},
+            {"account": {"type": "chatgpt"}},
+            {"thread": {"id": "t"}, "model": "m"},
+            {"turn": {"id": "v"}},
+        ]
+        stream.receive.side_effect = [
+            {"method": method, "params": {"threadId": "t", **params}}
+            for method, params in [
+                ("item/started", {"item": {"type": "commandExecution"}}),
+                ("thread/tokenUsage/updated", {"tokenUsage": {"total": {"totalTokens": 21}}}),
+                ("turn/completed", {"turn": {"id": "v", "status": "completed"}}),
+            ]
+        ]
+        record = {}
+        with self.assertRaises(RuntimeError):
+            cli.codex(stream, "m", "/tmp")("task", record, None)
+        self.assertEqual(record["total_tokens"], 21)
+        stream.receive.side_effect = [{"type": "system", "subtype": "init", "tools": ["Read"]}]
+        with self.assertRaises(RuntimeError):
+            cli.claude(stream)("task", {}, None)
+
+    @patch("subprocess.Popen", side_effect=AssertionError)
+    def test_no_implicit_cli_or_public_dataset(self, _popen):
+        with contextlib.redirect_stderr(io.StringIO()):
+            for flags in (
+                ["--transport", "cli"],
+                ["--transport", "cli", "--provider", "claude", "--model", "m"],
+                ["--rename-mode", "native"],
+            ):
+                with self.assertRaises(SystemExit):
+                    bench.parse(flags)
+        with self.assertRaises(ValueError), cli.session("codex", "m"):
+            self.fail()
+        with (
+            bench.project("unused", "rg", "locate", "save", "plain") as tools,
+            self.assertRaises(ValueError),
+        ):
+            bench.public_attempt(
+                tools,
+                self.args("codex"),
+                public_repo="",
+                commit="a" * 40,
+                case_id="find",
+                trial=1,
+                start="cold",
+                task_prompt="test",
+                verifier=bench.verify,
+            )
+
+    def test_public_adapter_and_utf8_accounting(self):
+        with bench.project("unused", "rg", "locate", "save", "plain") as tools:
+            tools.invoke = Mock(return_value="éabc")
+
+            def run(ok):
+                decide = Mock(side_effect=['["read","orders.ts"]', '["done",[]]'])
+                with patch.object(bench, "session", return_value=contextlib.nullcontext(decide)):
+                    row = bench.public_attempt(
+                        tools,
+                        self.args("claude"),
+                        public_repo="example/public",
+                        commit="a" * 40,
+                        case_id="find",
+                        trial=1,
+                        start="cold",
+                        task_prompt="public task",
+                        verifier=lambda root, name, task, answer: ok,
+                    )
+                self.assertEqual(decide.call_args.args[0], "éabc")
+                self.assertEqual(row["tool_outputs"], [{"bytes": 5, "tokens_estimate": 2}])
+                self.assertEqual(row["case_id"], "find")
+                return row
+
+            summary = bench.summarize([run(True), run(False)])
+            spend = summary["per_success_including_failures"]
+            self.assertEqual(spend["tool_output_bytes"], 10)
+            self.assertEqual(spend["tool_output_tokens_estimate"], 4)
+            self.assertEqual(spend["reads"], 2)
+            self.assertIsNone(spend["input_tokens"])
+
+    def test_public_rename_requires_exact_files_and_valid_submission(self):
+        with bench.project("unused", "rg", "rename", "save", "plain") as tools:
+            for answer, exact, expected in [
+                (["a.ts:1"], True, "pass"),
+                (None, True, "wrong"),
+                ([], False, "wrong"),
+                ([], OSError(), "infrastructure_error"),
+            ]:
+                decide = Mock(return_value=json.dumps(["done", answer]))
+                with patch.object(bench, "session", return_value=contextlib.nullcontext(decide)):
+                    row = bench.public_attempt(
+                        tools,
+                        self.args("codex"),
+                        public_repo="example/public",
+                        commit="a" * 40,
+                        case_id="rename",
+                        trial=1,
+                        start="cold",
+                        task_prompt="public rename",
+                        verifier=lambda *_: True,
+                        exact=Mock(side_effect=[exact]),
+                    )
+                self.assertEqual(row["status"], expected)
+                self.assertEqual(row["model_calls"], 1)
+
+    @patch.object(Tools, "run", return_value='{"token":"only-from-preview","result":{}}')
+    def test_native_rename_separate_from_manual(self, run):
+        with bench.project("bin", "astlynx", "rename", "save", "plain") as tools:
+            with self.assertRaises(ValueError):
+                tools.invoke("preview", "orders.ts", 2, 17)
+            tools.rename_mode = "native"
+            for action in (
+                ["apply"],
+                ["edit", "orders.ts", 2, "save", "persistOrder"],
+                ["preview", "../orders.ts", 2, 17],
+            ):
+                with self.assertRaises(ValueError):
+                    tools.invoke(*action)
+            self.assertNotIn("token", tools.invoke("preview", "orders.ts", 2, 17))
+            with self.assertRaises(ValueError):
+                tools.invoke("apply", "user-supplied")
+            tools.invoke("apply")
+            run.assert_called_with(["bin", "apply", str(tools.root), "only-from-preview"])
+            with self.assertRaises(ValueError):
+                tools.invoke("apply")
+
+
 class AccountingTests(unittest.TestCase):
     def test_provider_units_and_caches(self):
         rates = [3, 1, 4, 10]
@@ -197,6 +431,7 @@ class AccountingTests(unittest.TestCase):
 
     def run_stub(self, provider, responses):
         args = bench.parse([])
+        args.live, args.model, args.transport = True, "stub", "api"
         args.provider = provider
         with patch.object(api, "request", side_effect=responses) as send:
             row = bench.attempt(args, "rg", "locate", "unique", "cold", "plain", 1)
@@ -204,6 +439,50 @@ class AccountingTests(unittest.TestCase):
                 messages = send.call_args.args[2]
                 self.assertIn("export function archiveOrder", messages[2]["content"])
             return row
+
+    def test_fenced_actions_and_strict_score(self):
+        for opening in ("", "```json\n", "```\n"):
+            response = opening + '["done",["orders.ts:2"]]\n```'
+            row = self.run_stub("claude", [claude(response)])
+            summary = bench.summarize([row])
+            self.assertEqual(summary["fenced_turns"], 1)
+            self.assertEqual(summary["strict_pass_at_1"], 0)
+            self.assertEqual(summary["pass_at_1"], 1)
+            self.assertEqual(row["model_calls"], 1)
+        for raw in ("[]\n[]", 'prose ["done",[]]', "```json\n[]\n```\n[]\n```"):
+            self.assertEqual(self.run_stub("codex", [codex(raw)])["status"], "invalid_response")
+
+    def test_rename_scores_files_separately_from_submission(self):
+        args = bench.parse([])
+        args.live, args.model, args.transport = True, "stub", "api"
+        args.provider = "claude"
+        actions = [
+            ["edit", path, line, "archiveOrder", "persistOrder"]
+            for path, line in [
+                ("orders.ts", 2),
+                ("checkout.ts", 1),
+                ("checkout.ts", 3),
+                ("retry.ts", 1),
+            ]
+        ]
+        for count, answer, status, strict in [
+            (4, [], "pass", 1),
+            (4, ["orders.ts:2"], "pass", 0),
+            (3, [], "wrong", 0),
+            (4, None, "wrong", 0),
+        ]:
+            responses = [claude(json.dumps(a)) for a in actions[:count] + [["done", answer]]]
+            with patch.object(api, "request", side_effect=responses):
+                row = bench.attempt(args, "rg", "rename", "unique", "cold", "plain", 1)
+            self.assertEqual(row["files_exact"], count == 4)
+            self.assertEqual(row["status"], status)
+            self.assertEqual(row["rename_report_mismatch"], answer != [])
+            self.assertEqual(bench.summarize([row])["strict_pass_at_1"], strict)
+        args.turns = 4
+        with patch.object(api, "request", side_effect=[claude(json.dumps(a)) for a in actions]):
+            row = bench.attempt(args, "rg", "rename", "unique", "cold", "plain", 1)
+        self.assertTrue(row["files_exact"])
+        self.assertEqual(row["status"], "turn_limit")
 
     def test_malformed_provider_data_fails_only_one_attempt(self):
         for payload in [None, [], {"usage": [1]}, {"usage": {"total_tokens": "many"}}]:
@@ -224,6 +503,18 @@ class AccountingTests(unittest.TestCase):
         self.assertEqual(
             bench.summarize([failed, success])["tokens_per_success_including_failures"], 15
         )
+
+    def test_cost_per_verified_success_and_zero_denominator(self):
+        payload = codex('["done",["orders.ts:2"]]')
+        payload["usage"]["cost_usd"] = 0.125
+        success = self.run_stub("codex", [payload])
+        payload["output"][0]["content"][0]["text"] = "invalid"
+        failed = self.run_stub("codex", [payload])
+        self.assertIsNone(bench.summarize([failed])["per_success_including_failures"]["cost_usd"])
+        result = bench.summarize([success, failed])["per_success_including_failures"]
+        self.assertEqual(result["cost_usd"], 0.25)
+        self.assertEqual(result["cache_read_tokens"], 8)
+        self.assertEqual(result["total_tokens"], 30)
 
     def test_failed_attempts_and_missing_usage(self):
         success = self.run_stub(
