@@ -170,8 +170,8 @@ fn call(home: &Path, q: Value) -> Result<Value> {
     }
     Ok(resp["ok"].clone())
 }
-fn mcp_output(home: &Path, q: Value) -> Result<String> {
-    let view = output::View::parse(&q, false)?;
+fn mcp_output(home: &Path, mut q: Value) -> Result<String> {
+    let view = output::View::parse(&mut q, false)?;
     let trace_text = matches!(q["op"].as_str(), Some("path" | "explain")) && q["format"] == "text";
     let route_text = q["op"] == "route" && q["format"] == "text";
     let v = call(home, q)?;
@@ -221,7 +221,7 @@ fn mcp(home: &Path) -> Result<()> {
                         },
                         "file":{"type":"string"},"module":{"type":"string"},"require":{"type":"boolean"},
                         "method":{"type":"string"},"provider":{"type":"string"},"name":{"type":"string"},
-                        "target":{"type":"string"},"to_effect":{"type":"string"},"format":{"type":"string","enum":["json","text"]},"base":{"type":"string"},"changed":{"type":"boolean"},"new_name":{"type":"string"},"token":{"type":"string"},
+                        "target":{"type":"string"},"to_effect":{"type":"string"},"format":{"type":"string","enum":["json","text","agent"],"description":"Agent groups parser items, find and route results by file. Use expand for one rank."},"base":{"type":"string"},"changed":{"type":"boolean"},"new_name":{"type":"string"},"token":{"type":"string"},
                         "line":{"type":"integer"},"column":{"type":"integer"}
                     }}
                 }]});
@@ -313,6 +313,14 @@ fn main() -> Result<()> {
             "--base" => q["base"] = json!(args.next().context("base revision")?),
             "--changed" => q["changed"] = json!(true),
             "--json" => as_json = true,
+            "--format" => {
+                ensure!(q.get("format").is_none(), "expected one --format");
+                ensure!(
+                    args.next().as_deref() == Some("agent"),
+                    "expected --format agent"
+                );
+                q["format"] = json!("agent");
+            }
             "--watch" => q["watch"] = json!(true),
             "--from" => q["file"] = json!(args.next().context("source or importer path")?),
             "--to-effect" => {
@@ -386,7 +394,11 @@ fn main() -> Result<()> {
         "apply" => q["token"] = json!(values.first().context("token")?),
         _ => q["name"] = json!(values.first().cloned().unwrap_or_default()),
     }
-    let view = output::View::parse(&q, !as_json)?;
+    ensure!(
+        !as_json || q.get("format").is_none(),
+        "--json conflicts with --format agent"
+    );
+    let view = output::View::parse(&mut q, !as_json)?;
     let v = call(&dir, q)?;
     if let Some(view) = view {
         println!("{}", view.render(v));
