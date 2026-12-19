@@ -12,6 +12,7 @@ import tempfile
 import time
 from collections import Counter, defaultdict
 from contextlib import contextmanager, nullcontext
+from functools import partial
 from itertools import product
 from pathlib import Path
 
@@ -23,7 +24,8 @@ from benchmark_tools import REGIMES, Tools
 
 # Keep the public driver's low-level parser available as bench.decode_action.
 decode_action = actions.decode_action
-PROTOCOL = 3
+PROTOCOL = 4
+TSCONFIG = '{"include":["*.ts"],"typeAcquisition":{"enable":false}}'
 
 TASKS = {
     "locate": "Return the function declaration.",
@@ -63,6 +65,9 @@ def files_match(root, name, task):
     if task == "rename":
         for path in ("orders.ts", "checkout.ts", "retry.ts"):
             expected[path] = expected[path].replace(name, "persistOrder")
+        expected["tsconfig.json"] = TSCONFIG
+        if {path.name for path in root.iterdir()} != expected.keys():
+            return False
     return all((root / path).read_bytes() == text.encode() for path, text in expected.items())
 
 
@@ -137,7 +142,7 @@ def measure(text):
     return size, (size + 3) // 4
 
 
-def play(tools, args, row, *, task_prompt=None, verifier=verify):
+def play(tools, args, row, *, task_prompt=None, verifier=verify, auto_check=None):
     guidance = actions.NATIVE_FORMAT if tools.rename_mode == "native" else actions.FORMAT
     text = f"{task_prompt}\n{guidance}" if task_prompt else prompt(tools)
     row["prompt_bytes"], row["prompt_tokens_estimate"] = measure(text)
@@ -146,12 +151,12 @@ def play(tools, args, row, *, task_prompt=None, verifier=verify):
     cli = args.transport == "cli"
     row["_stage"] = "session"
     with session(args.provider, args.model, live=args.live) if cli else nullcontext() as decide:
-        status = loop(tools, args, row, text, verifier, decide)
+        status = loop(tools, args, row, text, verifier, decide, auto_check)
         row["_stage"] = "session"
     return status
 
 
-def loop(tools, args, row, text, verifier, decide):
+def loop(tools, args, row, text, verifier, decide, auto_check):
     # Public drivers own their submission protocol and independent verifier.
     native = tools.task == "rename" and tools.rename_mode == "native" and "repo" not in row
     messages = []
@@ -205,6 +210,8 @@ def loop(tools, args, row, text, verifier, decide):
                 return "invalid_action"
             row["_stage"] = "verify"
             row["answer"] = params[0]
+            if row["rename_mode"] == "manual":
+                row["manual_completion"] = "explicit"
             row["rename_report_mismatch"] = tools.task == "rename" and params[0] != []
             answer = params[0]
             correct = valid_answer(answer) and verifier(tools.root, tools.name, tools.task, answer)
@@ -238,6 +245,12 @@ def loop(tools, args, row, text, verifier, decide):
             row["apply_verified"] = True
             # evaluate still requires the independent byte oracle for every pass.
             return "pass"
+        if op == "edit" and auto_check is not None and not tools.first:
+            row["_stage"] = "exact"
+            if auto_check() is True:
+                # No synthetic submission or provider turn. Recheck after session exit.
+                row["manual_completion"] = "auto"
+                return "pass"
     return "turn_limit"
 
 
@@ -252,9 +265,7 @@ def project(binary, regime, task, name, context, row=None):
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         root = Path(tmp).resolve() / "src"
         root.mkdir()
-        (root / "tsconfig.json").write_text(
-            '{"include":["*.ts"],"typeAcquisition":{"enable":false}}'
-        )
+        (root / "tsconfig.json").write_text(TSCONFIG)
         for path, source in sources.items():
             (root / path).write_text(source)
         tools = Tools(root, sources, regime, task, name, context, binary)
@@ -267,6 +278,8 @@ def project(binary, regime, task, name, context, row=None):
                 if row is None:
                     raise
                 row["cleanup_error"] = type(error).__name__
+                if row.get("manual_completion") and row.get("status") == "pass":
+                    row.update(status="infrastructure_error", strict=False, error_stage="cleanup")
 
 
 def preflight(args):
@@ -309,7 +322,18 @@ def attempt(args, regime, task, naming, start, context, trial):
 
 
 def public_attempt(
-    tools, args, *, public_repo, commit, case_id, trial, start, task_prompt, verifier, exact=None
+    tools,
+    args,
+    *,
+    public_repo,
+    commit,
+    case_id,
+    trial,
+    start,
+    task_prompt,
+    verifier,
+    exact=None,
+    allow_auto_complete=False,
 ):
     """Run a caller-selected public case. Caller owns the tool boundary and cleanup."""
     if not (
@@ -334,19 +358,42 @@ def public_attempt(
         task_prompt=task_prompt,
         verifier=verifier,
         exact=exact,
+        allow_auto_complete=allow_auto_complete,
         repo=public_repo,
         commit=commit,
         case_id=case_id,
     )
 
 
-def evaluate(tools, args, trial, start, *, task_prompt=None, verifier=verify, exact=None, **labels):
+def evaluate(
+    tools,
+    args,
+    trial,
+    start,
+    *,
+    task_prompt=None,
+    verifier=verify,
+    exact=None,
+    allow_auto_complete=True,
+    **labels,
+):
     corrections = getattr(args, "action_corrections", 1)
     if corrections not in (0, 1):
         raise ValueError("action_corrections must be zero or one")
+    if exact is None:
+        exact = partial(files_match, tools.root, tools.name, tools.task)
+
+    auto_complete = (
+        tools.task == "rename"
+        and tools.rename_mode == "manual"
+        and allow_auto_complete
+        and getattr(args, "auto_complete", True)
+    )
     row = dict(
         labels,
         protocol=PROTOCOL,
+        auto_complete=auto_complete,
+        manual_completion=None,
         action_corrections=corrections,
         corrections=0,
         action_errors=[],
@@ -380,11 +427,18 @@ def evaluate(tools, args, trial, start, *, task_prompt=None, verifier=verify, ex
             tools.warm()
         row["_stage"] = "prompt"
         begin = time.perf_counter()
-        row["status"] = play(tools, args, row, task_prompt=task_prompt, verifier=verifier)
+        row["status"] = play(
+            tools,
+            args,
+            row,
+            task_prompt=task_prompt,
+            verifier=verifier,
+            auto_check=exact if auto_complete else None,
+        )
     except api.ProviderResponseError as error:
         row.update(status="invalid_response", error_stage=row["_stage"], error=str(error))
     except (ValueError, KeyError, TypeError, IndexError) as error:
-        row["status"] = "invalid_response"
+        row["status"] = "infrastructure_error" if row["_stage"] == "exact" else "invalid_response"
         row.update(error_stage=row["_stage"], error=type(error).__name__)
     except (RuntimeError, OSError, subprocess.SubprocessError, http.client.HTTPException) as error:
         row["status"] = "infrastructure_error"
@@ -392,10 +446,8 @@ def evaluate(tools, args, trial, start, *, task_prompt=None, verifier=verify, ex
     del row["_stage"]
     if tools.task == "rename":
         try:
-            row["files_exact"] = (
-                exact() if exact else files_match(tools.root, tools.name, tools.task)
-            )
-        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            row["files_exact"] = exact()
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             row.update(
                 files_exact=None,
                 status="infrastructure_error",
@@ -406,6 +458,7 @@ def evaluate(tools, args, trial, start, *, task_prompt=None, verifier=verify, ex
             row["status"] = "wrong"
     row["strict"] = (
         row["status"] == "pass"
+        and row["manual_completion"] != "auto"
         and not row["action_errors"]
         and not row["bom_turns"]
         and not row["fenced_turns"]
@@ -461,6 +514,8 @@ def summarize(rows):
         fenced_turns=sum(r["fenced_turns"] for r in rows),
         rename_report_mismatches=sum(r["rename_report_mismatch"] for r in rows),
         exact_renames=sum(r.get("files_exact") is True for r in rows),
+        auto_completions=sum(r.get("manual_completion") == "auto" for r in rows),
+        explicit_completions=sum(r.get("manual_completion") == "explicit" for r in rows),
         all_attempts=all_usage,
         successful_attempts=successful_usage,
         tokens_per_success=(
@@ -481,6 +536,15 @@ def summarize(rows):
     )
 
 
+def add_completion_option(parser):
+    parser.add_argument(
+        "--no-auto-complete",
+        dest="auto_complete",
+        action="store_false",
+        help="require an explicit done action for manual renames (legacy scoring)",
+    )
+
+
 def parse(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--provider", choices=["replay", *api.KEYS], default="replay")
@@ -488,6 +552,7 @@ def parse(argv=None):
     parser.add_argument("--model")
     parser.add_argument("--transport", choices=["api", "cli"], default="api")
     parser.add_argument("--rename-mode", choices=["manual", "native"], default="manual")
+    add_completion_option(parser)
     parser.add_argument(
         "--rates", nargs=4, type=float, metavar=("INPUT", "READ", "WRITE", "OUTPUT")
     )

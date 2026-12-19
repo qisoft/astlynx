@@ -204,22 +204,115 @@ class PublicRename(unittest.TestCase):
         ]
         output = io.StringIO()
         with patch.object(public.bench, "session") as session, redirect_stdout(output):
-            with patch("sys.argv", argv):
+            with patch("sys.argv", [*argv, "--no-auto-complete"]):
                 public.main()
-            self.assertEqual(json.loads(output.getvalue())["cases"], 10)
+            config = json.loads(output.getvalue())
+            self.assertEqual(config["cases"], 10)
+            self.assertFalse(config["auto_complete"])
+            self.assertEqual(config["protocol"], 4)
             cases[-1]["sites"] = []
             manifest.write_text(json.dumps(cases))
             with patch("sys.argv", [*argv, "--live"]), self.assertRaises(ValueError):
                 public.main()
             session.assert_not_called()
 
-    def test_manual_exact_requires_submission_and_keeps_failures(self):
+    def test_manual_stops_on_first_exact_edit_without_another_request(self):
+        with (
+            self.worker() as job,
+            patch.object(public.Rename, "run", return_value="warm"),
+        ):
+            for mode in ("agent", "rg"):
+                edits = list(self.edits())
+                row, inputs = self.attempt(job, mode, [*edits, TimeoutError()])
+                self.assertEqual(row["status"], "pass")
+                self.assertTrue(row["auto_complete"] and row["files_exact"])
+                self.assertEqual(row["manual_completion"], "auto")
+                self.assertFalse(row["model_completed"])
+                self.assertFalse(row["strict"])
+                self.assertNotIn("answer", row)
+                self.assertEqual(inputs[1:], ["edited", "edited"])
+                self.assertEqual(row["calls"], edits)
+                self.assertEqual(row["model_calls"], 3)
+                self.assertEqual(row["total_tokens"], 9)
+                self.assertEqual(row["tool_output_bytes"], 18)
+                summary = public.bench.summarize([row])
+                self.assertEqual(summary["auto_completions"], 1)
+                self.assertEqual(summary["explicit_completions"], 0)
+                self.assertEqual(summary["strict_pass_at_1"], 0)
+
+    def test_partial_extra_and_dirty_snapshots_do_not_stop(self):
+        edits = list(self.edits())
+        extra = ["edit", "src/caller.ts", 3, "archive", "persist"]
+        with (
+            self.worker() as job,
+            patch.object(public.Rename, "run", return_value="warm"),
+        ):
+            for actions in (edits[:-1], [extra, *edits]):
+                row, _ = self.attempt(job, "rg", [*actions, ["done", []]])
+                self.assertEqual(row["status"], "wrong")
+                self.assertFalse(row["files_exact"])
+                self.assertEqual(row["manual_completion"], "explicit")
+            with patch.object(
+                public.Rename,
+                "warm",
+                side_effect=lambda: (job.root / "theme.ts").write_text("extra"),
+            ):
+                row, _ = self.attempt(job, "agent", [*edits, TimeoutError()])
+            self.assertEqual(row["status"], "infrastructure_error")
+            self.assertFalse(row["files_exact"])
+            self.assertIsNone(row["manual_completion"])
+            self.assertIsNone(row["total_tokens"])
+
+    def test_failed_edit_cannot_complete_even_if_it_wrote_exact_bytes(self):
+        invoke = public.Rename.invoke
+
+        def fail_after_write(tools, *action):
+            result = invoke(tools, *action)
+            if tools.overlay == tools.expected:
+                raise OSError()
+            return result
+
+        with (
+            self.worker() as job,
+            patch.object(public.Rename, "run", return_value="warm"),
+            patch.object(public.Rename, "invoke", fail_after_write),
+        ):
+            row, _ = self.attempt(job, "rg", self.edits())
+        self.assertTrue(row["files_exact"])
+        self.assertIsNone(row["manual_completion"])
+        self.assertEqual(row["status"], "infrastructure_error")
+        self.assertEqual(row["error_stage"], "tool")
+        self.assertEqual(row["calls"][-1], ["<failed>"])
+
+    def test_oracle_errors_and_final_recheck_override_early_match(self):
+        with (
+            self.worker() as job,
+            patch.object(public.Rename, "run", return_value="warm"),
+        ):
+            for checks, status in (
+                ([False, False, OSError(), True], "infrastructure_error"),
+                ([False, False, True, False], "wrong"),
+                ([False, False, True, OSError()], "infrastructure_error"),
+            ):
+                with patch.object(public.Rename, "exact", side_effect=checks) as exact:
+                    row, _ = self.attempt(job, "rg", self.edits())
+                self.assertEqual(exact.call_count, 4)
+                self.assertEqual(row["status"], status)
+                self.assertFalse(row["strict"])
+                if status == "infrastructure_error":
+                    self.assertEqual(row["error_stage"], "exact")
+
+    def test_legacy_manual_exact_requires_submission_and_keeps_failures(self):
         with (
             self.worker() as job,
             patch.object(public.Rename, "run", return_value="candidate") as run,
         ):
             actions = [["find", "archive"], *self.edits(), ["read", "src/caller.ts", 2]]
-            ok, inputs = self.attempt(job, "agent", [*actions, ["done", []]])
+            ok, inputs = self.attempt(
+                job, "agent", [*actions, ["done", []]], auto_complete=False
+            )
+            self.assertEqual(ok["manual_completion"], "explicit")
+            self.assertFalse(ok["auto_complete"])
             self.assertIn("2:persist()", inputs[-1])
             self.assertIn("// archive()", inputs[-1])
             self.assertEqual(run.call_args.args[0][-2:], ["--task", "rename"])
@@ -234,12 +327,16 @@ class PublicRename(unittest.TestCase):
                     ["edit", "src/caller.ts", 3, "archive", "persist"],
                     ["done", []],
                 ],
+                auto_complete=False,
             )
             self.assertTrue(bad["model_completed"])
             self.assertFalse(bad["files_exact"])
             self.assertEqual(bad["status"], "wrong")
             last, _ = self.attempt(
-                job, "rg", [*self.edits(), *[["read", "src/orders.ts", 1]] * 9]
+                job,
+                "rg",
+                [*self.edits(), *[["read", "src/orders.ts", 1]] * 9],
+                auto_complete=False,
             )
             self.assertTrue(last["files_exact"])
             self.assertFalse(last["model_completed"])
@@ -347,6 +444,8 @@ class PublicRename(unittest.TestCase):
                 self.assertEqual(row["model_calls"], 2)
                 self.assertEqual(row["total_tokens"], 6)
                 self.assertTrue(row["model_completed"])
+                self.assertFalse(row["auto_complete"])
+                self.assertIsNone(row["manual_completion"])
                 self.assertEqual(row["apply_verified"], bool(verification))
                 self.assertEqual(row["files_exact"], not extra)
                 self.assertEqual(row["status"], status)
@@ -376,5 +475,5 @@ class PublicRename(unittest.TestCase):
                 )
                 self.assertEqual(row["status"], "pass", row)
                 self.assertIn("caller.ts", inputs[1])
-                self.assertTrue(row["strict"])
+                self.assertEqual(row["strict"], mode == "native")
                 job.pristine()
