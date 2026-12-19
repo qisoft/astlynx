@@ -4,8 +4,11 @@ use std::{collections::BTreeMap, io::Write, os::unix::fs::MetadataExt};
 use url::Url;
 
 pub(crate) mod explicit;
+pub(crate) mod hybrid;
 mod residuals;
 mod review;
+pub(crate) mod typescript;
+pub use review::render_rename_review;
 
 struct Document {
     before: String,
@@ -42,7 +45,7 @@ fn offset(s: &str, pos: &Value) -> Result<usize> {
     ensure!(units == col, "invalid offset");
     Ok(s.len())
 }
-fn files(root: &Path, edit: &Value, new: &str) -> Result<Rename> {
+fn documents(edit: &Value) -> Result<BTreeMap<&str, &Value>> {
     let mut documents = BTreeMap::new();
     if let Some(map) = edit["changes"].as_object() {
         for (uri, changes) in map {
@@ -60,9 +63,13 @@ fn files(root: &Path, edit: &Value, new: &str) -> Result<Rename> {
             );
         }
     }
+    Ok(documents)
+}
+
+fn files(root: &Path, edit: &Value, new: &str) -> Result<Rename> {
     let mut result = BTreeMap::new();
     let mut original = None;
-    for (uri, edits) in documents {
+    for (uri, edits) in documents(edit)? {
         let path = Url::parse(uri)?
             .to_file_path()
             .map_err(|_| anyhow!("expected local URI"))?;
@@ -114,19 +121,39 @@ pub fn validate_preview(home: &Path, root: &Path, reply: &Value) -> Result<()> {
         token.len() == 64 && token.bytes().all(|c| c.is_ascii_hexdigit()),
         "invalid token"
     );
-    let bytes = fs::read(home.join(token))?;
+    let hybrid = reply["hybrid"] == true;
+    let path = if hybrid {
+        hybrid::slot(home, root)
+    } else {
+        home.join(token)
+    };
+    let bytes = fs::read(path)?;
     ensure!(token == hash(&bytes), "invalid preview plan");
     let plan: Value = serde_json::from_slice(&bytes)?;
     ensure!(
-        plan["root"] == json!(root)
-            && plan["new"] == reply["summary"]["new_name"]
-            && plan["edit"] == reply["result"],
-        "preview differs from saved plan"
+        plan["root"] == json!(root) && plan.get("hybrid").is_some() == hybrid,
+        "wrong preview root or workflow"
     );
-    let rename = files(root, &plan["edit"], strv(&plan, "new"))?;
+    let (rename, new) = if let Some(edits) = reply.get("edits") {
+        ensure!(
+            hybrid && plan["edits"] == *edits && plan.get("edit").is_none(),
+            "explicit preview differs from saved plan"
+        );
+        let modules = languages::Cache::default().snapshot(home, &[])?;
+        explicit::prepare(root, home, &modules, edits)?
+    } else {
+        ensure!(
+            plan["edit"] == reply["result"] && plan.get("edits").is_none(),
+            "preview differs from saved plan"
+        );
+        let new = strv(&plan, "new");
+        (files(root, &plan["edit"], new)?, new)
+    };
     ensure!(
-        reply["summary"]["old_name"] == rename.original,
-        "wrong original name"
+        reply["summary"]["old_name"] == rename.original
+            && reply["summary"]["new_name"] == new
+            && (!hybrid || plan["hybrid"] == json!([rename.original, new])),
+        "wrong rename target"
     );
     for (file, doc) in &rename.documents {
         ensure!(
@@ -231,14 +258,29 @@ pub(super) fn preview(
     tx: rusqlite::Transaction<'_>,
     home: &Path,
     root: &Path,
-    status: &Value,
+    snapshot: (&Value, Arc<bindings::Paths>),
     request: &Value,
     modules: &[languages::Language],
     answer: &mut Value,
 ) -> Result<()> {
+    let (status, paths) = snapshot;
     let new = strv(request, "new_name");
     let generation = &status["generation"];
     let rename = files(root, &answer["result"], new)?;
+    if let Some(first) = answer
+        .as_object_mut()
+        .and_then(|a| a.remove("initial_typescript_edit"))
+    {
+        let graph = graph::Graph {
+            row_time: Default::default(),
+            modules,
+            paths,
+            c: &tx,
+            root: root.to_str().context("non UTF-8 root")?,
+            config: Value::Null,
+        };
+        typescript::validate(&graph, &rename, &first, new)?;
+    }
     if let Some(name) = request.get("name") {
         let path = root.join(strv(request, "file"));
         let doc = rename
@@ -272,7 +314,7 @@ pub(super) fn preview(
     let plan = json!({"root":root,"generation":generation,"new":new,"edit":answer["result"],"hashes":hashes});
     // The local client validates the full edit against the saved plan before
     // rendering a compact preview. Only the renderer may omit the raw edit.
-    answer["token"] = json!(save_plan(home, &plan)?);
+    answer["token"] = json!(save_plan(home, root, plan, request, &rename.original, new)?);
     Ok(())
 }
 
@@ -310,12 +352,38 @@ fn indexed_hashes<'a>(
     Ok(hashes)
 }
 
-fn save_plan(home: &Path, plan: &Value) -> Result<String> {
-    let bytes = serde_json::to_vec(plan)?;
+fn plan_path(home: &Path, root: &Path, token: &str) -> Result<PathBuf> {
+    let path = home.join(token);
+    Ok(if path.try_exists()? {
+        path
+    } else {
+        hybrid::slot(home, root)
+    })
+}
+
+fn save_plan(
+    home: &Path,
+    root: &Path,
+    mut plan: Value,
+    q: &Value,
+    old: &str,
+    new: &str,
+) -> Result<String> {
+    let mut tmp = tempfile::Builder::new().rand_bytes(24).tempfile_in(home)?;
+    let hybrid = q["hybrid"] == true;
+    if hybrid {
+        // Repeating even an identical preview requires a fresh approval.
+        plan["hybrid"] = json!([old, new]);
+        plan["nonce"] = json!(tmp.path().file_name().unwrap().to_str().unwrap());
+    }
+    let bytes = serde_json::to_vec(&plan)?;
     let token = hash(&bytes);
-    let mut tmp = tempfile::NamedTempFile::new_in(home)?;
     tmp.write_all(&bytes)?;
-    tmp.persist(home.join(&token))?;
+    tmp.persist(if hybrid {
+        hybrid::slot(home, root)
+    } else {
+        home.join(&token)
+    })?;
     Ok(token)
 }
 pub(super) fn apply(
@@ -339,12 +407,20 @@ pub(super) fn apply(
         token.len() == 64 && token.bytes().all(|c| c.is_ascii_hexdigit()),
         "invalid token"
     );
-    let path = home.join(token);
+    let path = plan_path(home, root, token)?;
+    let in_slot = path != home.join(token);
+    let _guard = if in_slot {
+        Some(hybrid::lock(&path)?)
+    } else {
+        None
+    };
     let data = fs::read(&path)?;
     ensure!(hash(&data) == token, "invalid plan");
     let plan: Value = serde_json::from_slice(&data)?;
     ensure!(
-        plan["root"] == json!(root) && &plan["generation"] == generation,
+        plan.get("hybrid").is_some() == in_slot
+            && plan["root"] == json!(root)
+            && &plan["generation"] == generation,
         "stale preview or wrong root"
     );
     let (rename, new) = if let Some(edits) = plan.get("edits") {
@@ -414,6 +490,10 @@ fn verify(root: &Path, rename: &Rename) -> Value {
     json!({"matches_plan":failed.is_empty(),"failed":failed,"basis":"Re-read changed files and compared bytes with the approved edit."})
 }
 
+const SEMANTICS: &str = "Semantic coverage is unknown. Review remaining matches manually.";
+const INDEX_SKIPS: &str = "The index skipped files.";
+const SCAN_LIMITS: &str = "Residual scan truncated or skipped files.";
+
 fn report(
     root: &Path,
     home: &Path,
@@ -425,16 +505,16 @@ fn report(
 ) {
     let applied = answer.get("verification").is_some();
     let residuals = residuals::scan(root, home, modules, rename, applied);
-    let mut warnings = vec!["Semantic coverage is unknown. Review remaining matches manually."];
+    let mut warnings = vec![SEMANTICS];
     if applied && answer["verification"]["matches_plan"] != true {
         warnings.push("Verification failed after writing. Inspect the diff immediately.");
     }
     if status["skipped"] != json!([]) {
         answer["skipped"] = status["skipped"].clone();
-        warnings.push("The index skipped files.");
+        warnings.push(INDEX_SKIPS);
     }
     if residuals["truncated"] == true || residuals["skipped"] != 0 {
-        warnings.push("Residual scan truncated or skipped files.");
+        warnings.push(SCAN_LIMITS);
     }
     let files: Vec<_> = rename
         .documents
@@ -456,8 +536,8 @@ pub fn render(answer: &Value) -> String {
     };
     let mut out = format!(
         "{} → {} · {} edits in {} files",
-        strv(summary, "old_name"),
-        strv(summary, "new_name"),
+        strv(summary, "old_name").escape_debug(),
+        strv(summary, "new_name").escape_debug(),
         summary["edits"],
         files.len()
     );
@@ -468,13 +548,23 @@ pub fn render(answer: &Value) -> String {
             site["path"], site["line"], site["column"]
         );
     }
-    if let Some(review) = answer.get("review") {
+    if let Some(site) = answer.get("position") {
         let _ = write!(
             out,
-            "\nEdit hints {} · unresolved references unknown",
-            review["categories"]
+            "\nPosition {}:{}:{}",
+            site["path"], site["line"], site["column"]
         );
-        let _ = write!(out, "\nCollected residuals {}", review["residual_counts"]);
+    }
+    let checked = answer["review"]["checks"]["saved_plan"] == true;
+    if let Some(review) = answer.get("review") {
+        let _ = write!(out, "\nEdit hints {}", review["categories"]);
+        if !checked {
+            let _ = write!(
+                out,
+                " · unresolved references unknown\nCollected residuals {}",
+                review["residual_counts"]
+            );
+        }
     }
     for file in files {
         let _ = write!(out, "\n  {} · {}", file["path"], file["edits"]);
@@ -494,33 +584,37 @@ pub fn render(answer: &Value) -> String {
             let _ = write!(out, " {}", check["failed"]);
         }
     }
-    let hits = answer["residuals"]["hits"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let _ = write!(
-        out,
-        "\nRemaining candidates shown: {} of {} collected",
-        hits.len().min(10),
-        hits.len()
-    );
-    for hit in hits.iter().take(10) {
+    if checked {
+        out.push_str(&render_rename_review(answer));
+    } else {
+        let hits = answer["residuals"]["hits"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let _ = write!(
             out,
-            "\n  {}:{}:{} {}",
-            hit["path"],
-            hit["line"],
-            hit["column"],
-            strv(hit, "context")
+            "\nRemaining candidates shown: {} of {} collected",
+            hits.len().min(10),
+            hits.len()
         );
-    }
-    for warning in answer["warnings"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-    {
-        let _ = write!(out, "\nWarning: {warning}");
+        for hit in hits.iter().take(10) {
+            let _ = write!(
+                out,
+                "\n  {}:{}:{} {}",
+                hit["path"],
+                hit["line"],
+                hit["column"],
+                strv(hit, "context")
+            );
+        }
+        for warning in answer["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            let _ = write!(out, "\nWarning: {warning}");
+        }
     }
     if let Some(token) = answer["token"].as_str() {
         let _ = write!(

@@ -485,6 +485,23 @@ for line in sys.stdin:
             self.assertFalse(row["strict"])
             self.assertEqual(row["calls"], [["find", "save"], ["read", "a.ts", 7]])
 
+    def test_hybrid_apply_cannot_bypass_the_public_verifier(self):
+        with bench.project("unused", "rg", "rename", "save", "plain") as tools:
+            tools.rename_mode = "hybrid"
+            tools.verified = True
+            tools.invoke = Mock(return_value="verified")
+            verifier = Mock(return_value=False)
+            decide = Mock(return_value='["apply"]')
+            with patch.object(bench, "session", return_value=contextlib.nullcontext(decide)):
+                row = bench.public_attempt(
+                    tools, self.args("codex"), public_repo="example/public", commit="a" * 40,
+                    case_id="rename", trial=1, start="cold", task_prompt="public task",
+                    verifier=verifier, exact=lambda: True,
+                )
+            verifier.assert_called_once_with(tools.root, "save", "rename", ["apply"])
+            self.assertEqual(row["status"], "wrong")
+            self.assertFalse(row["strict"])
+
     def test_public_rename_requires_exact_files_and_valid_submission(self):
         with bench.project("unused", "rg", "rename", "save", "plain") as tools:
             for answer, exact, expected in [

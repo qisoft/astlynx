@@ -339,7 +339,7 @@ fn scoped_symbol_preview_and_cli_apply_verify_live_contents() {
         "old → updated",
         "extra.ts",
         "1:13 1:19",
-        "unresolved references unknown",
+        "Unresolved references unknown",
         "Warning",
         "comment",
         "Only after approval",
@@ -573,6 +573,11 @@ fn malformed_symbol_previews_never_expose_approval_tokens() {
     assert!(f.cmd().arg("stop").output().unwrap().status.success());
     let token = plan["token"].as_str().unwrap();
     let mut replies = vec![json!({}), json!({"token":token})];
+    for flag in ["truncated", "incomplete"] {
+        let mut bad = plan.clone();
+        bad[flag] = json!(true);
+        replies.push(bad);
+    }
     for (field, invalid) in [
         ("/outcome", json!("verified")),
         ("/definition", json!({})),
@@ -816,6 +821,12 @@ fn agent_preview_and_apply_keep_all_sites_and_verification() {
         "{positional}"
     );
     assert!(positional.contains(token));
+    assert!(positional.contains("definition unchecked"));
+    assert!(!positional.contains("definition included"));
+    assert_eq!(
+        preview["review"]["checks"]["definition_in_edits"],
+        Value::Null
+    );
     let args = ["old", "updated", "--preview"];
     let text = agent_text(f.rename(&args));
     let json = agent_text(f.rename(&[&args[..], &["--json"]].concat()));
@@ -836,6 +847,19 @@ fn agent_preview_and_apply_keep_all_sites_and_verification() {
     );
     assert_eq!(agent.trim_end(), mcp.as_str().unwrap());
     assert!(agent.contains("definition \"a.ts\":1:13"));
+    for report in [&agent, &text] {
+        assert!(
+            report.contains(
+                "Checked saved plan · file hashes=2 · edit positions=3 · definition included"
+            ),
+            "{report}"
+        );
+        assert!(
+            report.contains("? edited \"a.ts\" 1:27 comment 2:1 other 2:6 string"),
+            "{report}"
+        );
+        assert!(report.contains("approval"));
+    }
     assert!(agent.trim_end().ends_with(token));
     assert_eq!(fs::read_to_string(f.root.join("a.ts")).unwrap(), SOURCE);
     let applied = agent_text(f.rename(&["--apply", token, "--format", "agent"]));
@@ -857,6 +881,7 @@ fn agent_preview_and_apply_keep_all_sites_and_verification() {
         }
     }
     assert!(applied.contains("matches_plan=true"));
+    assert!(!applied.contains("Checked saved plan"));
     assert!(!applied.contains(token));
     assert_eq!(
         fs::read_to_string(f.root.join("extra.ts")).unwrap(),
@@ -871,6 +896,7 @@ fn agent_keeps_scan_limits_separate_from_edits() {
     fs::write(f.root.join("long.md"), "old ".repeat(110)).unwrap();
     fs::write(f.root.join("bad.txt"), [0xff]).unwrap();
     let preview = f.preview();
+    assert_eq!(preview["residuals"]["incomplete_edited_files"], json!([]));
     let token = preview["token"].as_str().unwrap();
     let request = json!({"op":"rename","file":"a.ts","line":1,"column":13,"new_name":"updated","format":"agent"});
     let agent = f.mcp(request, false);
@@ -880,6 +906,9 @@ fn agent_keeps_scan_limits_separate_from_edits() {
         "truncated (\"hits\")",
         "skipped=1",
         "Residual scan truncated",
+        "Edited files · residual scan complete",
+        "3 in edited files · 97 elsewhere",
+        "94 more elsewhere (see JSON)",
         "1:13 1:19",
         token,
     ] {
@@ -892,6 +921,119 @@ fn agent_keeps_scan_limits_separate_from_edits() {
         fs::read_to_string(f.root.join("a.ts")).unwrap(),
         SOURCE.replacen("old", "updated", 2)
     );
+}
+
+#[test]
+fn preview_distinguishes_local_parse_and_scan_gaps_from_repository_skips() {
+    let f = Fixture::new();
+    fs::write(f.root.join("extra.ts"), "old();\nconst = ;").unwrap();
+    fs::write(f.root.join("caller.secret.ts"), "old(); // old").unwrap();
+    fs::write(f.root.join("invalid.ts"), [0xff]).unwrap();
+    fs::write(f.root.join("other.ts"), "obj['old']").unwrap();
+    let mut request = json!({"op":"rename","name":"old","new_name":"updated"});
+    let report = f.mcp(request.clone(), false);
+    assert_eq!(
+        report["review"]["checks"],
+        json!({"saved_plan":true,"file_hashes":3,
+        "edit_positions":4,"definition_in_edits":true})
+    );
+    assert_eq!(report["review"]["parser"]["items"][0]["path"], "extra.ts");
+    assert_eq!(
+        report["residuals"]["incomplete_edited_files"],
+        json!(["caller.secret.ts"])
+    );
+    assert_eq!(report["skipped"], json!(["invalid.ts"]));
+    for format in ["agent", "text"] {
+        request["format"] = json!(format);
+        let output = f.mcp(request.clone(), false);
+        let output = output.as_str().unwrap();
+        for expected in [
+            "Repository parser diagnostics=1 · 1 in edited files",
+            "! \"extra.ts\":2:",
+            "(byte column) syntax error",
+            "residual scan incomplete for [\"caller.secret.ts\"]",
+            "Repository index skipped=1 · none in edited files",
+            "? other \"other.ts\" 1:6 dynamic_access",
+            "Semantic coverage is unknown",
+        ] {
+            assert!(output.contains(expected), "{output}");
+        }
+        assert!(output.ends_with(report["token"].as_str().unwrap()));
+    }
+}
+
+#[test]
+fn hit_limit_inside_an_edited_file_also_marks_unvisited_files() {
+    let f = Fixture::new();
+    fs::write(
+        f.root.join("a.ts"),
+        format!("{SOURCE}// {}", "old ".repeat(110)),
+    )
+    .unwrap();
+    fs::write(f.root.join("extra.ts"), "old();").unwrap();
+    let preview = f.preview();
+    assert_eq!(preview["residuals"]["limit"], "hits");
+    assert_eq!(
+        preview["residuals"]["incomplete_edited_files"],
+        json!(["a.ts", "extra.ts"])
+    );
+    let agent = agent_text(f.rename(&["old", "updated", "--preview", "--format", "agent"]));
+    assert!(agent.contains("residual scan incomplete for [\"a.ts\",\"extra.ts\"]"));
+    assert!(agent.contains("100 in edited files · 0 elsewhere"));
+    assert!(agent.contains("\"extra.ts\" 1:1"));
+    assert_eq!(agent.matches("? edited \"a.ts\"").count(), 1);
+}
+
+#[test]
+fn truncated_parser_page_cannot_clear_edited_files_or_truncate_edits() {
+    let f = Fixture::new();
+    let nested = format!("{}target(){}", "(".repeat(260), ")".repeat(260));
+    for n in 0..17 {
+        fs::write(f.root.join(format!("0-{n}.ts")), &nested).unwrap();
+    }
+    fs::write(f.root.join("extra.ts"), format!("old(); {nested}")).unwrap();
+    let report = f.preview();
+    assert_eq!(report["review"]["parser"]["coverage_truncated"], true);
+    assert_eq!(report["outcome"], "approval_required");
+    let agent = agent_text(f.rename(&["old", "updated", "--preview", "--format", "agent"]));
+    assert!(
+        agent.contains("Repository parser extraction gaps=16 · 0 in edited files shown"),
+        "{agent}"
+    );
+    assert!(agent.contains("further overlap unknown"));
+    assert!(agent.contains("\"extra.ts\" 1:1"));
+    assert!(agent
+        .trim_end()
+        .ends_with(report["token"].as_str().unwrap()));
+}
+
+#[test]
+fn older_daemon_cannot_supply_checks_or_imply_local_coverage() {
+    let f = Fixture::new();
+    let mut plan = f.preview();
+    assert!(f.cmd().arg("stop").output().unwrap().status.success());
+    plan["review"].as_object_mut().unwrap().remove("parser");
+    plan["residuals"]
+        .as_object_mut()
+        .unwrap()
+        .remove("incomplete_edited_files");
+    plan["review"]["checks"] =
+        json!({"saved_plan":true,"file_hashes":999,"definition_in_edits":true});
+    let responder = stale_daemon(&f, vec![plan]);
+    let agent = agent_text(f.rename(&["a.ts", "1", "13", "updated", "--format", "agent"]));
+    assert!(
+        agent.contains("parser status unknown") && agent.contains("residual scan coverage unknown")
+    );
+    assert!(agent.contains("file hashes=1 · edit positions=2 · definition unchecked"));
+    let report = f.mcp(
+        json!({"op":"rename","file":"a.ts","line":1,"column":13,"new_name":"updated"}),
+        false,
+    );
+    assert_eq!(
+        report["review"]["checks"]["definition_in_edits"],
+        Value::Null
+    );
+    responder.join().unwrap();
 }
 
 #[test]
@@ -1117,4 +1259,408 @@ fn warm_provider_oom_reports_limits_and_retires_the_worker() {
     );
     assert!(!reason.contains("private"));
     assert_eq!(f.mcp(refs("a.ts"), false)["lsp_reused"], false);
+}
+
+fn reexport_fixture() -> Fixture {
+    let f = Fixture::new();
+    fs::write(f.root.join("a.ts"), "export const old = 1;").unwrap();
+    fs::write(f.root.join("b.ts"), "export {old} from './a';").unwrap();
+    fs::write(f.root.join("c.ts"), "import {old} from './b'; old();").unwrap();
+    let server = SERVER
+        .replace(
+            "dep = pathlib.Path",
+            r#"prefs = msg['params']['initializationOptions']['preferences']
+        assert prefs['quotePreference'] == 'single'
+        follow = prefs.get('providePrefixAndSuffixTextForRename') is False
+        dep = pathlib.Path"#,
+        )
+        .replace(
+            "== {'line':0, 'character':12}",
+            "== {'line':0, 'character':13}",
+        )
+        .replace(
+            "    else:\n        result = None",
+            r#"        def uri(name): return pathlib.Path(name).resolve().as_uri()
+        new = msg['params']['newName']
+        changes = {uri('a.ts'):[edit(13)], uri('b.ts'):[edit(8)]}
+        if follow:
+            if new == 'exhausted':
+                sys.stderr.write('JavaScript heap out of memory')
+                sys.exit(1)
+            consumer = pathlib.Path('c.ts').read_text()
+            changes[uri('c.ts')] = [edit(consumer.index('old')), edit(consumer.rindex('old'))]
+            if new == 'incomplete': changes[uri('c.ts')].pop()
+            if new == 'missing': del changes[uri('b.ts')]
+            if new == 'complex': changes[uri('b.ts')][0]['newText'] += ' as old'
+            if new == 'outside': changes[uri('../other.ts')] = [edit(0)]
+        else:
+            changes[uri('b.ts')][0]['newText'] += ' as old'
+        result = {'changes': changes}
+    else:
+        result = None"#,
+        );
+    fs::write(
+        f.home.join("providers.json"),
+        json!([{
+            "language":"typescript", "tsserver": true, "command":"python3", "args":["-c",server],
+            "options":{"preferences":{"quotePreference":"single"}}
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    f
+}
+
+#[test]
+fn typescript_reexport_approval_covers_downstream_files() {
+    let f = reexport_fixture();
+    let plan = success(f.rename(&["old", "updated", "--preview", "--from", "a.ts", "--json"]));
+    assert_eq!(plan["summary"]["edits"], 4);
+    assert_eq!(plan["outcome"], "approval_required");
+    assert!(plan.get("initial_typescript_edit").is_none());
+    let consumer = f.root.join("c.ts");
+    assert_eq!(
+        fs::read_to_string(&consumer).unwrap(),
+        "import {old} from './b'; old();"
+    );
+    fs::write(&consumer, "import {old} from './b'; old(); // changed").unwrap();
+    let stale = f.apply(plan["token"].as_str().unwrap());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("stale preview"));
+    let fresh = f.mcp(
+        json!({"op":"rename","file":"a.ts","line":1,"column":14,"new_name":"updated"}),
+        false,
+    );
+    assert_eq!(fresh["review"]["locations"]["c.ts"], json!(["1:9", "1:26"]));
+    let applied = f.mcp(json!({"op":"apply","token":fresh["token"]}), false);
+    assert_eq!(applied["verification"]["matches_plan"], true);
+    assert_eq!(
+        fs::read_to_string(&consumer).unwrap(),
+        "import {updated} from './b'; updated(); // changed"
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("b.ts")).unwrap(),
+        "export {updated} from './a';"
+    );
+}
+
+#[test]
+fn typescript_reexport_retry_rejects_unsafe_or_inconsistent_edits() {
+    let f = reexport_fixture();
+    let reject = |new: &str, expected: &str| {
+        let out = f.rename(&["old", new, "--preview", "--from", "a.ts", "--json"]);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && error.contains(expected),
+            "{new}: {error}"
+        );
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("token"));
+    };
+    let failed = success(f.rename(&["old", "exhausted", "--preview", "--from", "a.ts", "--json"]));
+    assert_eq!(failed["outcome"], "unavailable");
+    assert!(failed["unavailable"][0]
+        .as_str()
+        .unwrap()
+        .contains("out of memory"));
+    assert!(failed.get("token").is_none());
+    reject("missing", "omitted a document");
+    reject("incomplete", "omitted an import use");
+    reject("complex", "non-identifier edit refused");
+    reject("outside", "unsafe edit path");
+    reject("class", "reserved TypeScript name");
+    fs::write(f.root.join("b.ts"), "export {old as stable} from './a';").unwrap();
+    reject("updated", "expected an unaliased TypeScript export");
+    fs::write(
+        f.root.join("b.ts"),
+        "export {old} from './a'; export const updated = 1;",
+    )
+    .unwrap();
+    reject("updated", "collision");
+    fs::write(f.root.join("other.ts"), "export const updated = 2;").unwrap();
+    fs::write(
+        f.root.join("b.ts"),
+        "export {old} from './a'; export * from './other';",
+    )
+    .unwrap();
+    reject("updated", "star export collision");
+    fs::write(f.root.join("b.ts"), "export {old} from './a';").unwrap();
+    fs::write(
+        f.root.join("bridge.ts"),
+        "export * from './b'; export const updated = 2;",
+    )
+    .unwrap();
+    for (consumer, reason) in [
+        (
+            "import {old} from './bridge'; old();",
+            "unproven TypeScript re-export chain",
+        ),
+        (
+            "import * as api from './b'; console.log(api.old, api.old, api.old);",
+            "omitted a namespace use",
+        ),
+        (
+            "import {old} from './b'; old(); const updated = 2;",
+            "collision",
+        ),
+        (
+            "import {old} from './b'; old(); function f(updated: number) {}",
+            "collision",
+        ),
+        (
+            "import {old} from './b'; older();",
+            "complete TypeScript identifiers",
+        ),
+        (
+            "import {old} from './b'; const data = {old};",
+            "shorthand edit refused",
+        ),
+        (
+            "import {old} from './b'; const f = (old: number) => old;",
+            "unproven TypeScript retry edit",
+        ),
+        ("import * as old from './b'; old.old();", "namespace alias"),
+        ("import {old as old} from './b';", "explicit import alias"),
+        ("export {old as old} from './b';", "explicit export alias"),
+    ] {
+        fs::write(f.root.join("c.ts"), consumer).unwrap();
+        reject("updated", reason);
+    }
+    assert_eq!(
+        fs::read_to_string(f.root.join("a.ts")).unwrap(),
+        "export const old = 1;"
+    );
+}
+
+#[test]
+fn typescript_reexport_qualified_type_uses() {
+    let f = reexport_fixture();
+    fs::write(f.root.join("a.ts"), "export type  old = number;").unwrap();
+    fs::write(
+        f.root.join("c.ts"),
+        "import type * as api from './b'; type T = api.old | api.old;",
+    )
+    .unwrap();
+    let plan = success(f.rename(&["old", "updated", "--preview", "--from", "a.ts", "--json"]));
+    assert_eq!(plan["summary"]["edits"], 4);
+    assert_eq!(plan["outcome"], "approval_required");
+}
+
+#[test]
+fn hybrid_review_replaces_only_the_latest_plan_across_cli_and_mcp() {
+    let f = Fixture::new();
+    let preview = || {
+        success(f.rename(&[
+            "old",
+            "updated",
+            "--preview",
+            "--from",
+            "a.ts",
+            "--provider",
+            "python3",
+            "--hybrid",
+            "--json",
+        ]))
+    };
+    let edits = json!({"op":"edit","hybrid":true,"edits":[
+        {"file":"a.ts","line":1,"column":13,"old":"old","new":"updated"},
+        {"file":"a.ts","line":1,"column":19,"old":"old","new":"updated"},
+        {"file":"a.ts","line":2,"column":1,"old":"old","new":"updated"}
+    ]});
+    f.mcp(edits.clone(), true);
+    let native = preview();
+    assert_eq!(native["summary"]["edits"], 2);
+    let evidence = f.mcp(
+        json!({"op":"references","name":"old","cross_check":true,"limit":10}),
+        false,
+    );
+    assert!(evidence["cross_check"]["text_hits"].as_u64().unwrap() >= 5);
+    let batch = f.mcp(edits.clone(), false);
+    assert_eq!(batch["summary"]["edits"], 3);
+    assert!(!f.apply(native["token"].as_str().unwrap()).status.success());
+    let latest = f.mcp(edits.clone(), false);
+    assert_ne!(batch["token"], latest["token"]);
+    f.mcp(json!({"op":"apply","token":batch["token"]}), true);
+    let mut invalid = edits.clone();
+    invalid["edits"][0]["column"] = json!(14);
+    f.mcp(invalid, true);
+    f.mcp(json!({"op":"apply","token":latest["token"]}), true);
+    let mut different = edits.clone();
+    for site in different["edits"].as_array_mut().unwrap() {
+        site["new"] = json!("different");
+    }
+    f.mcp(different, true);
+    let refused = preview();
+    f.mcp(json!({"op":"decline","hybrid":true}), false);
+    assert!(!f.apply(refused["token"].as_str().unwrap()).status.success());
+    assert_eq!(fs::read_to_string(f.root.join("a.ts")).unwrap(), SOURCE);
+    let plan = f.mcp(edits, false);
+    let token = plan["token"].as_str().unwrap();
+    assert_eq!(success(f.apply(token))["outcome"], "verified");
+    assert!(!f.apply(token).status.success());
+    assert_eq!(
+        fs::read_to_string(f.root.join("a.ts")).unwrap(),
+        "\"😀\"; const updated = updated; // old\r\nupdated('old');\r\n"
+    );
+}
+
+#[test]
+fn hybrid_keeps_ordinary_plans_independent_and_recovers_after_lookup_failure() {
+    let f = Fixture::new();
+    let ordinary = f.preview();
+    let plan = f.mcp(
+        json!({"op":"rename","name":"old","new_name":"updated","hybrid":true}),
+        false,
+    );
+    assert_ne!(ordinary["token"], plan["token"]);
+    assert!(!f
+        .rename(&[
+            "old",
+            "updated",
+            "--from",
+            "missing.ts",
+            "--preview",
+            "--hybrid"
+        ])
+        .status
+        .success());
+    assert!(!f.apply(plan["token"].as_str().unwrap()).status.success());
+    let batch = success(
+        f.cmd()
+            .arg("edit")
+            .arg(&f.root)
+            .args([
+                r#"[{"file":"a.ts","line":1,"column":13,"old":"old","new":"updated"}]"#,
+                "--preview",
+                "--hybrid",
+                "--json",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(batch["outcome"], "approval_required");
+    assert!(f
+        .cmd()
+        .arg("decline")
+        .arg(&f.root)
+        .arg("--hybrid")
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(!f.apply(batch["token"].as_str().unwrap()).status.success());
+    assert!(f
+        .apply(ordinary["token"].as_str().unwrap())
+        .status
+        .success());
+}
+
+#[test]
+fn hybrid_invalid_symbol_request_revokes_the_previous_approval() {
+    let f = Fixture::new();
+    let plan = f.mcp(
+        json!({"op":"rename","name":"old","new_name":"updated","hybrid":true}),
+        false,
+    );
+    f.mcp(json!({"op":"rename","file":"a.ts","line":1,"column":13,"new_name":"updated","hybrid":true}),true);
+    assert!(!f.apply(plan["token"].as_str().unwrap()).status.success());
+    assert_eq!(fs::read_to_string(f.root.join("a.ts")).unwrap(), SOURCE);
+}
+
+#[test]
+fn hybrid_batch_rejects_a_mismatched_daemon_token_and_display() {
+    let f = Fixture::new();
+    f.mcp(
+        json!({"op":"rename","name":"old","new_name":"updated","hybrid":true}),
+        false,
+    );
+    let request = |column| {
+        json!({"op":"edit","hybrid":true,"edits":[
+            {"file":"a.ts","line":1,"column":column,"old":"old","new":"updated"}
+        ]})
+    };
+    let mut other = f.mcp(request(19), false);
+    let plan = f.mcp(request(13), false);
+    other["token"] = plan["token"].clone();
+    let mut wrong_location = plan.clone();
+    wrong_location["review"]["locations"]["a.ts"][0] = json!("1:19");
+    assert!(f.cmd().arg("stop").output().unwrap().status.success());
+    let responder = stale_daemon(&f, vec![other, wrong_location, plan.clone()]);
+    for (i, column) in [19, 13, 13].into_iter().enumerate() {
+        if i == 2 {
+            fs::write(f.root.join("a.ts"), format!("{SOURCE}// changed")).unwrap();
+        }
+        let q = request(column);
+        let response = f
+            .cmd()
+            .arg("edit")
+            .arg(&f.root)
+            .arg(q["edits"].to_string())
+            .args(["--hybrid", "--preview", "--json"])
+            .output()
+            .unwrap();
+        assert!(!response.status.success());
+        let token = plan["token"].as_str().unwrap();
+        assert!(!String::from_utf8_lossy(&response.stderr).contains(token));
+        assert!(!String::from_utf8_lossy(&response.stdout).contains(token));
+        assert!(!f.mcp(q, true).as_str().unwrap().contains(token));
+    }
+    responder.join().unwrap();
+}
+
+#[test]
+fn rejected_hybrid_options_still_invalidate_approval() {
+    let f = Fixture::new();
+    let edits = json!([{"file":"a.ts","line":1,"column":13,"old":"old","new":"updated"}]);
+    for option in ["--watch", "--reuse-lsp"] {
+        let plan = f.mcp(
+            json!({"op":"rename","name":"old","new_name":"updated","hybrid":true}),
+            false,
+        );
+        let rejected = f
+            .cmd()
+            .arg("edit")
+            .arg(&f.root)
+            .arg(edits.to_string())
+            .args(["--hybrid", "--preview", option])
+            .output()
+            .unwrap();
+        assert!(!rejected.status.success());
+        assert!(
+            !f.apply(plan["token"].as_str().unwrap()).status.success(),
+            "{option}"
+        );
+    }
+    assert_eq!(fs::read_to_string(f.root.join("a.ts")).unwrap(), SOURCE);
+}
+
+#[test]
+fn hybrid_reexport_preview_tracks_the_verified_downstream_plan() {
+    let f = reexport_fixture();
+    let plan = success(f.rename(&[
+        "old",
+        "updated",
+        "--preview",
+        "--from",
+        "a.ts",
+        "--hybrid",
+        "--json",
+    ]));
+    assert_eq!(plan["review"]["checks"]["file_hashes"], 3);
+    assert_eq!(plan["review"]["checks"]["edit_positions"], 4);
+    assert!(plan["review"]["parser"].is_object());
+    assert_eq!(plan["review"]["locations"]["c.ts"], json!(["1:9", "1:26"]));
+    f.mcp(json!({"op":"decline","hybrid":true}), false);
+    assert!(!f.apply(plan["token"].as_str().unwrap()).status.success());
+    let fresh = f.mcp(
+        json!({"op":"rename","name":"old","new_name":"updated","file":"a.ts","hybrid":true}),
+        false,
+    );
+    assert_ne!(plan["token"], fresh["token"]);
+    assert_eq!(
+        success(f.apply(fresh["token"].as_str().unwrap()))["outcome"],
+        "verified"
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("c.ts")).unwrap(),
+        "import {updated} from './b'; updated();"
+    );
 }

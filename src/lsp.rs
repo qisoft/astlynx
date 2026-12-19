@@ -276,16 +276,40 @@ pub fn run(
             errors.push(format!("{} missing", p.command));
             continue;
         };
-        let document = pool::Document {
+        let document = |provider| pool::Document {
             root,
             memory: *memory,
             path: &path,
             lang: document_id,
-            provider: p,
+            provider,
             cmd: &cmd,
             wait_ms: initial_wait(module),
         };
-        match ledger.lsp.query(&mut slot, document, q) {
+        match ledger.lsp.query(&mut slot, document(p), q) {
+            Ok(first)
+                if q["op"] == "rename"
+                    && lang == "typescript"
+                    && p.tsserver
+                    && rename::typescript::needs_retry(&first["result"], strv(q, "new_name"))? =>
+            {
+                // Initialization preferences are part of the pool fingerprint.
+                // Keep the new session isolated from ordinary rename requests.
+                let mut retry = p.clone();
+                let prefs = &mut retry.options["preferences"];
+                ensure!(
+                    prefs.is_null() || prefs.is_object(),
+                    "invalid TypeScript preferences"
+                );
+                prefs["providePrefixAndSuffixTextForRename"] = json!(false);
+                match ledger.lsp.query(&mut slot, document(&retry), q) {
+                    Ok(mut answer) => {
+                        // Preview validates both edits against the same snapshot.
+                        answer["initial_typescript_edit"] = first["result"].clone();
+                        return Ok(answer);
+                    }
+                    Err(e) => errors.push(format!("{}: {e:#}", p.command)),
+                }
+            }
             Ok(v) => return Ok(v),
             Err(e) => errors.push(format!("{}: {e:#}", p.command)),
         }

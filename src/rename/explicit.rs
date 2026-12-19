@@ -182,11 +182,10 @@ pub(crate) fn preview(
     modules: &[languages::Language],
 ) -> Result<Value> {
     ensure!(
-        q.as_object()
-            .unwrap()
-            .keys()
-            .all(|k| matches!(k.as_str(), "op" | "root" | "edits" | "format" | "preview"))
-            && q.get("preview").is_none_or(|v| v == true)
+        q.as_object().unwrap().keys().all(|k| matches!(
+            k.as_str(),
+            "op" | "root" | "edits" | "format" | "preview" | "hybrid"
+        )) && q.get("preview").is_none_or(|v| v == true)
             && q.get("format").is_none_or(|v| v == "json" || v == "text"),
         "edit only previews explicit sites; use apply with the reviewed token"
     );
@@ -198,6 +197,10 @@ pub(crate) fn preview(
     report(root, home, modules, status, &rename, new, &mut answer);
     answer["review"] = review::describe(root, modules, &rename, &answer);
     let plan = json!({"root":root,"generation":status["generation"],"edits":edits,"hashes":hashes});
-    answer["token"] = json!(save_plan(home, &plan)?);
+    if q["hybrid"] == true {
+        answer["hybrid"] = json!(true);
+        answer["outcome"] = json!("approval_required");
+    }
+    answer["token"] = json!(save_plan(home, root, plan, q, &rename.original, new)?);
     Ok(answer)
 }

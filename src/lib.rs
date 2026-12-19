@@ -23,7 +23,7 @@ pub mod parser;
 mod path;
 mod rename;
 pub use rename::explicit::MAX_EDITS;
-pub use rename::{render as render_rename, validate_preview};
+pub use rename::{render as render_rename, render_rename_review, validate_preview};
 pub mod route;
 mod scan;
 mod watch;
@@ -63,16 +63,6 @@ impl Ledger {
         }
     }
     pub fn query(&self, q: &Value) -> Result<Value> {
-        handles::validate(q)?;
-        if let Some(reuse) = q.get("reuse_lsp") {
-            ensure!(reuse.is_boolean(), "reuse_lsp must be boolean");
-            ensure!(
-                reuse == false
-                    || matches!(strv(q, "op"), "lsp" | "rename")
-                    || q["verify_lsp"] == true,
-                "reuse_lsp requires lsp, rename preview or verify_lsp"
-            );
-        }
         let exclusive = matches!(
             strv(q, "op"),
             "compact" | "clean" | "edit" | "apply" | "rename" | "index" | "verify"
@@ -93,6 +83,41 @@ impl Ledger {
     }
     fn execute(&self, q: &Value, exclusive: bool) -> Result<Value> {
         let op = strv(q, "op");
+        let root = Path::new(strv(q, "root"));
+        ensure!(
+            root.is_absolute() && root.is_dir(),
+            "absolute project directory required"
+        );
+        let root = root.canonicalize()?;
+        let _hybrid = if q.get("hybrid").is_some() || op == "decline" {
+            ensure!(q["hybrid"] == true, "expected hybrid=true");
+            if op == "decline" {
+                ensure!(
+                    q.as_object()
+                        .unwrap()
+                        .keys()
+                        .all(|k| matches!(k.as_str(), "op" | "root" | "hybrid")),
+                    "decline accepts only a hybrid root"
+                );
+            }
+            let guard = rename::hybrid::begin(&self.home, &root, q)?;
+            if op == "decline" {
+                return Ok(json!({"hybrid":true,"outcome":"declined"}));
+            }
+            Some(guard)
+        } else {
+            None
+        };
+        handles::validate(q)?;
+        if let Some(reuse) = q.get("reuse_lsp") {
+            ensure!(reuse.is_boolean(), "reuse_lsp must be boolean");
+            ensure!(
+                reuse == false
+                    || matches!(strv(q, "op"), "lsp" | "rename")
+                    || q["verify_lsp"] == true,
+                "reuse_lsp requires lsp, rename preview or verify_lsp"
+            );
+        }
         ensure!(
             op == "edit" || q.get("edits").is_none(),
             "edits require op edit"
@@ -114,12 +139,6 @@ impl Ledger {
             !watched || op == "batch" || batch::READS.contains(&op),
             "watch requires a parser read"
         );
-        let root = Path::new(strv(q, "root"));
-        ensure!(
-            root.is_absolute() && root.is_dir(),
-            "absolute project directory required"
-        );
-        let root = root.canonicalize()?;
         let r = root.to_str().context("invalid path")?;
         let changed = matches!(op, "diff" | "review") || q["changed"] == true;
         ensure!(
@@ -241,6 +260,9 @@ impl Ledger {
                     config: Value::Null,
                 };
                 let request = rename::resolve(&graph, q)?;
+                // Keep parser limits separate from the complete LSP edit list.
+                // Preview checks that this indexed generation still holds.
+                let parser = graph.query(&json!({"op":"diagnostics"}), 16)?;
                 tx.commit()?;
                 let mut v = lsp::run(
                     self,
@@ -252,12 +274,25 @@ impl Ledger {
                 if v.get("result").is_some() {
                     let tx =
                         c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                    let (fresh, _) = index::refresh(self, &tx, &root, &modules, "verify", false)?;
+                    let (fresh, paths) =
+                        index::refresh(self, &tx, &root, &modules, "verify", false)?;
                     ensure!(
                         fresh["generation"] == status["generation"],
                         "workspace changed during preview"
                     );
-                    rename::preview(tx, &self.home, &root, &status, &request, &modules, &mut v)?;
+                    rename::preview(
+                        tx,
+                        &self.home,
+                        &root,
+                        (&status, paths),
+                        &request,
+                        &modules,
+                        &mut v,
+                    )?;
+                    v["review"]["parser"] = parser;
+                }
+                if q["hybrid"] == true {
+                    v["hybrid"] = json!(true);
                 }
                 return Ok(v);
             }
