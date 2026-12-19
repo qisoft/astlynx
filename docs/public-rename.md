@@ -18,7 +18,7 @@ The declaration and both calls match the preview.
 ACTION: apply
 ```
 
-A reply containing only `["apply"]` also works. With prose, explicit approval requires `ACTION: apply` or `ACTION: ["apply"]` on its own line. A sentence mentioning that command, a quoted example or two commands cannot approve a plan. The harness counts extracted commands in `extracted_turns` and excludes those attempts from strict successes. The turn limits, verification and correction budgets still apply. Compare protocol 5 runs separately from earlier results.
+A reply containing only `["apply"]` also works. With prose, explicit approval requires `ACTION: apply` or `ACTION: ["apply"]`. The marker may also appear alone on the line above its command. A sentence mentioning that command, a quoted example or two commands cannot approve a plan. The harness counts extracted commands in `extracted_turns` and excludes those attempts from strict successes. The turn limits, verification and correction budgets still apply. Compare protocol 5 runs separately from earlier results.
 
 ## Manual completion
 

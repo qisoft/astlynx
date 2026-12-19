@@ -116,7 +116,7 @@ def decode_turn(raw, *, cli):
                 raise
             before.pop()
             after.pop(0)
-        if any(AMBIGUOUS.search(line) for line in before + after):
+        if any(line.lower() in SHORT_COMMANDS or AMBIGUOUS.search(line) for line in before + after):
             raise
         if marked and command in SHORT_COMMANDS:
             return [command], fenced, True
