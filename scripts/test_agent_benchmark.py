@@ -154,6 +154,9 @@ class ProtocolTests(unittest.TestCase):
                     for start in ("cold", "warm"):
                         row = bench.attempt(args, regime, task, naming, start, "plain", 1)
                         self.assertEqual(row["status"], "pass")
+                        if task == "rename":
+                            expected = "auto" if regime in ("rg", "astlynx") else "explicit"
+                            self.assertEqual(row["manual_completion"], expected, regime)
                         self.assertEqual(row["reads"], 1)
                         self.assertEqual(row["tool_calls"], len(row["calls"]))
                         self.assertIsNone(row["total_tokens"])
@@ -874,6 +877,22 @@ class AccountingTests(unittest.TestCase):
             row = bench.attempt(args, "rg", "rename", "unique", "cold", "plain", 1)
         self.assertTrue(row["files_exact"])
         self.assertEqual(row["status"], "turn_limit")
+
+    @patch.object(Tools, "run", return_value="candidate")
+    def test_failed_final_recheck_preserves_auto_stop_and_usage(self, _run):
+        args = bench.parse(["--turns", "4"])
+        args.live, args.model, args.transport, args.provider = True, "stub", "api", "claude"
+        for error in [KeyError(), IndexError(), TypeError()]:
+            with bench.project("unused", "rg", "rename", "save", "plain") as tools:
+                edits = [claude(json.dumps(a)) for a in bench.replay(tools) if a[0] == "edit"]
+                with patch.object(api, "request", side_effect=edits):
+                    exact = Mock(side_effect=[False, False, False, True, error])
+                    row = bench.evaluate(tools, args, 1, "cold", exact=exact)
+                self.assertEqual(row["manual_completion"], "auto")
+                self.assertEqual(row["status"], "infrastructure_error")
+                self.assertIsNone(row["files_exact"])
+                self.assertEqual(row["total_tokens"], 80)
+                self.assertFalse(row["strict"])
 
     def test_auto_completion_on_last_turn_counts_only_observed_decisions(self):
         args = bench.parse(["--turns", "5"])

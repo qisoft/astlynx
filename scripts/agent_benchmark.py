@@ -386,6 +386,7 @@ def evaluate(
     auto_complete = (
         tools.task == "rename"
         and tools.rename_mode == "manual"
+        and tools.regime in ("rg", "astlynx")
         and allow_auto_complete
         and getattr(args, "auto_complete", True)
     )
@@ -447,7 +448,10 @@ def evaluate(
     if tools.task == "rename":
         try:
             row["files_exact"] = exact()
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        except (
+            OSError, RuntimeError, ValueError, KeyError, TypeError, IndexError,
+            subprocess.SubprocessError, http.client.HTTPException,
+        ) as error:
             row.update(
                 files_exact=None,
                 status="infrastructure_error",
