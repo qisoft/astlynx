@@ -61,6 +61,8 @@ I'll check the declaration first.
 ACTION: ["read","orders.ts"]
 ```
 
+For operations without arguments, the CLI also accepts `ACTION: evidence`, `ACTION: decline` and `ACTION: apply` on separate turns. When including prose with approval, use the explicit marker (`ACTION: apply` or `ACTION: ["apply"]`). An isolated `["apply"]` still works. A standalone array mentioned as part of a discussion cannot grant write approval without the marker.
+
 The harness parses the entire command line and applies the same argument and tool checks. Keep square brackets, braces, example labels and extra command markers out of the explanation. Inline mentions, quoted commands, broken wrappers and multiple or nested actions cannot authorize a tool call. Lists of sites inside a valid command remain valid. The harness never combines provider messages or infers approval from prose.
 
 Attempt and summary rows count commands extracted from surrounding text or an `ACTION:` prefix in `extracted_turns`. A successful extraction costs no correction and loses strict credit. A fenced command with prose increments both counters. A fence alone only increments `fenced_turns`. Usage and history estimates include the full reply.

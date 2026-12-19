@@ -83,7 +83,7 @@ def prompt(tools, *, cli=False):
     if tools.rename_mode == "native":
         return f"""Rename the exported order storage function {tools.name} in orders.ts and its uses
 to persistOrder. Preserve aliases, comments, strings, the theme function and all other bytes.
-{actions.CLI_FORMAT if cli else "Reply with exactly one JSON array per turn, no prose or fences."}
+{actions.guidance("native", True) if cli else "Reply with exactly one JSON array per turn, no prose or fences."}
 Start with ["preview","{tools.name}","orders.ts"]. No search or coordinates needed.
 Review all sites, residuals and warnings. Only if approved, send ["apply"].
 Apply verifies the approved edits and ends the attempt. No manual edits or done action.

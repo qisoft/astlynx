@@ -403,8 +403,8 @@ class PublicRename(unittest.TestCase):
             for mode in ("native", "hybrid"):
                 actions = [PREVIEW]
                 if mode == "hybrid":
-                    actions.append('Checking the calls.\nACTION: ["evidence"]')
-                actions.append('The sites match.\n["apply"]\nAliases are preserved.')
+                    actions.append('Checking the calls.\nACTION: evidence')
+                actions.append('The sites match.\nACTION: apply\nAliases are preserved.')
                 with (
                     patch.object(public.Rename, "run", side_effect=run),
                     patch.object(public.Rename, "evidence", return_value="cross-check"),
@@ -432,36 +432,43 @@ class PublicRename(unittest.TestCase):
             self.worker() as job,
             patch.object(public.Rename, "run", return_value=json.dumps(PLAN)) as run,
         ):
-            for raw in (
-                "I approve the plan.",
-                'I would use ["apply"] here.',
-                '> ["apply"]',
-                '`["apply"]`',
-                '"\n["apply"]\n"',
-                '"This is only a quotation.\n["apply"]\nEnd of quotation."',
-                'ACTION: decline\n["apply"]',
-                'Example:\n```json\n["apply"]\n```',
-                '["apply"]\n["apply"]',
-                'ACTION: ["decline"]\n["apply"]',
-                '["apply"]\nI could also use ["decline"].',
-                '["decline"\n["apply"]',
-                '["apply"]\n]',
-                '["apply"]\n["decline",]',
-                'Review complete.\n["apply"] trailing text',
-                'Review complete.\n[["apply"]]',
-                'Review complete.\n[\n["apply"]\n]',
-                '{"action":\n["apply"]\n}',
-                '```json\n["apply"]\nUnclosed fence.',
-                'ACTION: ["apply"] ["decline"]',
-            ):
-                with self.subTest(raw=raw):
-                    row, _ = self.attempt(job, "hybrid", [PREVIEW, raw])
-                    self.assertEqual(row["calls"], [PREVIEW])
-                    self.assertFalse(row["model_completed"] or row["apply_verified"])
-                    self.assertEqual(row["extracted_turns"], 0)
-                    self.assertEqual(row["corrections"], 0)
-                    self.assertEqual(len(row["action_errors"]), 1)
-                    self.assertEqual(row["total_tokens"], 6)
+            for mode in ("native", "hybrid"):
+                for raw in (
+                    "I approve the plan.",
+                    'Do not run the following command:\n["apply"]',
+                    'I refuse to run the following command:\n```json\n["apply"]\n```',
+                    'The manual says “\nACTION: ["apply"]\n” but I decline.',
+                    'Action: decline\nACTION: apply',
+                    'ACTION: apply\n["decline"]',
+                    'ACTION: apply and finish',
+                    'I would use ["apply"] here.',
+                    '> ["apply"]',
+                    '`["apply"]`',
+                    '"\n["apply"]\n"',
+                    '"This is only a quotation.\n["apply"]\nEnd of quotation."',
+                    'ACTION: decline\n["apply"]',
+                    'Example:\n```json\n["apply"]\n```',
+                    '["apply"]\n["apply"]',
+                    'ACTION: ["decline"]\n["apply"]',
+                    '["apply"]\nI could also use ["decline"].',
+                    '["decline"\n["apply"]',
+                    '["apply"]\n]',
+                    '["apply"]\n["decline",]',
+                    'Review complete.\n["apply"] trailing text',
+                    'Review complete.\n[["apply"]]',
+                    'Review complete.\n[\n["apply"]\n]',
+                    '{"action":\n["apply"]\n}',
+                    '```json\n["apply"]\nUnclosed fence.',
+                    'ACTION: ["apply"] ["decline"]',
+                ):
+                    with self.subTest(mode=mode, raw=raw):
+                        row, _ = self.attempt(job, mode, [PREVIEW, raw])
+                        self.assertEqual(row["calls"], [PREVIEW])
+                        self.assertFalse(row["model_completed"] or row["apply_verified"])
+                        self.assertEqual(row["extracted_turns"], 0)
+                        self.assertEqual(row["corrections"], 0)
+                        self.assertEqual(len(row["action_errors"]), 1)
+                        self.assertEqual(row["total_tokens"], 6)
             self.assertFalse(any("--apply" in c.args[0] for c in run.call_args_list))
 
     def test_no_blind_approval(self):
@@ -742,7 +749,7 @@ class PublicRename(unittest.TestCase):
         with self.worker() as job:
             for actions in (
                 [PREVIEW, ["evidence"], ["apply"]],
-                [PREVIEW, ["evidence"], 'All sites match.\n```\n["apply"]\n```'],
+                [PREVIEW, ["evidence"], 'All sites match.\n```\nACTION: ["apply"]\n```'],
                 [
                     PREVIEW,
                     ["decline"],

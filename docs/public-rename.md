@@ -15,10 +15,10 @@ All four modes use [protocol 5](agent-benchmark.md#protocol-5). The CLI may surr
 
 ```text
 The declaration and both calls match the preview.
-ACTION: ["apply"]
+ACTION: apply
 ```
 
-The bare line `["apply"]` also works. A sentence mentioning that command, a quoted example or two commands cannot approve a plan. The harness counts extracted commands in `extracted_turns` and excludes those attempts from strict successes. The turn limits, verification and correction budgets still apply. Compare protocol 5 runs separately from earlier results.
+A reply containing only `["apply"]` also works. With prose, explicit approval requires `ACTION: apply` or `ACTION: ["apply"]` on its own line. A sentence mentioning that command, a quoted example or two commands cannot approve a plan. The harness counts extracted commands in `extracted_turns` and excludes those attempts from strict successes. The turn limits, verification and correction budgets still apply. Compare protocol 5 runs separately from earlier results.
 
 ## Manual completion
 

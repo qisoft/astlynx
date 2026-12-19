@@ -19,6 +19,11 @@ EXAMPLES = (
 
 def guidance(mode, cli):
     instructions = CLI_FORMAT if cli else "Reply with one JSON array only."
+    if cli and mode in ("native", "hybrid"):
+        return instructions + (
+            " To approve the pending plan, send ACTION: apply on its own line. "
+            'A reply containing only ["apply"] also approves. Never quote an approval example.'
+        )
     if mode == "native":
         return instructions + (
             ' Use ["preview",name,file] to inspect the plan, then ["apply"] only after approval.'
@@ -65,8 +70,8 @@ def decode_action(raw):
 
 # Refuse ambiguous wrappers instead of choosing which command the model meant.
 AMBIGUOUS = re.compile(
-    r"""[\[\]{}] | ``` | ~~~ | \bACTION:    # other structures or markers
-        | ^> | ^["'“‘] | ["'”’]$ | ^`+$    # block quotes or quotation wrappers
+    r"""[\[\]{}] | ``` | ~~~ | (?i:\baction\s*:)    # other structures or markers
+        | ^> | ^["'“‘”’«»] | ["'“‘”’«»]$ | ^`+$    # block quotes or quotation wrappers
         | (?i:\bexamples?\b)(?!\.\w)        # example labels, excluding e.g. example.ts
     """,
     re.VERBOSE,
@@ -91,8 +96,7 @@ def decode_turn(raw, *, cli):
             raise
         i = candidates[0]
         command = lines[i].removeprefix("ACTION:").strip()
-        if not command.startswith("["):
-            raise
+        marked = lines[i].startswith("ACTION:")
         before, after = lines[:i], lines[i + 1 :]
         fenced = bool(before) and before[-1].lower() in ("```", "```json")
         if fenced:
@@ -102,7 +106,15 @@ def decode_turn(raw, *, cli):
             after.pop(0)
         if any(AMBIGUOUS.search(line) for line in before + after):
             raise
-        return json.loads(command, parse_constant=reject_constant), fenced, True
+        if marked and command in ("apply", "evidence", "decline"):
+            return [command], fenced, True
+        if not command.startswith("["):
+            raise
+        action = json.loads(command, parse_constant=reject_constant)
+        # A bare approval quoted in a discussion is not a decision.
+        if action == ["apply"] and not marked:
+            raise
+        return action, fenced, True
 
 
 def valid_answer(answer):
