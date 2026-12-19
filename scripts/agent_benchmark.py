@@ -139,6 +139,8 @@ def measure(text):
 
 def play(tools, args, row, *, task_prompt=None, verifier=verify):
     guidance = actions.NATIVE_FORMAT if tools.rename_mode == "native" else actions.FORMAT
+    if tools.rename_mode == "hybrid":
+        guidance = 'Reply with one JSON array only. Only ["apply"] approves the latest preview.'
     text = f"{task_prompt}\n{guidance}" if task_prompt else prompt(tools)
     row["prompt_bytes"], row["prompt_tokens_estimate"] = measure(text)
     if args.provider != "replay" and (not args.live or not args.model):
@@ -222,6 +224,11 @@ def loop(tools, args, row, text, verifier, decide):
         row["tool_outputs"].append({"bytes": size, "tokens_estimate": estimate})
         row["tool_output_bytes"] += size
         row["tool_output_tokens_estimate"] += estimate
+        if "repo" in row and tools.rename_mode == "hybrid" and op == "apply":
+            # Approval is a submission. The independent final byte check still runs.
+            row["_stage"] = "verify"
+            accepted = tools.verified and verifier(tools.root, tools.name, tools.task, action)
+            return "pass" if accepted else "wrong"
         if native and op == "apply":
             report = json.loads(result)
             check = report.get("verification") if isinstance(report, dict) else None

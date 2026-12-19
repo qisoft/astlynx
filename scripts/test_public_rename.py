@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from contextlib import nullcontext, redirect_stdout
@@ -30,6 +31,30 @@ PLAN = {
     "definition": {"path": CASE["origin"]},
     "result": {"changes": {"orders.ts": [{}]}},
     "review": {"locations": {"src/orders.ts": ["1:17"]}},
+}
+SITES = [
+    "sites",
+    [[CASE["origin"], 1, 17], ["src/caller.ts", 1, 9], ["src/caller.ts", 2, 1]],
+]
+BATCH = {
+    "token": "b" * 64,
+    "hybrid": True,
+    "outcome": "approval_required",
+    "edits": [
+        {"file": f, "line": i, "column": j, "old": "archive", "new": "persist"}
+        for f, i, j in SITES[1]
+    ],
+    "summary": {
+        **PLAN["summary"],
+        "edits": 3,
+        "files": [
+            {"path": "src/caller.ts", "edits": 2},
+            {"path": CASE["origin"], "edits": 1},
+        ],
+    },
+    "review": {
+        "locations": {CASE["origin"]: ["1:17"], "src/caller.ts": ["1:9", "2:1"]}
+    },
 }
 VERIFIED = {
     "verification": {"matches_plan": True, "failed": []},
@@ -121,6 +146,10 @@ class PublicRename(unittest.TestCase):
         self.assertEqual(jobs, list(public.schedule(cases, 2, None)))
         self.assertEqual(len({(c["name"], m, p, t) for c, m, p, t in jobs}), 120)
         self.assertTrue(all(job[-1] == 1 for job in jobs[:60]))
+        self.assertNotIn("hybrid", {job[1] for job in jobs})
+        paired = list(public.schedule(cases, 1, "codex", ("native", "hybrid")))
+        self.assertEqual(len(paired), 20)
+        self.assertEqual({job[1] for job in paired}, {"native", "hybrid"})
 
     def test_input_guards_and_live_opt_in(self):
         with self.assertRaises(ValueError):
@@ -207,6 +236,13 @@ class PublicRename(unittest.TestCase):
             with patch("sys.argv", argv):
                 public.main()
             self.assertEqual(json.loads(output.getvalue())["cases"], 10)
+            output = io.StringIO()
+            with (
+                patch("sys.argv", [*argv, "--mode", "hybrid"]),
+                redirect_stdout(output),
+            ):
+                public.main()
+            self.assertEqual(json.loads(output.getvalue())["turns"], {"hybrid": 12})
             cases[-1]["sites"] = []
             manifest.write_text(json.dumps(cases))
             with patch("sys.argv", [*argv, "--live"]), self.assertRaises(ValueError):
@@ -287,6 +323,28 @@ class PublicRename(unittest.TestCase):
                     row, _ = self.attempt(job, "native", [PREVIEW])
                     self.assertEqual(row["status"], "workflow_failure")
 
+    def test_advisory_scope_in_both_preview_formats(self):
+        with self.worker() as job:
+            for mode in ("native", "hybrid"):
+                tools = public.Rename(job, CASE, mode, "agent")
+                plan = tools.scoped_plan(
+                    '? other "theme.ts" 3:2 other\n? other "src/caller.ts" 1:3 comment\n'
+                    'Repository index skipped=1 · none in edited files · ["theme.ts"]'
+                )
+                self.assertNotIn("theme.ts", plan)
+                self.assertIn("src/caller.ts", plan)
+                self.assertIn("skipped=1", plan)
+                rows = [{"path": "theme.ts"}, {"path": "src/caller.ts"}]
+                report = {
+                    "review": {"parser": {"items": rows, "partial_extraction": rows}},
+                    "skipped": ["theme.ts"],
+                    "residuals": {"hits": rows},
+                }
+                tools.filter_advisory(report)
+                self.assertNotIn("theme.ts", json.dumps(report))
+                self.assertEqual(report["review"]["parser"]["items"], rows[1:])
+                self.assertEqual(report["skipped_count"], 1)
+
     def test_scoped_search_and_native_plan(self):
         with self.worker() as job:
             manual = public.Rename(job, CASE, "agent", "agent")
@@ -355,6 +413,191 @@ class PublicRename(unittest.TestCase):
                     (job.root / CASE["origin"]).read_bytes(),
                     (self.source / CASE["origin"]).read_bytes(),
                 )
+
+    def test_hybrid_requires_latest_complete_preview_and_separate_approval(self):
+        with self.worker() as job:
+
+            def cli(args, *, stdin=None):
+                if args[1] == "definitions":
+                    return '{"items":[]}'
+                if args[1] == "edit":
+                    self.assertIn("--hybrid", args)
+                    self.assertEqual(json.loads(stdin), BATCH["edits"])
+                    return json.dumps(BATCH)
+                if "--preview" in args:
+                    self.assertIn("--hybrid", args)
+                    return json.dumps(PLAN)
+                if args[1] == "decline":
+                    return '{"outcome":"declined"}'
+                self.assertEqual(args[-3:], ["--apply", BATCH["token"], "--json"])
+                for path, data in public.oracle(CASE, job).items():
+                    (job.root / path).write_bytes(data)
+                return json.dumps(VERIFIED)
+
+            with patch.object(public.Rename, "run", side_effect=cli) as run:
+                for steps in (
+                    [["apply"]],
+                    [SITES],
+                    [["evidence"]],
+                    [PREVIEW, ["apply", "forged"]],
+                    [PREVIEW, ["decline"], ["apply"]],
+                    [PREVIEW, ["sites", [["theme.ts", 1, 14]]]],
+                    [PREVIEW, ["edit", CASE["origin"], 1, "archive", "persist"]],
+                    [PREVIEW, ["read", "theme.ts", 1]],
+                    [PREVIEW, ["done", []]],
+                    [PREVIEW, SITES, ["done", []]],
+                ):
+                    row, _ = self.attempt(job, "hybrid", steps)
+                    self.assertFalse(row["model_completed"] or row["apply_verified"])
+                    self.assertNotEqual(row["status"], "pass")
+                self.assertFalse(
+                    any("--apply" in c.args[0] for c in run.call_args_list)
+                )
+                row, inputs = self.attempt(job, "hybrid", [PREVIEW, SITES, ["apply"]])
+                self.assertEqual(row["status"], "pass", row)
+                self.assertEqual(row["rename_mode"], "hybrid")
+                self.assertTrue(
+                    row["strict"] and row["files_exact"] and row["apply_verified"]
+                )
+                self.assertNotIn(BATCH["token"], "".join(inputs))
+                self.assertIn('"edits":[', inputs[-1])
+                self.assertEqual(row["model_calls"], 3)
+                self.assertEqual(row["total_tokens"], 9)
+                self.assertEqual(
+                    row["tool_outputs"][-1]["bytes"], len(json.dumps(VERIFIED))
+                )
+                job.pristine()
+
+    def test_hybrid_requires_both_verification_and_exact_bytes(self):
+        with self.worker() as job:
+            for report, status in [({}, "workflow_failure"), (VERIFIED, "wrong")]:
+                with patch.object(
+                    public.Rename,
+                    "run",
+                    side_effect=[
+                        "warm",
+                        json.dumps(PLAN),
+                        json.dumps(BATCH),
+                        json.dumps(report),
+                    ],
+                ):
+                    row, _ = self.attempt(job, "hybrid", [PREVIEW, SITES, ["apply"]])
+                self.assertEqual(row["status"], status)
+                self.assertTrue(row["model_completed"])
+                self.assertEqual(row["apply_verified"], bool(report))
+                self.assertFalse(row["files_exact"])
+                self.assertEqual(
+                    row["tool_outputs"][-1]["bytes"], len(json.dumps(report))
+                )
+
+    def test_hybrid_rejected_batch_cannot_fall_back_to_old_token(self):
+        with self.worker() as job:
+            for bad in [
+                dict(BATCH, token=None),
+                dict(BATCH, edits=[]),
+                dict(BATCH, review={}),
+                dict(BATCH, warnings="x" * public.CAP),
+                public.WorkflowFailure("preview_rejected"),
+            ]:
+                with patch.object(
+                    public.Rename,
+                    "run",
+                    side_effect=[
+                        "warm",
+                        json.dumps(PLAN),
+                        bad if isinstance(bad, Exception) else json.dumps(bad),
+                    ],
+                ) as run:
+                    row, inputs = self.attempt(
+                        job, "hybrid", [PREVIEW, SITES, ["apply"]]
+                    )
+                    self.assertIn("No approvable explicit", inputs[-1])
+                    self.assertFalse(row["model_completed"])
+                    self.assertEqual(run.call_count, 3)
+            with patch.object(
+                public.Rename, "run", return_value='{"outcome":"unavailable"}'
+            ):
+                row, _ = self.attempt(
+                    job, "hybrid", [PREVIEW] + [["read", CASE["origin"], 1]] * 11
+                )
+            self.assertEqual(row["status"], "turn_limit")
+            self.assertEqual(row["model_calls"], 12)
+            self.assertFalse(row["model_completed"])
+
+    def test_hybrid_scopes_cross_check_and_converts_byte_columns(self):
+        with self.worker() as job:
+            tools = public.Rename(job, CASE, "hybrid", "json")
+            path = "src/caller.ts"
+            (job.root / path).write_text("/*😀*/archive()")
+            hidden = {"path": "theme.ts", "line": 1, "column": 14}
+            refs = {
+                "items": [
+                    hidden,
+                    {"path": path, "line": 1, "column": 9, "text_match": "exact"},
+                ],
+                "possible_misses": [hidden],
+                "cross_check": {"warnings": ["graph_truncated"]},
+            }
+            with patch.object(
+                tools,
+                "run",
+                side_effect=[
+                    public.WorkflowFailure("preview_rejected"),
+                    json.dumps(refs),
+                    '{"items":[]}',
+                ],
+            ) as run:
+                self.assertIn("No approvable native", tools.invoke(*PREVIEW))
+                result = tools.invoke("evidence")
+                self.assertIn("--cross-check", run.call_args_list[1].args[0])
+                self.assertNotIn("theme.ts", result)
+                self.assertEqual(json.loads(result)["candidates"][0]["column"], 7)
+                self.assertIn("graph_truncated", result)
+                with self.assertRaises(ValueError):
+                    tools.invoke("apply")
+
+    @unittest.skipUnless(
+        os.environ.get("TEST_BIN"), "set TEST_BIN for real offline CLI/LSP"
+    )
+    def test_real_hybrid_recovery_and_native_approval(self):
+        with self.worker() as job:
+            for actions in (
+                [PREVIEW, ["evidence"], ["apply"]],
+                [
+                    PREVIEW,
+                    ["decline"],
+                    ["evidence"],
+                    ["read", "src/caller.ts", 2],
+                    ["sites", [*SITES[1], ["src/caller.ts", 3, 4]]],
+                    SITES,
+                    ["apply"],
+                ],
+            ):
+                row, inputs = self.attempt(
+                    job,
+                    "hybrid",
+                    actions,
+                    preview_format=os.getenv("TEST_FORMAT", "json"),
+                )
+                self.assertEqual(row["status"], "pass", row)
+                self.assertTrue(row["strict"])
+                self.assertEqual(row["model_calls"], len(actions))
+                self.assertIn("cross_check", "".join(inputs))
+                self.assertNotIn("theme.ts", "".join(inputs))
+                if len(actions) > 3:
+                    self.assertIn("No approvable explicit", inputs[-2])
+                job.pristine()
+        # Disable provider discovery in a fresh private daemon. The real
+        # explicit edit path must still work without semantic coverage.
+        with self.worker() as job:
+            (job.root.parent / "git").symlink_to(shutil.which("git"))
+            job.env["PATH"] = str(job.root.parent)
+            row, inputs = self.attempt(
+                job, "hybrid", [PREVIEW, ["evidence"], SITES, ["apply"]]
+            )
+            self.assertIn("No approvable native", inputs[1])
+            self.assertEqual(row["status"], "pass", row)
+            job.pristine()
 
     @unittest.skipUnless(
         os.environ.get("TEST_BIN"), "set TEST_BIN for real offline CLI/LSP"

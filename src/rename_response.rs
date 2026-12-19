@@ -9,6 +9,24 @@ pub(super) fn checked(home: &Path, q: &Value, mut response: Value) -> Result<Val
     ensure!(reply.get("error").is_none(), "contradictory daemon result");
     // The daemon canonicalizes MCP roots, including /tmp on macOS.
     let root = Path::new(q["root"].as_str().context("missing root")?).canonicalize()?;
+    if q["op"] == "edit" {
+        ensure!(
+            q["hybrid"] == true
+                && reply["hybrid"] == true
+                && reply["outcome"] == "approval_required"
+                && reply["edits"] == q["edits"]
+                && reply.get("result").is_none()
+                && reply.get("changed").is_none()
+                && reply.get("verification").is_none()
+                && reply.get("unavailable").is_none()
+                && reply.get("truncated").is_none_or(|v| v == false)
+                && reply.get("incomplete").is_none_or(|v| v == false)
+                && valid_report(&root, reply, false)
+                && astlynx::validate_preview(home, &root, reply).is_ok(),
+            "Hybrid edit preview does not match the saved plan. Preview again."
+        );
+        return Ok(reply.take());
+    }
     if q["op"] == "apply" {
         let verification = &reply["verification"];
         ensure!(
@@ -46,6 +64,8 @@ pub(super) fn checked(home: &Path, q: &Value, mut response: Value) -> Result<Val
                 && reply.get("unavailable").is_none()
                 && reply["summary"]["new_name"] == q["new_name"]
                 && reply.get("result").is_some()
+                && reply.get("edits").is_none()
+                && reply.get("hybrid") == q.get("hybrid")
                 && astlynx::validate_preview(home, &root, reply).is_ok()
                 && valid_report(&root, reply, false)
                 && confirms_definition(&root, q, reply),
