@@ -277,6 +277,10 @@ class Rename(Tools):
         elif mode == "agent":
             self.allowed = ("find", *AST)
 
+    @property
+    def can_clarify_approval(self):
+        return self.mode == "hybrid" and bool(self.preview_token) and not self.approved
+
     def prompt(self):
         common = f"""Rename the exported TypeScript function {self.name} defined in {self.origin} to {self.new}.
 Update declarations, imports and uses in .ts files under {" or ".join(self.scope)}, including tests.
@@ -930,6 +934,7 @@ def main():
                 dict(
                     type="config",
                     protocol=bench.PROTOCOL,
+                    hybrid_approval_clarifications=1 if "hybrid" in modes else 0,
                     repo=PROJECTS[args.repo],
                     commit=args.commit,
                     manifest_sha256=hashlib.sha256(data).hexdigest(),
