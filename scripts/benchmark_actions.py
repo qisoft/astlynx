@@ -69,6 +69,7 @@ def decode_action(raw):
 
 
 # Refuse ambiguous wrappers instead of choosing which command the model meant.
+SHORT_COMMANDS = ("apply", "evidence", "decline")
 AMBIGUOUS = re.compile(
     r"""[\[\]{}] | ``` | ~~~ | (?i:\baction\s*:)    # other structures or markers
         | ^> | ^["'“‘”’«»] | ["'“‘”’«»]$ | ^`+$    # block quotes or quotation wrappers
@@ -90,7 +91,18 @@ def decode_turn(raw, *, cli):
         # Account for every bracket, including fragments of malformed commands.
         # Never search inside a line, outer array, object or quoted example.
         text = raw.strip().removeprefix("\ufeff")
-        lines = [line.strip() for line in text.split("\n") if line.strip()]
+        lines = []
+        for line in map(str.strip, text.split("\n")):
+            if not line:
+                continue
+            # Some CLIs put the marker alone above its payload. Keep every
+            # other marker and bracket visible to the ambiguity checks.
+            if lines and lines[-1] == "ACTION:" and (
+                line.startswith("[") or line in SHORT_COMMANDS
+            ):
+                lines[-1] += " " + line
+            else:
+                lines.append(line)
         candidates = [i for i, line in enumerate(lines) if line.startswith(("[", "ACTION:"))]
         if len(candidates) != 1:
             raise
@@ -106,7 +118,7 @@ def decode_turn(raw, *, cli):
             after.pop(0)
         if any(AMBIGUOUS.search(line) for line in before + after):
             raise
-        if marked and command in ("apply", "evidence", "decline"):
+        if marked and command in SHORT_COMMANDS:
             return [command], fenced, True
         if not command.startswith("["):
             raise

@@ -387,26 +387,28 @@ class PublicRename(unittest.TestCase):
             self.assertIsNone(missing["total_tokens"])
             self.assertEqual(missing["requests"][0]["total_tokens"], 3)
 
+    def verified_runner(self, job):
+        def run(args):
+            if "--preview" in args:
+                return json.dumps(PLAN)
+            if "--apply" in args:
+                self.assertEqual(args[-3:], ["--apply", TOKEN, "--json"])
+                for path, data in public.oracle(CASE, job).items():
+                    (job.root / path).write_bytes(data)
+                return json.dumps(VERIFIED)
+            return "warm"
+
+        return run
+
     def test_cli_command_after_review_preserves_approval_and_scoring(self):
         with self.worker() as job:
-
-            def run(args):
-                if "--preview" in args:
-                    return json.dumps(PLAN)
-                if "--apply" in args:
-                    self.assertEqual(args[-3:], ["--apply", TOKEN, "--json"])
-                    for path, data in public.oracle(CASE, job).items():
-                        (job.root / path).write_bytes(data)
-                    return json.dumps(VERIFIED)
-                return "warm"
-
             for mode in ("native", "hybrid"):
                 actions = [PREVIEW]
                 if mode == "hybrid":
                     actions.append('Checking the calls.\nACTION: evidence')
                 actions.append('The sites match.\nACTION: apply\nAliases are preserved.')
                 with (
-                    patch.object(public.Rename, "run", side_effect=run),
+                    patch.object(public.Rename, "run", side_effect=self.verified_runner(job)),
                     patch.object(public.Rename, "evidence", return_value="cross-check"),
                 ):
                     row, inputs = self.attempt(job, mode, actions)
@@ -427,6 +429,25 @@ class PublicRename(unittest.TestCase):
                 self.assertEqual(summary["corrections"], 0)
                 job.pristine()
 
+    def test_cli_marker_above_its_action(self):
+        with self.worker() as job:
+            actions = [
+                "ACTION:\n" + json.dumps(PREVIEW),
+                "Checking.\r\nACTION:\r\n  evidence",
+                'Sites match.\n```json\nACTION:\n["apply"]\n```',
+            ]
+            with (
+                patch.object(public.Rename, "run", side_effect=self.verified_runner(job)),
+                patch.object(public.Rename, "evidence", return_value="cross-check"),
+            ):
+                row, _ = self.attempt(job, "hybrid", actions)
+            self.assertEqual(row["calls"], [PREVIEW, ["evidence"], ["apply"]])
+            self.assertEqual(row["status"], "pass", row)
+            self.assertEqual(row["extracted_turns"], 3)
+            self.assertEqual(row["corrections"], 0)
+            self.assertFalse(row["strict"])
+            job.pristine()
+
     def test_ambiguous_cli_text_never_approves_a_pending_plan(self):
         with (
             self.worker() as job,
@@ -441,6 +462,11 @@ class PublicRename(unittest.TestCase):
                     'Action: decline\nACTION: apply',
                     'ACTION: apply\n["decline"]',
                     'ACTION: apply and finish',
+                    'ACTION:\nACTION:\n["apply"]',
+                    'ACTION:\n["apply"]\n["decline"]',
+                    'ACTION:\n["decline"\n["apply"]',
+                    'ACTION:\nDo not apply.\n["apply"]',
+                    'ACTION:\napply\nACTION:\ndecline',
                     'I would use ["apply"] here.',
                     '> ["apply"]',
                     '`["apply"]`',
