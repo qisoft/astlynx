@@ -138,6 +138,13 @@ pub(super) fn scan(
         })
         .build();
     let mut hits = vec![];
+    // A skip or an early stop may affect the edited paths themselves. Only
+    // clear a path once we have searched the entire validated document.
+    let mut incomplete: std::collections::BTreeSet<_> = rename
+        .documents
+        .keys()
+        .map(|p| p.strip_prefix(root).unwrap())
+        .collect();
     let (mut scanned, mut skipped, mut bytes) = (0, 0, 0);
     let mut limit = None;
     // Scan edited paths first. Git may track a document that a
@@ -226,6 +233,9 @@ pub(super) fn scan(
             limit = Some("hits");
             break;
         }
+        if matches!(entry, Ok(Candidate::Edited(_))) {
+            incomplete.remove(Path::new(rel));
+        }
     }
     json!({
         "identifier": rename.original.chars().take(128).collect::<String>(),
@@ -234,6 +244,7 @@ pub(super) fn scan(
         "basis": "Lexical candidates in visible source, .md and .txt files. Review manually.",
         "coordinates": if applied { "after edits, 1-based line and UTF-16 column" } else { "before edits, 1-based line and UTF-16 column" },
         "hits": hits, "scanned": scanned, "skipped": skipped,
+        "incomplete_edited_files": incomplete,
         "truncated": limit.is_some(), "limit": limit
     })
 }

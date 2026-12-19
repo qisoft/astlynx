@@ -57,6 +57,8 @@ pub(super) fn checked(home: &Path, q: &Value, mut response: Value) -> Result<Val
     } else {
         ensure!(
             reply.get("outcome").is_none_or(|v| v == "approval_required")
+                && reply.get("truncated").is_none_or(|value| value == false)
+                && reply.get("incomplete").is_none_or(|value| value == false)
                 && reply.get("changed").is_none()
                 && reply.get("verification").is_none()
                 && reply.get("unavailable").is_none()
@@ -69,6 +71,18 @@ pub(super) fn checked(home: &Path, q: &Value, mut response: Value) -> Result<Val
                 && confirms_definition(&root, q, reply),
             "Incomplete rename preview or wrong definition. Restart Astlynx after upgrading and preview again."
         );
+        // Only the client has matched the reply to the saved plan and current
+        // bytes. A positional lookup does not select an indexed definition.
+        let by_definition = q.get("name").is_some() || q.get("handle").is_some();
+        if !by_definition {
+            reply["position"] = json!({"path":q["file"],"line":q["line"],"column":q["column"]});
+        }
+        reply["review"]["checks"] = json!({
+            "saved_plan":true,
+            "file_hashes":reply["summary"]["files"].as_array().unwrap().len(),
+            "edit_positions":reply["summary"]["edits"],
+            "definition_in_edits":by_definition.then_some(true)
+        });
         reply["outcome"] = json!("approval_required");
     }
     Ok(reply.take())
@@ -134,7 +148,7 @@ fn valid_report(root: &Path, reply: &Value, applying: bool) -> bool {
 // Older daemons could ignore the symbol and use positional defaults at 1:1.
 fn confirms_definition(root: &Path, q: &Value, reply: &Value) -> bool {
     if q.get("name").is_none() && q.get("handle").is_none() {
-        return true;
+        return reply.get("definition").is_none();
     }
     let site = &reply["definition"];
     let Some(path) = site["path"].as_str() else {
