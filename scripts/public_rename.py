@@ -435,10 +435,7 @@ Use repository-relative paths and 1-based lines. Replace one identifier per acti
                     or "\n! Incomplete edit list" in plan
                 ):
                     raise WorkflowFailure("incomplete_agent_preview")
-                if self.mode == "hybrid":
-                    plan = re.sub(
-                        r"(?m)^Index skipped .*$", "Index skipped files", plan
-                    )
+                plan = self.scoped_plan(plan)
                 paths = []
                 for line in plan.split("\n"):
                     if line.startswith('"'):
@@ -473,8 +470,7 @@ Use repository-relative paths and 1-based lines. Replace one identifier per acti
                     raise WorkflowFailure("incomplete_json_preview")
                 if not set(report["review"]["locations"]).issubset(self.sources):
                     raise WorkflowFailure("outside_scope")
-                if self.mode == "hybrid":
-                    self.filter_advisory(report)
+                self.filter_advisory(report)
                 plan = json.dumps(report, separators=(",", ":"))
             return self.retain(plan, token)
         if op == "apply" and not params and token:
@@ -509,9 +505,34 @@ Use repository-relative paths and 1-based lines. Replace one identifier per acti
         self.preview_token = token
         return plan
 
+    def scoped_plan(self, plan):
+        lines = []
+        for line in plan.split("\n"):
+            if line.startswith("Index skipped "):
+                line = "Index skipped files"
+            elif line.startswith("Repository index skipped="):
+                # The final field lists example paths from the whole workspace.
+                line = " · ".join(line.split(" · ")[:2])
+            elif line.startswith("? other "):
+                try:
+                    path, _ = json.JSONDecoder().raw_decode(line[len("? other "):])
+                except ValueError:
+                    path = None
+                if not isinstance(path, str) or path not in self.sources:
+                    line = "? other [outside approved scope]"
+            lines.append(line)
+        return "\n".join(lines)
+
     def filter_advisory(self, report):
         # The index, provider and residual scan can see more than the model.
-        report.pop("skipped", None)
+        if "skipped" in report:
+            report["skipped_count"] = len(report.pop("skipped"))
+        parser = report.get("review", {}).get("parser", {})
+        for key in ("items", "partial_extraction"):
+            if key in parser:
+                rows = parser[key]
+                parser[key] = [r for r in rows if r.get("path") in self.sources]
+                parser[key + "_outside_scope_omitted"] = len(rows) - len(parser[key])
         scan = report.get("residuals", {})
         if "hits" in scan:
             hits = scan["hits"]
@@ -819,7 +840,8 @@ def run_job(
             trial=trial,
             start="warm",
             task_prompt=tools.prompt(),
-            verifier=lambda *_: not planned,
+            verifier=lambda _root, _name, _task, answer: not planned
+            or (mode == "hybrid" and tools.verified and answer == ["apply"]),
             exact=tools.exact,
         )
         if tools.failure:

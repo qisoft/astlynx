@@ -115,19 +115,39 @@ pub fn validate_preview(home: &Path, root: &Path, reply: &Value) -> Result<()> {
         token.len() == 64 && token.bytes().all(|c| c.is_ascii_hexdigit()),
         "invalid token"
     );
-    let bytes = fs::read(plan_path(home, root, token)?)?;
+    let hybrid = reply["hybrid"] == true;
+    let path = if hybrid {
+        hybrid::slot(home, root)
+    } else {
+        home.join(token)
+    };
+    let bytes = fs::read(path)?;
     ensure!(token == hash(&bytes), "invalid preview plan");
     let plan: Value = serde_json::from_slice(&bytes)?;
     ensure!(
-        plan["root"] == json!(root)
-            && plan["new"] == reply["summary"]["new_name"]
-            && plan["edit"] == reply["result"],
-        "preview differs from saved plan"
+        plan["root"] == json!(root) && plan.get("hybrid").is_some() == hybrid,
+        "wrong preview root or workflow"
     );
-    let rename = files(root, &plan["edit"], strv(&plan, "new"))?;
+    let (rename, new) = if let Some(edits) = reply.get("edits") {
+        ensure!(
+            hybrid && plan["edits"] == *edits && plan.get("edit").is_none(),
+            "explicit preview differs from saved plan"
+        );
+        let modules = languages::Cache::default().snapshot(home, &[])?;
+        explicit::prepare(root, home, &modules, edits)?
+    } else {
+        ensure!(
+            plan["edit"] == reply["result"] && plan.get("edits").is_none(),
+            "preview differs from saved plan"
+        );
+        let new = strv(&plan, "new");
+        (files(root, &plan["edit"], new)?, new)
+    };
     ensure!(
-        reply["summary"]["old_name"] == rename.original,
-        "wrong original name"
+        reply["summary"]["old_name"] == rename.original
+            && reply["summary"]["new_name"] == new
+            && (!hybrid || plan["hybrid"] == json!([rename.original, new])),
+        "wrong rename target"
     );
     for (file, doc) in &rename.documents {
         ensure!(

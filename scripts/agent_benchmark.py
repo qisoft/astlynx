@@ -225,8 +225,10 @@ def loop(tools, args, row, text, verifier, decide):
         row["tool_output_bytes"] += size
         row["tool_output_tokens_estimate"] += estimate
         if "repo" in row and tools.rename_mode == "hybrid" and op == "apply":
-            # The public driver validates the CLI report. evaluate still checks bytes.
-            return "pass" if tools.verified else "wrong"
+            # Approval is a submission. The independent final byte check still runs.
+            row["_stage"] = "verify"
+            accepted = tools.verified and verifier(tools.root, tools.name, tools.task, action)
+            return "pass" if accepted else "wrong"
         if native and op == "apply":
             report = json.loads(result)
             check = report.get("verification") if isinstance(report, dict) else None

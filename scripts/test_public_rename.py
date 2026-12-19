@@ -323,6 +323,28 @@ class PublicRename(unittest.TestCase):
                     row, _ = self.attempt(job, "native", [PREVIEW])
                     self.assertEqual(row["status"], "workflow_failure")
 
+    def test_advisory_scope_in_both_preview_formats(self):
+        with self.worker() as job:
+            for mode in ("native", "hybrid"):
+                tools = public.Rename(job, CASE, mode, "agent")
+                plan = tools.scoped_plan(
+                    '? other "theme.ts" 3:2 other\n? other "src/caller.ts" 1:3 comment\n'
+                    'Repository index skipped=1 · none in edited files · ["theme.ts"]'
+                )
+                self.assertNotIn("theme.ts", plan)
+                self.assertIn("src/caller.ts", plan)
+                self.assertIn("skipped=1", plan)
+                rows = [{"path": "theme.ts"}, {"path": "src/caller.ts"}]
+                report = {
+                    "review": {"parser": {"items": rows, "partial_extraction": rows}},
+                    "skipped": ["theme.ts"],
+                    "residuals": {"hits": rows},
+                }
+                tools.filter_advisory(report)
+                self.assertNotIn("theme.ts", json.dumps(report))
+                self.assertEqual(report["review"]["parser"]["items"], rows[1:])
+                self.assertEqual(report["skipped_count"], 1)
+
     def test_scoped_search_and_native_plan(self):
         with self.worker() as job:
             manual = public.Rename(job, CASE, "agent", "agent")

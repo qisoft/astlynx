@@ -24,13 +24,7 @@ pub(crate) fn begin(home: &Path, root: &Path, q: &Value) -> Result<fs::File> {
     let path = slot(home, root);
     let guard = lock(&path)?;
     let target = match strv(q, "op") {
-        "rename" => {
-            ensure!(
-                q["name"].is_string() && q["new_name"].is_string(),
-                "start a hybrid rename by symbol"
-            );
-            json!([q["name"], q["new_name"]])
-        }
+        "rename" => json!([q["name"], q["new_name"]]),
         "edit" | "decline" => {
             let previous: Value = serde_json::from_slice(
                 &fs::read(&path).context("start with a hybrid rename preview")?,
@@ -44,6 +38,10 @@ pub(crate) fn begin(home: &Path, root: &Path, q: &Value) -> Result<fs::File> {
     let mut pending = tempfile::NamedTempFile::new_in(home)?;
     serde_json::to_writer(&mut pending, &json!({"hybrid":target}))?;
     pending.persist(&path)?;
+    ensure!(
+        target[0].is_string() && target[1].is_string(),
+        "start a hybrid rename by symbol"
+    );
     if q["op"] == "edit" {
         ensure!(
             target == json!([q["edits"][0]["old"], q["edits"][0]["new"]]),

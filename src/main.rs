@@ -183,6 +183,9 @@ fn call(home: &Path, q: Value) -> Result<Value> {
         "hybrid workflow unavailable; restart Astlynx after upgrading"
     );
     if q["op"] == "edit" {
+        if q["hybrid"] == true {
+            return rename_response::checked(home, &q, resp);
+        }
         ensure!(
             resp["ok"]["edits"] == q["edits"] && resp["ok"]["token"].is_string(),
             "daemon did not confirm the requested edits; restart Astlynx after upgrading"

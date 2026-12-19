@@ -1227,3 +1227,56 @@ fn hybrid_keeps_ordinary_plans_independent_and_recovers_after_lookup_failure() {
         .status
         .success());
 }
+
+#[test]
+fn hybrid_invalid_symbol_request_revokes_the_previous_approval() {
+    let f = Fixture::new();
+    let plan = f.mcp(
+        json!({"op":"rename","name":"old","new_name":"updated","hybrid":true}),
+        false,
+    );
+    f.mcp(json!({"op":"rename","file":"a.ts","line":1,"column":13,"new_name":"updated","hybrid":true}),true);
+    assert!(!f.apply(plan["token"].as_str().unwrap()).status.success());
+    assert_eq!(fs::read_to_string(f.root.join("a.ts")).unwrap(), SOURCE);
+}
+
+#[test]
+fn hybrid_batch_rejects_a_mismatched_daemon_token_and_display() {
+    let f = Fixture::new();
+    f.mcp(
+        json!({"op":"rename","name":"old","new_name":"updated","hybrid":true}),
+        false,
+    );
+    let request = |column| {
+        json!({"op":"edit","hybrid":true,"edits":[
+            {"file":"a.ts","line":1,"column":column,"old":"old","new":"updated"}
+        ]})
+    };
+    let mut other = f.mcp(request(19), false);
+    let plan = f.mcp(request(13), false);
+    other["token"] = plan["token"].clone();
+    let mut wrong_location = plan.clone();
+    wrong_location["review"]["locations"]["a.ts"][0] = json!("1:19");
+    assert!(f.cmd().arg("stop").output().unwrap().status.success());
+    let responder = stale_daemon(&f, vec![other, wrong_location, plan.clone()]);
+    for (i, column) in [19, 13, 13].into_iter().enumerate() {
+        if i == 2 {
+            fs::write(f.root.join("a.ts"), format!("{SOURCE}// changed")).unwrap();
+        }
+        let q = request(column);
+        let response = f
+            .cmd()
+            .arg("edit")
+            .arg(&f.root)
+            .arg(q["edits"].to_string())
+            .args(["--hybrid", "--preview", "--json"])
+            .output()
+            .unwrap();
+        assert!(!response.status.success());
+        let token = plan["token"].as_str().unwrap();
+        assert!(!String::from_utf8_lossy(&response.stderr).contains(token));
+        assert!(!String::from_utf8_lossy(&response.stdout).contains(token));
+        assert!(!f.mcp(q, true).as_str().unwrap().contains(token));
+    }
+    responder.join().unwrap();
+}
