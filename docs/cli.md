@@ -321,6 +321,8 @@ astlynx rename "$root" orders.ts 1 11 store --json
 
 Inputs use 1-based line and UTF-16 column. Raw LSP ranges are zero-based UTF-16. Methods include definition, references, implementation, typeDefinition, hover, documentSymbol and diagnostics. Pass `--provider COMMAND` to select a configured provider. Server availability and capabilities vary. A structured `unavailable` response is distinct from an empty result.
 
+For an optional [hybrid review](rename.md#hybrid-review), add `--hybrid` to symbol and explicit previews. Use `decline ROOT --hybrid` to revoke the current plan. MCP accepts `hybrid: true` for `rename`, `edit` and `decline`.
+
 See [reviewing a rename](rename.md) for unique definition lookup, grouped previews and automatic verification. The existing `apply ROOT TOKEN` command accepts the same token. Rename checks prepareRename when advertised, limits edits to ordinary indexed files and checks hashes again at apply time. Use a recoverable working tree. Each replacement is atomic per file. A crash or competing writer can leave a partial multi-file change. Review diffs and run project checks. No parser-based write fallback is provided.
 
 ### Reusing a language server

@@ -42,6 +42,45 @@ For example, renaming a function called `save` can leave a comment mentioning `s
 
 Matching is case-sensitive and treats alphanumeric characters, underscores and dollar signs as identifier characters. The scan removes only exact validated edit spans, including when several occurrences share a line. Escaped text, computed names, language-specific identifier rules and aliases can lead to missed or unrelated hits. The full name is used for matching even when `identifier_truncated` indicates that the display name exceeded 128 characters.
 
+## Hybrid review
+
+Opt in when you may need to investigate a native plan or replace it with a hand-picked list. Start with a symbol preview. Suppose `orders.ts` begins with `export function persist() {}` and `caller.ts` contains `import {persist} from './orders'` followed by `persist()` on the next line.
+
+```sh
+root="$(git rev-parse --show-toplevel)"
+astlynx rename "$root" persist store --preview --from orders.ts --hybrid --json
+```
+
+* If the plan is complete and approved, use the normal separate `apply` call with its token.
+* To investigate before deciding, run `astlynx references "$root" persist --cross-check --context 1 --limit 30 --json`. This [bounded comparison](cli.md) checks graph locations against exact source spellings. Inspect the source, warnings and possible misses. Calls, strings, comments and other symbols can share the same spelling. A read leaves the current token valid.
+* To refuse the plan, run `astlynx decline "$root" --hybrid`. This revokes the token without editing files. You can stop, investigate further or submit a replacement preview. If lookup fails or the provider is unavailable, you can still investigate and preview explicit sites for the requested names.
+
+After inspection, supply the **entire** replacement plan, including the declaration. Graph columns count UTF-8 bytes. [Explicit edits](edits.md) require 1-based UTF-16 columns in the original source. Review each spelling and binding before using it. Never convert search hits directly into edits.
+
+```sh
+astlynx edit "$root" - --hybrid --preview --json <<'JSON'
+[
+  {"file":"orders.ts","line":1,"column":17,"old":"persist","new":"store"},
+  {"file":"caller.ts","line":1,"column":9,"old":"persist","new":"store"},
+  {"file":"caller.ts","line":2,"column":1,"old":"persist","new":"store"}
+]
+JSON
+```
+
+Review this new preview independently. Only after approval run `astlynx apply "$root" LATEST_TOKEN --json`. Check the verification, diff and project tests. The explicit path validates identifier tokens and file freshness. You remain responsible for semantic scope and completeness.
+
+For MCP, send the following as separate tool arguments as needed. The last call requires a fresh approval of the latest preview.
+
+```jsonl
+{"op":"rename","root":"/absolute/project","name":"persist","new_name":"store","file":"orders.ts","hybrid":true}
+{"op":"references","root":"/absolute/project","name":"persist","cross_check":true,"context":1,"limit":30}
+{"op":"decline","root":"/absolute/project","hybrid":true}
+{"op":"edit","root":"/absolute/project","hybrid":true,"edits":[{"file":"orders.ts","line":1,"column":17,"old":"persist","new":"store"},{"file":"caller.ts","line":1,"column":9,"old":"persist","new":"store"},{"file":"caller.ts","line":2,"column":1,"old":"persist","new":"store"}]}
+{"op":"apply","root":"/absolute/project","token":"LATEST_TOKEN"}
+```
+
+CLI and MCP share one hybrid plan per canonical root in the same Astlynx home. Starting another hybrid symbol preview resets the target. Each hybrid edit must keep the original spelling pair. Once the daemon starts a hybrid preview it revokes the previous plan, even if validation fails. Identical previews also get distinct tokens. Discard old tokens on any error. Concurrent requests for the same plan may fail as busy. Use a separate checkout or private home for independent sessions. Ordinary previews keep their own tokens. Always include `--hybrid` or `"hybrid":true` on both preview types and on decline. Apply takes only the root and token.
+
 ## Compact agent view
 
 Use `--format agent` for symbol, position or saved declaration previews and for either apply command. MCP accepts `"format":"agent"` on each call independently. The default CLI and MCP formats stay the same.

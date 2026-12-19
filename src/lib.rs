@@ -120,6 +120,25 @@ impl Ledger {
             "absolute project directory required"
         );
         let root = root.canonicalize()?;
+        let _hybrid = if q.get("hybrid").is_some() || op == "decline" {
+            ensure!(q["hybrid"] == true, "expected hybrid=true");
+            if op == "decline" {
+                ensure!(
+                    q.as_object()
+                        .unwrap()
+                        .keys()
+                        .all(|k| matches!(k.as_str(), "op" | "root" | "hybrid")),
+                    "decline accepts only a hybrid root"
+                );
+            }
+            let guard = rename::hybrid::begin(&self.home, &root, q)?;
+            if op == "decline" {
+                return Ok(json!({"hybrid":true,"outcome":"declined"}));
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let r = root.to_str().context("invalid path")?;
         let changed = matches!(op, "diff" | "review") || q["changed"] == true;
         ensure!(
@@ -258,6 +277,9 @@ impl Ledger {
                         "workspace changed during preview"
                     );
                     rename::preview(tx, &self.home, &root, &status, &request, &modules, &mut v)?;
+                }
+                if q["hybrid"] == true {
+                    v["hybrid"] = json!(true);
                 }
                 return Ok(v);
             }

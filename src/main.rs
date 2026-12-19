@@ -23,7 +23,7 @@ mod rename_response;
 mod request;
 mod token_budget;
 
-const OPS:&str="batch expand languages index status verify clean compact doctor symbols definitions references types implementations imports callers callees impact diagnostics diff review tests path explain effects purity determinism idempotence transactions invariants dependency lsp edit rename apply route find";
+const OPS:&str="batch expand languages index status verify clean compact doctor symbols definitions references types implementations imports callers callees impact diagnostics diff review tests path explain effects purity determinism idempotence transactions invariants dependency lsp edit rename decline apply route find";
 fn home() -> Result<PathBuf> {
     let p =
         if let Some(path) = env::var_os("ASTLYNX_HOME").or_else(|| env::var_os("SEMLEDGER_HOME")) {
@@ -178,6 +178,10 @@ fn call(home: &Path, q: Value) -> Result<Value> {
         q["cross_check"] != true || resp["ok"]["cross_check"].is_object(),
         "daemon did not return a cross-check, run astlynx stop and retry"
     );
+    ensure!(
+        q.get("hybrid").is_none() || resp["ok"]["hybrid"] == true,
+        "hybrid workflow unavailable; restart Astlynx after upgrading"
+    );
     if q["op"] == "edit" {
         ensure!(
             resp["ok"]["edits"] == q["edits"] && resp["ok"]["token"].is_string(),
@@ -285,6 +289,7 @@ fn mcp(home: &Path) -> Result<()> {
                             "old":{"type":"string"},"new":{"type":"string"}
                         }}
                 });
+                fields["hybrid"] = json!({"type":"boolean","const":true,"description":"Start with rename by name. Optionally inspect references with cross_check, decline or preview explicit sites with edit. Use hybrid=true on rename, decline and edit. Each replaces the current hybrid plan for this root. Only apply the latest reviewed token."});
                 fields["preview"] = json!({"type":"boolean","const":true,"description":"Optional for edit and rename by name. Both always preview. Use op apply with the reviewed token to write."});
                 fields["token"]["description"] = json!("Only for apply. Use the exact token from an approved edit or rename preview in this root.");
                 fields["task"] = json!({"type":"string","enum":route::TASKS,"description":"Required with name for find or route. Find returns definitions, call sites and evidence in one read. Rename discovery is read-only. Only route supports verify_lsp here."});
@@ -327,6 +332,7 @@ fn main() -> Result<()> {
     }
     if matches!(op.as_str(), "" | "--help" | "help" | "-h") {
         println!("astlynx --version\nastlynx OP ROOT [NAME] [--json] [--limit N] [--watch]\nastlynx batch ROOT JSON_ARRAY|- [--watch]\nastlynx diff|review ROOT [--base REF]\nastlynx impact|effects|tests ROOT --changed [--base REF]\nastlynx path ROOT SOURCE (TARGET | --to-effect KIND) [--from FILE]\nastlynx explain ROOT SYMBOL [--from FILE]\nastlynx effects ROOT NAME [--from FILE]\nastlynx dependency ROOT MODULE NAME [--from FILE] [--require]\nastlynx lsp ROOT FILE LINE COLUMN METHOD [--provider CMD] [--reuse-lsp]\nRename by symbol (any edit count, no coordinate lookup):\nastlynx rename ROOT NAME NEW_NAME --preview [--from FILE] [--reuse-lsp] [--json]\nReview all sites and warnings. Only after approval:\nastlynx rename ROOT --apply TOKEN [--json]  (automatically verifies all written files)\nastlynx rename ROOT FILE LINE COLUMN NEW_NAME [--reuse-lsp]\nastlynx apply ROOT TOKEN\n{OPS}\nastlynx install DIR | ARCHIVE | npm:PACKAGE[@VERSION] | crate:NAME@VERSION\nastlynx language list | check SOURCE | remove ID | restore ID\nastlynx model list | check SOURCE | install SOURCE | remove ID\nService: serve | stop | mcp");
+        println!("Hybrid: add --hybrid to symbol rename and edit previews. Inspect references --cross-check. astlynx decline ROOT --hybrid revokes the latest plan.");
         println!("astlynx edit ROOT JSON_ARRAY|- [--preview] [--json] (preview only, each site requires file, line, UTF-16 column, old, new)");
         println!("astlynx find ROOT NAME --task locate|references|impact|rename [--from FILE] [--budget N] [--max-tokens N]");
         println!("astlynx route ROOT NAME --task locate|references|impact|rename [--verify-lsp]");
@@ -404,6 +410,10 @@ fn main() -> Result<()> {
                 q["format"] = json!("agent");
             }
             "--watch" => q["watch"] = json!(true),
+            "--hybrid" => {
+                ensure!(q.get("hybrid").is_none(), "expected one --hybrid");
+                q["hybrid"] = json!(true);
+            }
             "--preview" if matches!(op.as_str(), "rename" | "edit") => {
                 ensure!(q.get("preview").is_none(), "expected one --preview");
                 q["preview"] = json!(true);
@@ -556,6 +566,10 @@ fn main() -> Result<()> {
             q["column"] = json!(values[2].parse::<usize>()?);
             q[if op == "rename" { "new_name" } else { "method" }] = json!(values[3]);
         }
+        "decline" => ensure!(
+            values.is_empty() && q["hybrid"] == true,
+            "expected decline ROOT --hybrid"
+        ),
         "apply" => {
             ensure!(values.len() == 1, "expected apply ROOT TOKEN");
             q["token"] = json!(values[0]);

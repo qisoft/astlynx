@@ -1118,3 +1118,112 @@ fn warm_provider_oom_reports_limits_and_retires_the_worker() {
     assert!(!reason.contains("private"));
     assert_eq!(f.mcp(refs("a.ts"), false)["lsp_reused"], false);
 }
+
+#[test]
+fn hybrid_review_replaces_only_the_latest_plan_across_cli_and_mcp() {
+    let f = Fixture::new();
+    let preview = || {
+        success(f.rename(&[
+            "old",
+            "updated",
+            "--preview",
+            "--from",
+            "a.ts",
+            "--provider",
+            "python3",
+            "--hybrid",
+            "--json",
+        ]))
+    };
+    let edits = json!({"op":"edit","hybrid":true,"edits":[
+        {"file":"a.ts","line":1,"column":13,"old":"old","new":"updated"},
+        {"file":"a.ts","line":1,"column":19,"old":"old","new":"updated"},
+        {"file":"a.ts","line":2,"column":1,"old":"old","new":"updated"}
+    ]});
+    f.mcp(edits.clone(), true);
+    let native = preview();
+    assert_eq!(native["summary"]["edits"], 2);
+    let evidence = f.mcp(
+        json!({"op":"references","name":"old","cross_check":true,"limit":10}),
+        false,
+    );
+    assert!(evidence["cross_check"]["text_hits"].as_u64().unwrap() >= 5);
+    let batch = f.mcp(edits.clone(), false);
+    assert_eq!(batch["summary"]["edits"], 3);
+    assert!(!f.apply(native["token"].as_str().unwrap()).status.success());
+    let latest = f.mcp(edits.clone(), false);
+    assert_ne!(batch["token"], latest["token"]);
+    f.mcp(json!({"op":"apply","token":batch["token"]}), true);
+    let mut invalid = edits.clone();
+    invalid["edits"][0]["column"] = json!(14);
+    f.mcp(invalid, true);
+    f.mcp(json!({"op":"apply","token":latest["token"]}), true);
+    let mut different = edits.clone();
+    for site in different["edits"].as_array_mut().unwrap() {
+        site["new"] = json!("different");
+    }
+    f.mcp(different, true);
+    let refused = preview();
+    f.mcp(json!({"op":"decline","hybrid":true}), false);
+    assert!(!f.apply(refused["token"].as_str().unwrap()).status.success());
+    assert_eq!(fs::read_to_string(f.root.join("a.ts")).unwrap(), SOURCE);
+    let plan = f.mcp(edits, false);
+    let token = plan["token"].as_str().unwrap();
+    assert_eq!(success(f.apply(token))["outcome"], "verified");
+    assert!(!f.apply(token).status.success());
+    assert_eq!(
+        fs::read_to_string(f.root.join("a.ts")).unwrap(),
+        "\"😀\"; const updated = updated; // old\r\nupdated('old');\r\n"
+    );
+}
+
+#[test]
+fn hybrid_keeps_ordinary_plans_independent_and_recovers_after_lookup_failure() {
+    let f = Fixture::new();
+    let ordinary = f.preview();
+    let plan = f.mcp(
+        json!({"op":"rename","name":"old","new_name":"updated","hybrid":true}),
+        false,
+    );
+    assert_ne!(ordinary["token"], plan["token"]);
+    assert!(!f
+        .rename(&[
+            "old",
+            "updated",
+            "--from",
+            "missing.ts",
+            "--preview",
+            "--hybrid"
+        ])
+        .status
+        .success());
+    assert!(!f.apply(plan["token"].as_str().unwrap()).status.success());
+    let batch = success(
+        f.cmd()
+            .arg("edit")
+            .arg(&f.root)
+            .args([
+                r#"[{"file":"a.ts","line":1,"column":13,"old":"old","new":"updated"}]"#,
+                "--preview",
+                "--hybrid",
+                "--json",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(batch["outcome"], "approval_required");
+    assert!(f
+        .cmd()
+        .arg("decline")
+        .arg(&f.root)
+        .arg("--hybrid")
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(!f.apply(batch["token"].as_str().unwrap()).status.success());
+    assert!(f
+        .apply(ordinary["token"].as_str().unwrap())
+        .status
+        .success());
+}

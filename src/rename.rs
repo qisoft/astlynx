@@ -4,6 +4,7 @@ use std::{collections::BTreeMap, io::Write, os::unix::fs::MetadataExt};
 use url::Url;
 
 pub(crate) mod explicit;
+pub(crate) mod hybrid;
 mod residuals;
 mod review;
 
@@ -114,7 +115,7 @@ pub fn validate_preview(home: &Path, root: &Path, reply: &Value) -> Result<()> {
         token.len() == 64 && token.bytes().all(|c| c.is_ascii_hexdigit()),
         "invalid token"
     );
-    let bytes = fs::read(home.join(token))?;
+    let bytes = fs::read(plan_path(home, root, token)?)?;
     ensure!(token == hash(&bytes), "invalid preview plan");
     let plan: Value = serde_json::from_slice(&bytes)?;
     ensure!(
@@ -272,7 +273,7 @@ pub(super) fn preview(
     let plan = json!({"root":root,"generation":generation,"new":new,"edit":answer["result"],"hashes":hashes});
     // The local client validates the full edit against the saved plan before
     // rendering a compact preview. Only the renderer may omit the raw edit.
-    answer["token"] = json!(save_plan(home, &plan)?);
+    answer["token"] = json!(save_plan(home, root, plan, request, &rename.original, new)?);
     Ok(())
 }
 
@@ -310,12 +311,38 @@ fn indexed_hashes<'a>(
     Ok(hashes)
 }
 
-fn save_plan(home: &Path, plan: &Value) -> Result<String> {
-    let bytes = serde_json::to_vec(plan)?;
+fn plan_path(home: &Path, root: &Path, token: &str) -> Result<PathBuf> {
+    let path = home.join(token);
+    Ok(if path.try_exists()? {
+        path
+    } else {
+        hybrid::slot(home, root)
+    })
+}
+
+fn save_plan(
+    home: &Path,
+    root: &Path,
+    mut plan: Value,
+    q: &Value,
+    old: &str,
+    new: &str,
+) -> Result<String> {
+    let mut tmp = tempfile::Builder::new().rand_bytes(24).tempfile_in(home)?;
+    let hybrid = q["hybrid"] == true;
+    if hybrid {
+        // Repeating even an identical preview requires a fresh approval.
+        plan["hybrid"] = json!([old, new]);
+        plan["nonce"] = json!(tmp.path().file_name().unwrap().to_str().unwrap());
+    }
+    let bytes = serde_json::to_vec(&plan)?;
     let token = hash(&bytes);
-    let mut tmp = tempfile::NamedTempFile::new_in(home)?;
     tmp.write_all(&bytes)?;
-    tmp.persist(home.join(&token))?;
+    tmp.persist(if hybrid {
+        hybrid::slot(home, root)
+    } else {
+        home.join(&token)
+    })?;
     Ok(token)
 }
 pub(super) fn apply(
@@ -339,12 +366,20 @@ pub(super) fn apply(
         token.len() == 64 && token.bytes().all(|c| c.is_ascii_hexdigit()),
         "invalid token"
     );
-    let path = home.join(token);
+    let path = plan_path(home, root, token)?;
+    let in_slot = path != home.join(token);
+    let _guard = if in_slot {
+        Some(hybrid::lock(&path)?)
+    } else {
+        None
+    };
     let data = fs::read(&path)?;
     ensure!(hash(&data) == token, "invalid plan");
     let plan: Value = serde_json::from_slice(&data)?;
     ensure!(
-        plan["root"] == json!(root) && &plan["generation"] == generation,
+        plan.get("hybrid").is_some() == in_slot
+            && plan["root"] == json!(root)
+            && &plan["generation"] == generation,
         "stale preview or wrong root"
     );
     let (rename, new) = if let Some(edits) = plan.get("edits") {
