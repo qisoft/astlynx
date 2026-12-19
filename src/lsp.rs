@@ -301,11 +301,14 @@ pub fn run(
                     "invalid TypeScript preferences"
                 );
                 prefs["providePrefixAndSuffixTextForRename"] = json!(false);
-                let mut answer = ledger.lsp.query(&mut slot, document(&retry), q)?;
-                // Preview consumes this evidence against the same indexed
-                // snapshot as the final edit, before saving or reporting it.
-                answer["initial_typescript_edit"] = first["result"].clone();
-                return Ok(answer);
+                match ledger.lsp.query(&mut slot, document(&retry), q) {
+                    Ok(mut answer) => {
+                        // Preview validates both edits against the same snapshot.
+                        answer["initial_typescript_edit"] = first["result"].clone();
+                        return Ok(answer);
+                    }
+                    Err(e) => errors.push(format!("{}: {e:#}", p.command)),
+                }
             }
             Ok(v) => return Ok(v),
             Err(e) => errors.push(format!("{}: {e:#}", p.command)),

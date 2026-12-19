@@ -1142,8 +1142,11 @@ fn reexport_fixture() -> Fixture {
         new = msg['params']['newName']
         changes = {uri('a.ts'):[edit(13)], uri('b.ts'):[edit(8)]}
         if follow:
-            last = pathlib.Path('c.ts').read_text().rindex('old')
-            changes[uri('c.ts')] = [edit(8), edit(last)]
+            if new == 'exhausted':
+                sys.stderr.write('JavaScript heap out of memory')
+                sys.exit(1)
+            consumer = pathlib.Path('c.ts').read_text()
+            changes[uri('c.ts')] = [edit(consumer.index('old')), edit(consumer.rindex('old'))]
             if new == 'incomplete': changes[uri('c.ts')].pop()
             if new == 'missing': del changes[uri('b.ts')]
             if new == 'complex': changes[uri('b.ts')][0]['newText'] += ' as old'
@@ -1210,6 +1213,13 @@ fn typescript_reexport_retry_rejects_unsafe_or_inconsistent_edits() {
         );
         assert!(!String::from_utf8_lossy(&out.stdout).contains("token"));
     };
+    let failed = success(f.rename(&["old", "exhausted", "--preview", "--from", "a.ts", "--json"]));
+    assert_eq!(failed["outcome"], "unavailable");
+    assert!(failed["unavailable"][0]
+        .as_str()
+        .unwrap()
+        .contains("out of memory"));
+    assert!(failed.get("token").is_none());
     reject("missing", "omitted a document");
     reject("incomplete", "omitted an import use");
     reject("complex", "non-identifier edit refused");
@@ -1223,6 +1233,13 @@ fn typescript_reexport_retry_rejects_unsafe_or_inconsistent_edits() {
     )
     .unwrap();
     reject("updated", "collision");
+    fs::write(f.root.join("other.ts"), "export const updated = 2;").unwrap();
+    fs::write(
+        f.root.join("b.ts"),
+        "export {old} from './a'; export * from './other';",
+    )
+    .unwrap();
+    reject("updated", "star export collision");
     fs::write(f.root.join("b.ts"), "export {old} from './a';").unwrap();
     for (consumer, reason) in [
         (
@@ -1241,6 +1258,11 @@ fn typescript_reexport_retry_rejects_unsafe_or_inconsistent_edits() {
             "import {old} from './b'; const data = {old};",
             "shorthand edit refused",
         ),
+        (
+            "import {old} from './b'; const f = (old: number) => old;",
+            "unproven TypeScript retry edit",
+        ),
+        ("import * as old from './b'; old.old();", "namespace alias"),
         ("import {old as old} from './b';", "explicit import alias"),
         ("export {old as old} from './b';", "explicit export alias"),
     ] {

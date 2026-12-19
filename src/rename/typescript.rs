@@ -20,6 +20,7 @@ pub(super) fn validate(rename: &Rename, first: &Value, new: &str) -> Result<()> 
         "reserved TypeScript name"
     );
     let preserve = format!("{new} as {}", rename.original);
+    let mut original = BTreeMap::new();
     let mut exports = BTreeMap::<_, HashSet<_>>::new();
     for (uri, edits) in documents(first)? {
         let path = Url::parse(uri)?
@@ -29,7 +30,7 @@ pub(super) fn validate(rename: &Rename, first: &Value, new: &str) -> Result<()> 
             .documents
             .get(&path)
             .context("TypeScript retry omitted a document")?;
-        let mut seen = HashSet::new();
+        let seen = original.entry(path.clone()).or_insert_with(HashSet::new);
         for edit in edits.as_array().context("invalid edits")? {
             let range = (
                 offset(&doc.before, &edit["range"]["start"])?,
@@ -51,7 +52,13 @@ pub(super) fn validate(rename: &Rename, first: &Value, new: &str) -> Result<()> 
         "expected an unaliased TypeScript export"
     );
     for (path, doc) in &rename.documents {
-        check_document(path, doc, exports.remove(path).unwrap_or_default(), new)?;
+        check_document(
+            path,
+            doc,
+            exports.remove(path).unwrap_or_default(),
+            original.remove(path).unwrap_or_default(),
+            new,
+        )?;
     }
     Ok(())
 }
@@ -66,6 +73,7 @@ fn check_document(
     path: &Path,
     doc: &Document,
     mut exports: HashSet<(usize, usize)>,
+    mut allowed: HashSet<(usize, usize)>,
     new: &str,
 ) -> Result<()> {
     let ty = SourceType::from_path(path).map_err(|_| anyhow!("unknown TypeScript document"))?;
@@ -87,7 +95,15 @@ fn check_document(
             AstKind::IdentifierName(n) => n.name,
             AstKind::IdentifierReference(n) => n.name,
             AstKind::BindingIdentifier(n) => n.name,
+            AstKind::ExportAllDeclaration(s) if s.exported.is_none() => {
+                bail!("cannot exclude a TypeScript star export collision")
+            }
             AstKind::ExportSpecifier(s) => {
+                if matches!(built.semantic.nodes().parent_kind(node.id()),
+                    AstKind::ExportNamedDeclaration(d) if d.source.is_some())
+                {
+                    allowed.insert(range(s.local.span()));
+                }
                 ensure!(
                     s.exported.name() != new,
                     "possible TypeScript export collision"
@@ -102,7 +118,34 @@ fn check_document(
                 }
                 continue;
             }
-            AstKind::ImportSpecifier(s) if edited(s.local.span) => {
+            AstKind::ImportNamespaceSpecifier(s) => {
+                ensure!(
+                    !edited(s.local.span),
+                    "explicit namespace alias edit refused"
+                );
+                // Only properties of the actual namespace binding qualify.
+                // A parameter shadowing that binding has a different symbol.
+                let symbol = s
+                    .local
+                    .symbol_id
+                    .get()
+                    .context("unresolved namespace import")?;
+                let nodes = built.semantic.nodes();
+                for r in built.semantic.scoping().get_resolved_references(symbol) {
+                    if let AstKind::StaticMemberExpression(m) = nodes.parent_kind(r.node_id()) {
+                        allowed.insert(range(m.property.span));
+                    }
+                }
+                continue;
+            }
+            AstKind::ImportDefaultSpecifier(s) if edited(s.local.span) => {
+                bail!("default import alias edit refused")
+            }
+            AstKind::ImportSpecifier(s) => {
+                allowed.insert(range(s.imported.span()));
+                if !edited(s.local.span) {
+                    continue;
+                }
                 ensure!(
                     s.imported.span() == s.local.span,
                     "explicit import alias edit refused"
@@ -112,11 +155,11 @@ fn check_document(
                     .symbol_id
                     .get()
                     .context("unresolved TypeScript import")?;
-                let mut uses = built.semantic.scoping().get_resolved_references(symbol);
-                ensure!(
-                    uses.all(|r| edited(built.semantic.nodes().kind(r.node_id()).span())),
-                    "TypeScript retry omitted an import use"
-                );
+                for r in built.semantic.scoping().get_resolved_references(symbol) {
+                    let span = built.semantic.nodes().kind(r.node_id()).span();
+                    ensure!(edited(span), "TypeScript retry omitted an import use");
+                    allowed.insert(range(span));
+                }
                 continue;
             }
             AstKind::ObjectProperty(p) if p.shorthand && edited(p.key.span()) => {
@@ -146,6 +189,10 @@ fn check_document(
     ensure!(
         identifiers.len() == doc.ranges.len(),
         "expected complete TypeScript identifiers"
+    );
+    ensure!(
+        identifiers.is_subset(&allowed),
+        "unproven TypeScript retry edit outside an import or re-export"
     );
     Ok(())
 }
