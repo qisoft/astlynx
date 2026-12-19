@@ -6,6 +6,7 @@ use url::Url;
 pub(crate) mod explicit;
 mod residuals;
 mod review;
+pub(crate) mod typescript;
 
 struct Document {
     before: String,
@@ -42,7 +43,7 @@ fn offset(s: &str, pos: &Value) -> Result<usize> {
     ensure!(units == col, "invalid offset");
     Ok(s.len())
 }
-fn files(root: &Path, edit: &Value, new: &str) -> Result<Rename> {
+fn documents(edit: &Value) -> Result<BTreeMap<&str, &Value>> {
     let mut documents = BTreeMap::new();
     if let Some(map) = edit["changes"].as_object() {
         for (uri, changes) in map {
@@ -60,9 +61,13 @@ fn files(root: &Path, edit: &Value, new: &str) -> Result<Rename> {
             );
         }
     }
+    Ok(documents)
+}
+
+fn files(root: &Path, edit: &Value, new: &str) -> Result<Rename> {
     let mut result = BTreeMap::new();
     let mut original = None;
-    for (uri, edits) in documents {
+    for (uri, edits) in documents(edit)? {
         let path = Url::parse(uri)?
             .to_file_path()
             .map_err(|_| anyhow!("expected local URI"))?;
@@ -239,6 +244,12 @@ pub(super) fn preview(
     let new = strv(request, "new_name");
     let generation = &status["generation"];
     let rename = files(root, &answer["result"], new)?;
+    if let Some(first) = answer
+        .as_object_mut()
+        .and_then(|a| a.remove("initial_typescript_edit"))
+    {
+        typescript::validate(&rename, &first, new)?;
+    }
     if let Some(name) = request.get("name") {
         let path = root.join(strv(request, "file"));
         let doc = rename

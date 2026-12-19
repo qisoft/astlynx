@@ -42,6 +42,12 @@ For example, renaming a function called `save` can leave a comment mentioning `s
 
 Matching is case-sensitive and treats alphanumeric characters, underscores and dollar signs as identifier characters. The scan removes only exact validated edit spans, including when several occurrences share a line. Escaped text, computed names, language-specific identifier rules and aliases can lead to missed or unrelated hits. The full name is used for matching even when `identifier_truncated` indicates that the display name exceeded 128 characters.
 
+## TypeScript re-exports
+
+When the TypeScript server proposes preserving an unaliased export as `newName as oldName`, Astlynx requests a second rename with `providePrefixAndSuffixTextForRename` disabled. This extra server session can increase preview time. The CLI and MCP use the same check. For example, renaming `act` to `perform` through `export { act } from "./impl"` updates downstream imports and calls. An explicit `export { act as stable }` becomes `export { perform as stable }`, and callers of `stable` keep that name.
+
+The second edit must include every original site and use only the requested identifier. Astlynx checks the export syntax and locally resolved uses of renamed imports. It refuses ambiguous edits such as changes to explicit aliases or shorthand properties. It also refuses mixed-language edits and potential name collisions, including an existing target identifier in an unrelated scope of an edited file. The server still determines which files participate. Check the preview and run your project's type checker after applying.
+
 ## Compact agent view
 
 Use `--format agent` for symbol, position or saved declaration previews and for either apply command. MCP accepts `"format":"agent"` on each call independently. The default CLI and MCP formats stay the same.
