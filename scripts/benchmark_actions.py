@@ -6,17 +6,36 @@ import re
 import tempfile
 from pathlib import Path
 
-FORMAT = (
-    "Reply with exactly one JSON array per turn. Its first element is the action name. "
-    "No prose, fences, objects, outer list or second action. "
+CLI_FORMAT = (
+    "Send one command per turn as a JSON array on its own line. "
+    "You may prefix the line with 'ACTION:' or put it in a code fence. "
+    "Brief prose before or after is OK. Omit examples and other arrays."
+)
+EXAMPLES = (
     'Example final response for a lookup: ["done",["example.ts:7"]]. '
     'For a completed rename: ["done",[]].'
 )
 
-NATIVE_FORMAT = (
-    "Reply with one JSON array only. "
-    'Use ["preview",name,file] to inspect the plan, then ["apply"] only after approval.'
-)
+
+def guidance(mode, cli):
+    instructions = CLI_FORMAT if cli else "Reply with one JSON array only."
+    if cli and mode in ("native", "hybrid"):
+        return instructions + (
+            " To approve the pending plan, send ACTION: apply on its own line. "
+            'A reply containing only ["apply"] also approves. Never quote an approval example.'
+        )
+    if mode == "native":
+        return instructions + (
+            ' Use ["preview",name,file] to inspect the plan, then ["apply"] only after approval.'
+        )
+    if mode == "hybrid":
+        return instructions + ' Only ["apply"] approves the latest preview.'
+    if not cli:
+        instructions = (
+            "Reply with exactly one JSON array per turn. Its first element is the action name. "
+            "No prose, fences, objects, outer list or second action."
+        )
+    return f"{instructions} {EXAMPLES}"
 
 
 # Public drivers can define their own navigation and read signatures.
@@ -47,6 +66,55 @@ def decode_action(raw):
         if first.strip().lower() in ("```", "```json"):
             text = rest
     return json.loads(text, parse_constant=reject_constant), fenced
+
+
+# Refuse ambiguous wrappers instead of choosing which command the model meant.
+AMBIGUOUS = re.compile(
+    r"""[\[\]{}] | ``` | ~~~ | (?i:\baction\s*:)    # other structures or markers
+        | ^> | ^["'“‘”’«»] | ["'“‘”’«»]$ | ^`+$    # block quotes or quotation wrappers
+        | (?i:\bexamples?\b)(?!\.\w)        # example labels, excluding e.g. example.ts
+    """,
+    re.VERBOSE,
+)
+
+
+def decode_turn(raw, *, cli):
+    """Keep whole replies on the existing path. Only CLI text can wrap a command."""
+    try:
+        action, fenced = decode_action(raw)
+        return action, fenced, False
+    except json.JSONDecodeError:
+        if not cli:
+            raise
+
+        # Account for every bracket, including fragments of malformed commands.
+        # Never search inside a line, outer array, object or quoted example.
+        text = raw.strip().removeprefix("\ufeff")
+        lines = [line.strip() for line in text.split("\n") if line.strip()]
+        candidates = [i for i, line in enumerate(lines) if line.startswith(("[", "ACTION:"))]
+        if len(candidates) != 1:
+            raise
+        i = candidates[0]
+        command = lines[i].removeprefix("ACTION:").strip()
+        marked = lines[i].startswith("ACTION:")
+        before, after = lines[:i], lines[i + 1 :]
+        fenced = bool(before) and before[-1].lower() in ("```", "```json")
+        if fenced:
+            if not after or after[0] != "```":
+                raise
+            before.pop()
+            after.pop(0)
+        if any(AMBIGUOUS.search(line) for line in before + after):
+            raise
+        if marked and command in ("apply", "evidence", "decline"):
+            return [command], fenced, True
+        if not command.startswith("["):
+            raise
+        action = json.loads(command, parse_constant=reject_constant)
+        # A bare approval quoted in a discussion is not a decision.
+        if action == ["apply"] and not marked:
+            raise
+        return action, fenced, True
 
 
 def valid_answer(answer):
@@ -112,7 +180,7 @@ def parse_turn(raw, row, directory):
     if raw.lstrip().startswith("\ufeff"):
         row["bom_turns"] += 1
     try:
-        action, fenced = decode_action(raw)
+        action, fenced, extracted = decode_turn(raw, cli=row["transport"] == "cli")
     except (ValueError, RecursionError) as error:
         event.update(stage="decode", cause="invalid_json")
         if isinstance(error, json.JSONDecodeError):
@@ -123,6 +191,7 @@ def parse_turn(raw, row, directory):
         row["fenced_turns"] += int(fenced)
         cause = shape_error(action, public="repo" in row)
         if not cause:
+            row["extracted_turns"] += int(extracted)
             return action
         event.update(stage="shape", cause=cause)
     row["action_errors"].append(event)

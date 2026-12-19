@@ -107,7 +107,7 @@ class PublicRename(unittest.TestCase):
             if isinstance(action, Exception):
                 raise action
             record.update(input_tokens=2, output_tokens=1, total_tokens=3)
-            return json.dumps(action)
+            return action if isinstance(action, str) else json.dumps(action)
 
         with patch.object(public.bench, "session", return_value=nullcontext(decide)):
             row = public.run_job(
@@ -238,7 +238,7 @@ class PublicRename(unittest.TestCase):
             config = json.loads(output.getvalue())
             self.assertEqual(config["cases"], 10)
             self.assertFalse(config["auto_complete"])
-            self.assertEqual(config["protocol"], 4)
+            self.assertEqual(config["protocol"], 5)
             output = io.StringIO()
             with (
                 patch("sys.argv", [*argv, "--mode", "hybrid"]),
@@ -386,6 +386,90 @@ class PublicRename(unittest.TestCase):
             missing, _ = self.attempt(job, "rg", [["rg", "archive"], TimeoutError()])
             self.assertIsNone(missing["total_tokens"])
             self.assertEqual(missing["requests"][0]["total_tokens"], 3)
+
+    def test_cli_command_after_review_preserves_approval_and_scoring(self):
+        with self.worker() as job:
+
+            def run(args):
+                if "--preview" in args:
+                    return json.dumps(PLAN)
+                if "--apply" in args:
+                    self.assertEqual(args[-3:], ["--apply", TOKEN, "--json"])
+                    for path, data in public.oracle(CASE, job).items():
+                        (job.root / path).write_bytes(data)
+                    return json.dumps(VERIFIED)
+                return "warm"
+
+            for mode in ("native", "hybrid"):
+                actions = [PREVIEW]
+                if mode == "hybrid":
+                    actions.append('Checking the calls.\nACTION: evidence')
+                actions.append('The sites match.\nACTION: apply\nAliases are preserved.')
+                with (
+                    patch.object(public.Rename, "run", side_effect=run),
+                    patch.object(public.Rename, "evidence", return_value="cross-check"),
+                ):
+                    row, inputs = self.attempt(job, mode, actions)
+                self.assertIn("own line", inputs[0])
+                self.assertNotIn("no prose", inputs[0])
+                if mode == "hybrid":
+                    self.assertEqual(inputs[-1], "cross-check")
+                self.assertEqual(row["status"], "pass", row)
+                self.assertTrue(row["apply_verified"] and row["files_exact"])
+                self.assertEqual(row["calls"][-1], ["apply"])
+                self.assertEqual(row["model_calls"], len(actions))
+                self.assertEqual(row["total_tokens"], 3 * len(actions))
+                self.assertFalse(row["strict"])
+                summary = public.bench.summarize([row])
+                self.assertEqual(summary["extracted_turns"], len(actions) - 1)
+                self.assertEqual(summary["strict_pass_at_1"], 0)
+                self.assertEqual(summary["malformed_turns"], 0)
+                self.assertEqual(summary["corrections"], 0)
+                job.pristine()
+
+    def test_ambiguous_cli_text_never_approves_a_pending_plan(self):
+        with (
+            self.worker() as job,
+            patch.object(public.Rename, "run", return_value=json.dumps(PLAN)) as run,
+        ):
+            for mode in ("native", "hybrid"):
+                for raw in (
+                    "I approve the plan.",
+                    'Do not run the following command:\n["apply"]',
+                    'I refuse to run the following command:\n```json\n["apply"]\n```',
+                    'The manual says “\nACTION: ["apply"]\n” but I decline.',
+                    'Action: decline\nACTION: apply',
+                    'ACTION: apply\n["decline"]',
+                    'ACTION: apply and finish',
+                    'I would use ["apply"] here.',
+                    '> ["apply"]',
+                    '`["apply"]`',
+                    '"\n["apply"]\n"',
+                    '"This is only a quotation.\n["apply"]\nEnd of quotation."',
+                    'ACTION: decline\n["apply"]',
+                    'Example:\n```json\n["apply"]\n```',
+                    '["apply"]\n["apply"]',
+                    'ACTION: ["decline"]\n["apply"]',
+                    '["apply"]\nI could also use ["decline"].',
+                    '["decline"\n["apply"]',
+                    '["apply"]\n]',
+                    '["apply"]\n["decline",]',
+                    'Review complete.\n["apply"] trailing text',
+                    'Review complete.\n[["apply"]]',
+                    'Review complete.\n[\n["apply"]\n]',
+                    '{"action":\n["apply"]\n}',
+                    '```json\n["apply"]\nUnclosed fence.',
+                    'ACTION: ["apply"] ["decline"]',
+                ):
+                    with self.subTest(mode=mode, raw=raw):
+                        row, _ = self.attempt(job, mode, [PREVIEW, raw])
+                        self.assertEqual(row["calls"], [PREVIEW])
+                        self.assertFalse(row["model_completed"] or row["apply_verified"])
+                        self.assertEqual(row["extracted_turns"], 0)
+                        self.assertEqual(row["corrections"], 0)
+                        self.assertEqual(len(row["action_errors"]), 1)
+                        self.assertEqual(row["total_tokens"], 6)
+            self.assertFalse(any("--apply" in c.args[0] for c in run.call_args_list))
 
     def test_no_blind_approval(self):
         with self.worker() as job:
@@ -665,6 +749,7 @@ class PublicRename(unittest.TestCase):
         with self.worker() as job:
             for actions in (
                 [PREVIEW, ["evidence"], ["apply"]],
+                [PREVIEW, ["evidence"], 'All sites match.\n```\nACTION: ["apply"]\n```'],
                 [
                     PREVIEW,
                     ["decline"],
@@ -682,7 +767,7 @@ class PublicRename(unittest.TestCase):
                     preview_format=os.getenv("TEST_FORMAT", "json"),
                 )
                 self.assertEqual(row["status"], "pass", row)
-                self.assertTrue(row["strict"])
+                self.assertEqual(row["strict"], not isinstance(actions[-1], str))
                 self.assertEqual(row["model_calls"], len(actions))
                 self.assertIn("cross_check", "".join(inputs))
                 self.assertNotIn("theme.ts", "".join(inputs))
@@ -694,11 +779,14 @@ class PublicRename(unittest.TestCase):
         with self.worker() as job:
             (job.root.parent / "git").symlink_to(shutil.which("git"))
             job.env["PATH"] = str(job.root.parent)
+            sites = "I found all three sites.\nACTION: " + json.dumps(SITES)
             row, inputs = self.attempt(
-                job, "hybrid", [PREVIEW, ["evidence"], SITES, ["apply"]]
+                job, "hybrid", [PREVIEW, ["evidence"], sites, ["apply"]]
             )
             self.assertIn("No approvable native", inputs[1])
             self.assertEqual(row["status"], "pass", row)
+            self.assertEqual(row["extracted_turns"], 1)
+            self.assertFalse(row["strict"])
             job.pristine()
 
     @unittest.skipUnless(

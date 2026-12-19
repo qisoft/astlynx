@@ -28,7 +28,7 @@ python3 scripts/agent_benchmark.py --regime adaptive > adaptive.jsonl
 
 The context axis changes Astlynx references, callers and impact only. Plain omits the flag, 0 requests the matching line, and 2 requests two lines on each side. Definitions and routing retain their original format. A separate disposable probe checks for the expected source line and nearby declaration in references output. Older binaries may silently ignore trailing arguments. An unsupported comparison fails preflight. Run rg and agent-lsp baselines separately from context experiments. Inspect the call trace to see whether a model actually used a context-bearing query.
 
-## Protocol 4
+## Protocol 5
 
 Each attempt starts a new conversation and a private TypeScript fixture with its own home, index and broker. The order function has either a unique declaration (`archiveOrder`) or a name shared with a theme function (`save`). Both include an aliased import, a comment and a string. The same fixture and task prompt apply to every provider and regime within a naming condition.
 
@@ -43,16 +43,29 @@ Location lists use unique 1-based file and line pairs in any order. Extra or mis
 
 ### Task correctness and response format
 
-Send exactly one JSON array per turn. The first element is the operation name. Each of the following examples is a separate response.
+Send one command per turn. The first element of the array names the operation. Each row below shows a separate command.
 
-| Intent | Entire response |
+| Intent | Command |
 | --- | --- |
 | Read a synthetic file | `["read","orders.ts"]` |
 | Edit one identifier in manual mode | `["edit","orders.ts",2,"archiveOrder","persistOrder"]` |
 | Submit one site | `["done",["orders.ts:2"]]` |
 | Finish a manual rename | `["done",[]]` |
 
-Surrounding whitespace is fine. A single leading byte order mark (`bom_turns`), a Markdown code block with an optional JSON language tag or a stray closing fence (`fenced_turns`) can pass the task but lose strict credit. The parser never extracts actions from prose, flattens nested arrays, combines provider messages or selects one action from a batch.
+The API still requires the whole response to decode as one JSON value. Both transports accept surrounding whitespace. A single leading byte order mark (`bom_turns`), a Markdown code block with an optional JSON language tag or a stray closing fence (`fenced_turns`) can pass the task but lose strict credit.
+
+With **Claude and Codex CLI** sessions, protocol 5 also accepts brief prose around one complete command on its own line. The line may start with `ACTION:` and may be enclosed in a plain or JSON code fence. For example, this reply uses one turn and one read.
+
+```text
+I'll check the declaration first.
+ACTION: ["read","orders.ts"]
+```
+
+For operations without arguments, the CLI also accepts `ACTION: evidence`, `ACTION: decline` and `ACTION: apply` on separate turns. When including prose with approval, use the explicit marker (`ACTION: apply` or `ACTION: ["apply"]`). An isolated `["apply"]` still works. A standalone array mentioned as part of a discussion cannot grant write approval without the marker.
+
+The harness parses the entire command line and applies the same argument and tool checks. Keep square brackets, braces, example labels and extra command markers out of the explanation. Inline mentions, quoted commands, broken wrappers and multiple or nested actions cannot authorize a tool call. Lists of sites inside a valid command remain valid. The harness never combines provider messages or infers approval from prose.
+
+Attempt and summary rows count commands extracted from surrounding text or an `ACTION:` prefix in `extracted_turns`. A successful extraction costs no correction and loses strict credit. A fenced command with prose increments both counters. A fence alone only increments `fenced_turns`. Usage and history estimates include the full reply.
 
 By default, Claude and Codex each get **one correction per attempt** on either transport. Set `--action-corrections 0` to stop at the first malformed decision. A completed text response with invalid JSON or a wrong action shape consumes a turn. If budget remains, the harness explains the rejection and requests one replacement action in the same conversation. Both requests count toward `--turns`, usage, cost and visible history. The harness never repeats an earlier tool call. Dispatch, permission checks, provider errors, incomplete responses, verification and wrong answers cannot trigger correction. A second malformed decision or one on the last turn ends the attempt with `invalid_response` (decode) or `invalid_action` (shape).
 
@@ -68,7 +81,7 @@ Manual rename in `rg` and `astlynx` (public `agent`) defaults to **oracle-assist
 
 Use `--no-auto-complete` to require an explicit submission as in protocol 3. Both settings use the same prompts. The config records the requested `auto_complete` setting and each attempt records whether it applied. Manual attempts report `manual_completion` as `auto` for an oracle stop, `explicit` for an accepted `done` action or null for neither. Summary counts `auto_completions` and `explicit_completions` describe these events even if final verification fails. Only an explicit `["done",[]]` can earn strict manual credit. A nonempty list of strings sets `rename_report_mismatch`. An automatic pass has `strict=false` because the model never submitted a report.
 
-Early stopping measures time and usage to first exact match with verifier assistance. It can prevent later mistakes and omit searches or decisions the model would have made. Checks also add local elapsed time. Run the explicit condition separately to measure whether a model recognizes completion. Keep the two conditions separate even within protocol 4. Their difference cannot establish tool speedup or predict autonomous success.
+Early stopping measures time and usage to first exact match with verifier assistance. It can prevent later mistakes and omit searches or decisions the model would have made. Checks also add local elapsed time. Run the explicit condition separately to measure whether a model recognizes completion. Keep the two conditions separate within each protocol version. Their difference cannot establish tool speedup or predict autonomous success.
 
 The summary reports `pass_at_1` for task success and `strict_pass_at_1` for passes that used bare JSON throughout, required no correction and supplied the required rename payload. It also reports total `corrections` and `malformed_turns`. `exact_renames` counts exact file outcomes regardless of submission. `rename_report_mismatches` counts submitted rename payloads differing from the empty list. Keep protocol versions separate when comparing results. Strict scoring on new turns cannot reproduce a run that would have stopped earlier.
 
@@ -156,7 +169,7 @@ summary = bench.summarize(rows)
 
 The public adapter defaults to explicit submission. Pass `allow_auto_complete=True` to `public_attempt` only for manual `rg` or `astlynx` tasks where `exact()` alone can certify completion and repeated checks have no side effects. An automatic stop skips the answer verifier because no answer was submitted. The command-line opt-out still takes precedence.
 
-Keep the returned `row["protocol"]` and `row["strict"]`. Recomputing strict credit from fences and rename reports alone would count recovered turns and automatic stops. Drivers using a custom argument namespace can supply `action_corrections` (0 or 1, default 1) and `malformed_dir` (default None). Record the protocol version, completion policy and correction budget for matched comparisons.
+Keep the returned `row["protocol"]` and `row["strict"]`. Recomputing strict credit from fences and rename reports alone would count extracted commands, recovered turns and automatic stops. Drivers using a custom argument namespace can supply `action_corrections` (0 or 1, default 1) and `malformed_dir` (default None). Record the protocol version, completion policy and correction budget for matched comparisons.
 
 For a custom loop, `benchmark_session.session(provider, model, live=True)` is a context manager for one CLI attempt. Only enter it after checking the operator's live opt-in and dataset. Call the yielded function as `decide(new_text, record, rates)` with a fresh `record = benchmark_providers.usage(provider, {})` and optional rates (pass `None` if unknown). It updates the record and returns raw decision text. Keep the record on failure. The low-level `bench.decode_action(raw)` still returns `(value, fenced)`. It only decodes JSON. Use `public_attempt` for shape validation, diagnostics, corrections and scoring.
 
