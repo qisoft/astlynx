@@ -7,6 +7,7 @@ pub(crate) mod explicit;
 mod residuals;
 mod review;
 pub(crate) mod typescript;
+pub use review::render_rename_review;
 
 struct Document {
     before: String,
@@ -434,6 +435,10 @@ fn verify(root: &Path, rename: &Rename) -> Value {
     json!({"matches_plan":failed.is_empty(),"failed":failed,"basis":"Re-read changed files and compared bytes with the approved edit."})
 }
 
+const SEMANTICS: &str = "Semantic coverage is unknown. Review remaining matches manually.";
+const INDEX_SKIPS: &str = "The index skipped files.";
+const SCAN_LIMITS: &str = "Residual scan truncated or skipped files.";
+
 fn report(
     root: &Path,
     home: &Path,
@@ -445,16 +450,16 @@ fn report(
 ) {
     let applied = answer.get("verification").is_some();
     let residuals = residuals::scan(root, home, modules, rename, applied);
-    let mut warnings = vec!["Semantic coverage is unknown. Review remaining matches manually."];
+    let mut warnings = vec![SEMANTICS];
     if applied && answer["verification"]["matches_plan"] != true {
         warnings.push("Verification failed after writing. Inspect the diff immediately.");
     }
     if status["skipped"] != json!([]) {
         answer["skipped"] = status["skipped"].clone();
-        warnings.push("The index skipped files.");
+        warnings.push(INDEX_SKIPS);
     }
     if residuals["truncated"] == true || residuals["skipped"] != 0 {
-        warnings.push("Residual scan truncated or skipped files.");
+        warnings.push(SCAN_LIMITS);
     }
     let files: Vec<_> = rename
         .documents
@@ -476,8 +481,8 @@ pub fn render(answer: &Value) -> String {
     };
     let mut out = format!(
         "{} → {} · {} edits in {} files",
-        strv(summary, "old_name"),
-        strv(summary, "new_name"),
+        strv(summary, "old_name").escape_debug(),
+        strv(summary, "new_name").escape_debug(),
         summary["edits"],
         files.len()
     );
@@ -488,13 +493,23 @@ pub fn render(answer: &Value) -> String {
             site["path"], site["line"], site["column"]
         );
     }
-    if let Some(review) = answer.get("review") {
+    if let Some(site) = answer.get("position") {
         let _ = write!(
             out,
-            "\nEdit hints {} · unresolved references unknown",
-            review["categories"]
+            "\nPosition {}:{}:{}",
+            site["path"], site["line"], site["column"]
         );
-        let _ = write!(out, "\nCollected residuals {}", review["residual_counts"]);
+    }
+    let checked = answer["review"]["checks"]["saved_plan"] == true;
+    if let Some(review) = answer.get("review") {
+        let _ = write!(out, "\nEdit hints {}", review["categories"]);
+        if !checked {
+            let _ = write!(
+                out,
+                " · unresolved references unknown\nCollected residuals {}",
+                review["residual_counts"]
+            );
+        }
     }
     for file in files {
         let _ = write!(out, "\n  {} · {}", file["path"], file["edits"]);
@@ -514,33 +529,37 @@ pub fn render(answer: &Value) -> String {
             let _ = write!(out, " {}", check["failed"]);
         }
     }
-    let hits = answer["residuals"]["hits"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let _ = write!(
-        out,
-        "\nRemaining candidates shown: {} of {} collected",
-        hits.len().min(10),
-        hits.len()
-    );
-    for hit in hits.iter().take(10) {
+    if checked {
+        out.push_str(&render_rename_review(answer));
+    } else {
+        let hits = answer["residuals"]["hits"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let _ = write!(
             out,
-            "\n  {}:{}:{} {}",
-            hit["path"],
-            hit["line"],
-            hit["column"],
-            strv(hit, "context")
+            "\nRemaining candidates shown: {} of {} collected",
+            hits.len().min(10),
+            hits.len()
         );
-    }
-    for warning in answer["warnings"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-    {
-        let _ = write!(out, "\nWarning: {warning}");
+        for hit in hits.iter().take(10) {
+            let _ = write!(
+                out,
+                "\n  {}:{}:{} {}",
+                hit["path"],
+                hit["line"],
+                hit["column"],
+                strv(hit, "context")
+            );
+        }
+        for warning in answer["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            let _ = write!(out, "\nWarning: {warning}");
+        }
     }
     if let Some(token) = answer["token"].as_str() {
         let _ = write!(

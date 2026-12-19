@@ -339,7 +339,7 @@ fn scoped_symbol_preview_and_cli_apply_verify_live_contents() {
         "old → updated",
         "extra.ts",
         "1:13 1:19",
-        "unresolved references unknown",
+        "Unresolved references unknown",
         "Warning",
         "comment",
         "Only after approval",
@@ -573,6 +573,11 @@ fn malformed_symbol_previews_never_expose_approval_tokens() {
     assert!(f.cmd().arg("stop").output().unwrap().status.success());
     let token = plan["token"].as_str().unwrap();
     let mut replies = vec![json!({}), json!({"token":token})];
+    for flag in ["truncated", "incomplete"] {
+        let mut bad = plan.clone();
+        bad[flag] = json!(true);
+        replies.push(bad);
+    }
     for (field, invalid) in [
         ("/outcome", json!("verified")),
         ("/definition", json!({})),
@@ -816,6 +821,12 @@ fn agent_preview_and_apply_keep_all_sites_and_verification() {
         "{positional}"
     );
     assert!(positional.contains(token));
+    assert!(positional.contains("definition unchecked"));
+    assert!(!positional.contains("definition included"));
+    assert_eq!(
+        preview["review"]["checks"]["definition_in_edits"],
+        Value::Null
+    );
     let args = ["old", "updated", "--preview"];
     let text = agent_text(f.rename(&args));
     let json = agent_text(f.rename(&[&args[..], &["--json"]].concat()));
@@ -836,6 +847,19 @@ fn agent_preview_and_apply_keep_all_sites_and_verification() {
     );
     assert_eq!(agent.trim_end(), mcp.as_str().unwrap());
     assert!(agent.contains("definition \"a.ts\":1:13"));
+    for report in [&agent, &text] {
+        assert!(
+            report.contains(
+                "Checked saved plan · file hashes=2 · edit positions=3 · definition included"
+            ),
+            "{report}"
+        );
+        assert!(
+            report.contains("? edited \"a.ts\" 1:27 comment 2:1 other 2:6 string"),
+            "{report}"
+        );
+        assert!(report.contains("approval"));
+    }
     assert!(agent.trim_end().ends_with(token));
     assert_eq!(fs::read_to_string(f.root.join("a.ts")).unwrap(), SOURCE);
     let applied = agent_text(f.rename(&["--apply", token, "--format", "agent"]));
@@ -857,6 +881,7 @@ fn agent_preview_and_apply_keep_all_sites_and_verification() {
         }
     }
     assert!(applied.contains("matches_plan=true"));
+    assert!(!applied.contains("Checked saved plan"));
     assert!(!applied.contains(token));
     assert_eq!(
         fs::read_to_string(f.root.join("extra.ts")).unwrap(),
@@ -871,6 +896,7 @@ fn agent_keeps_scan_limits_separate_from_edits() {
     fs::write(f.root.join("long.md"), "old ".repeat(110)).unwrap();
     fs::write(f.root.join("bad.txt"), [0xff]).unwrap();
     let preview = f.preview();
+    assert_eq!(preview["residuals"]["incomplete_edited_files"], json!([]));
     let token = preview["token"].as_str().unwrap();
     let request = json!({"op":"rename","file":"a.ts","line":1,"column":13,"new_name":"updated","format":"agent"});
     let agent = f.mcp(request, false);
@@ -880,6 +906,9 @@ fn agent_keeps_scan_limits_separate_from_edits() {
         "truncated (\"hits\")",
         "skipped=1",
         "Residual scan truncated",
+        "Edited files · residual scan complete",
+        "3 in edited files · 97 elsewhere",
+        "94 more elsewhere (see JSON)",
         "1:13 1:19",
         token,
     ] {
@@ -892,6 +921,119 @@ fn agent_keeps_scan_limits_separate_from_edits() {
         fs::read_to_string(f.root.join("a.ts")).unwrap(),
         SOURCE.replacen("old", "updated", 2)
     );
+}
+
+#[test]
+fn preview_distinguishes_local_parse_and_scan_gaps_from_repository_skips() {
+    let f = Fixture::new();
+    fs::write(f.root.join("extra.ts"), "old();\nconst = ;").unwrap();
+    fs::write(f.root.join("caller.secret.ts"), "old(); // old").unwrap();
+    fs::write(f.root.join("invalid.ts"), [0xff]).unwrap();
+    fs::write(f.root.join("other.ts"), "obj['old']").unwrap();
+    let mut request = json!({"op":"rename","name":"old","new_name":"updated"});
+    let report = f.mcp(request.clone(), false);
+    assert_eq!(
+        report["review"]["checks"],
+        json!({"saved_plan":true,"file_hashes":3,
+        "edit_positions":4,"definition_in_edits":true})
+    );
+    assert_eq!(report["review"]["parser"]["items"][0]["path"], "extra.ts");
+    assert_eq!(
+        report["residuals"]["incomplete_edited_files"],
+        json!(["caller.secret.ts"])
+    );
+    assert_eq!(report["skipped"], json!(["invalid.ts"]));
+    for format in ["agent", "text"] {
+        request["format"] = json!(format);
+        let output = f.mcp(request.clone(), false);
+        let output = output.as_str().unwrap();
+        for expected in [
+            "Repository parser diagnostics=1 · 1 in edited files",
+            "! \"extra.ts\":2:",
+            "(byte column) syntax error",
+            "residual scan incomplete for [\"caller.secret.ts\"]",
+            "Repository index skipped=1 · none in edited files",
+            "? other \"other.ts\" 1:6 dynamic_access",
+            "Semantic coverage is unknown",
+        ] {
+            assert!(output.contains(expected), "{output}");
+        }
+        assert!(output.ends_with(report["token"].as_str().unwrap()));
+    }
+}
+
+#[test]
+fn hit_limit_inside_an_edited_file_also_marks_unvisited_files() {
+    let f = Fixture::new();
+    fs::write(
+        f.root.join("a.ts"),
+        format!("{SOURCE}// {}", "old ".repeat(110)),
+    )
+    .unwrap();
+    fs::write(f.root.join("extra.ts"), "old();").unwrap();
+    let preview = f.preview();
+    assert_eq!(preview["residuals"]["limit"], "hits");
+    assert_eq!(
+        preview["residuals"]["incomplete_edited_files"],
+        json!(["a.ts", "extra.ts"])
+    );
+    let agent = agent_text(f.rename(&["old", "updated", "--preview", "--format", "agent"]));
+    assert!(agent.contains("residual scan incomplete for [\"a.ts\",\"extra.ts\"]"));
+    assert!(agent.contains("100 in edited files · 0 elsewhere"));
+    assert!(agent.contains("\"extra.ts\" 1:1"));
+    assert_eq!(agent.matches("? edited \"a.ts\"").count(), 1);
+}
+
+#[test]
+fn truncated_parser_page_cannot_clear_edited_files_or_truncate_edits() {
+    let f = Fixture::new();
+    let nested = format!("{}target(){}", "(".repeat(260), ")".repeat(260));
+    for n in 0..17 {
+        fs::write(f.root.join(format!("0-{n}.ts")), &nested).unwrap();
+    }
+    fs::write(f.root.join("extra.ts"), format!("old(); {nested}")).unwrap();
+    let report = f.preview();
+    assert_eq!(report["review"]["parser"]["coverage_truncated"], true);
+    assert_eq!(report["outcome"], "approval_required");
+    let agent = agent_text(f.rename(&["old", "updated", "--preview", "--format", "agent"]));
+    assert!(
+        agent.contains("Repository parser extraction gaps=16 · 0 in edited files shown"),
+        "{agent}"
+    );
+    assert!(agent.contains("further overlap unknown"));
+    assert!(agent.contains("\"extra.ts\" 1:1"));
+    assert!(agent
+        .trim_end()
+        .ends_with(report["token"].as_str().unwrap()));
+}
+
+#[test]
+fn older_daemon_cannot_supply_checks_or_imply_local_coverage() {
+    let f = Fixture::new();
+    let mut plan = f.preview();
+    assert!(f.cmd().arg("stop").output().unwrap().status.success());
+    plan["review"].as_object_mut().unwrap().remove("parser");
+    plan["residuals"]
+        .as_object_mut()
+        .unwrap()
+        .remove("incomplete_edited_files");
+    plan["review"]["checks"] =
+        json!({"saved_plan":true,"file_hashes":999,"definition_in_edits":true});
+    let responder = stale_daemon(&f, vec![plan]);
+    let agent = agent_text(f.rename(&["a.ts", "1", "13", "updated", "--format", "agent"]));
+    assert!(
+        agent.contains("parser status unknown") && agent.contains("residual scan coverage unknown")
+    );
+    assert!(agent.contains("file hashes=1 · edit positions=2 · definition unchecked"));
+    let report = f.mcp(
+        json!({"op":"rename","file":"a.ts","line":1,"column":13,"new_name":"updated"}),
+        false,
+    );
+    assert_eq!(
+        report["review"]["checks"]["definition_in_edits"],
+        Value::Null
+    );
+    responder.join().unwrap();
 }
 
 #[test]

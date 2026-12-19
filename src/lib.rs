@@ -23,7 +23,7 @@ pub mod parser;
 mod path;
 mod rename;
 pub use rename::explicit::MAX_EDITS;
-pub use rename::{render as render_rename, validate_preview};
+pub use rename::{render as render_rename, render_rename_review, validate_preview};
 pub mod route;
 mod scan;
 mod watch;
@@ -241,6 +241,9 @@ impl Ledger {
                     config: Value::Null,
                 };
                 let request = rename::resolve(&graph, q)?;
+                // Keep parser limits separate from the complete LSP edit list.
+                // Preview checks that this indexed generation still holds.
+                let parser = graph.query(&json!({"op":"diagnostics"}), 16)?;
                 tx.commit()?;
                 let mut v = lsp::run(
                     self,
@@ -267,6 +270,7 @@ impl Ledger {
                         &modules,
                         &mut v,
                     )?;
+                    v["review"]["parser"] = parser;
                 }
                 return Ok(v);
             }
