@@ -546,7 +546,7 @@ def summarize(rows):
         bom_turns=sum(r["bom_turns"] for r in rows),
         fenced_turns=sum(r["fenced_turns"] for r in rows),
         extracted_turns=sum(r["extracted_turns"] for r in rows),
-        approval_clarifications=sum(r["approval_clarifications"] for r in rows),
+        approval_clarifications=sum(r.get("approval_clarifications", 0) for r in rows),
         rename_report_mismatches=sum(r["rename_report_mismatch"] for r in rows),
         exact_renames=sum(r.get("files_exact") is True for r in rows),
         auto_completions=sum(r.get("manual_completion") == "auto" for r in rows),

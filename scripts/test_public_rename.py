@@ -427,6 +427,9 @@ class PublicRename(unittest.TestCase):
                 self.assertEqual(summary["strict_pass_at_1"], 0)
                 self.assertEqual(summary["malformed_turns"], 0)
                 self.assertEqual(summary["corrections"], 0)
+                legacy = row.copy()
+                del legacy["approval_clarifications"]
+                self.assertEqual(public.bench.summarize([legacy]), summary)
                 job.pristine()
 
     def test_cli_marker_above_its_action(self):
