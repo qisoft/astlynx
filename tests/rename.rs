@@ -1422,3 +1422,29 @@ fn hybrid_batch_rejects_a_mismatched_daemon_token_and_display() {
     }
     responder.join().unwrap();
 }
+
+#[test]
+fn rejected_hybrid_options_still_invalidate_approval() {
+    let f = Fixture::new();
+    let edits = json!([{"file":"a.ts","line":1,"column":13,"old":"old","new":"updated"}]);
+    for option in ["--watch", "--reuse-lsp"] {
+        let plan = f.mcp(
+            json!({"op":"rename","name":"old","new_name":"updated","hybrid":true}),
+            false,
+        );
+        let rejected = f
+            .cmd()
+            .arg("edit")
+            .arg(&f.root)
+            .arg(edits.to_string())
+            .args(["--hybrid", "--preview", option])
+            .output()
+            .unwrap();
+        assert!(!rejected.status.success());
+        assert!(
+            !f.apply(plan["token"].as_str().unwrap()).status.success(),
+            "{option}"
+        );
+    }
+    assert_eq!(fs::read_to_string(f.root.join("a.ts")).unwrap(), SOURCE);
+}

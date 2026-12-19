@@ -63,16 +63,6 @@ impl Ledger {
         }
     }
     pub fn query(&self, q: &Value) -> Result<Value> {
-        handles::validate(q)?;
-        if let Some(reuse) = q.get("reuse_lsp") {
-            ensure!(reuse.is_boolean(), "reuse_lsp must be boolean");
-            ensure!(
-                reuse == false
-                    || matches!(strv(q, "op"), "lsp" | "rename")
-                    || q["verify_lsp"] == true,
-                "reuse_lsp requires lsp, rename preview or verify_lsp"
-            );
-        }
         let exclusive = matches!(
             strv(q, "op"),
             "compact" | "clean" | "edit" | "apply" | "rename" | "index" | "verify"
@@ -93,27 +83,6 @@ impl Ledger {
     }
     fn execute(&self, q: &Value, exclusive: bool) -> Result<Value> {
         let op = strv(q, "op");
-        ensure!(
-            op == "edit" || q.get("edits").is_none(),
-            "edits require op edit"
-        );
-        if op == "batch" {
-            batch::validate(q)?;
-        }
-        ensure!(
-            q.get("scope").is_none() || (op == "impact" && q["changed"] != true),
-            "scope requires a symbol impact query"
-        );
-        ensure!(
-            op != "impact" || q["changed"] != true || q.get("depth").is_none(),
-            "impact depth requires a symbol query"
-        );
-        let context = context::parse(q)?;
-        let watched = q["watch"] == true;
-        ensure!(
-            !watched || op == "batch" || batch::READS.contains(&op),
-            "watch requires a parser read"
-        );
         let root = Path::new(strv(q, "root"));
         ensure!(
             root.is_absolute() && root.is_dir(),
@@ -139,6 +108,37 @@ impl Ledger {
         } else {
             None
         };
+        handles::validate(q)?;
+        if let Some(reuse) = q.get("reuse_lsp") {
+            ensure!(reuse.is_boolean(), "reuse_lsp must be boolean");
+            ensure!(
+                reuse == false
+                    || matches!(strv(q, "op"), "lsp" | "rename")
+                    || q["verify_lsp"] == true,
+                "reuse_lsp requires lsp, rename preview or verify_lsp"
+            );
+        }
+        ensure!(
+            op == "edit" || q.get("edits").is_none(),
+            "edits require op edit"
+        );
+        if op == "batch" {
+            batch::validate(q)?;
+        }
+        ensure!(
+            q.get("scope").is_none() || (op == "impact" && q["changed"] != true),
+            "scope requires a symbol impact query"
+        );
+        ensure!(
+            op != "impact" || q["changed"] != true || q.get("depth").is_none(),
+            "impact depth requires a symbol query"
+        );
+        let context = context::parse(q)?;
+        let watched = q["watch"] == true;
+        ensure!(
+            !watched || op == "batch" || batch::READS.contains(&op),
+            "watch requires a parser read"
+        );
         let r = root.to_str().context("invalid path")?;
         let changed = matches!(op, "diff" | "review") || q["changed"] == true;
         ensure!(

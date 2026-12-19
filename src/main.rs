@@ -120,7 +120,11 @@ fn serve(dir: PathBuf) -> Result<()> {
     Ok(())
 }
 fn call(home: &Path, q: Value) -> Result<Value> {
-    astlynx::handles::validate(&q)?;
+    // A replacement must reach the daemon to revoke its predecessor before
+    // request validation. The daemon checks handles for every operation.
+    if q["hybrid"] != true {
+        astlynx::handles::validate(&q)?;
+    }
     if matches!(q["op"].as_str(), Some("batch" | "edit")) {
         ensure!(
             serde_json::to_vec(&q)?.len() < 1024 * 1024,
