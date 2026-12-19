@@ -255,12 +255,21 @@ impl Ledger {
                 if v.get("result").is_some() {
                     let tx =
                         c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                    let (fresh, _) = index::refresh(self, &tx, &root, &modules, "verify", false)?;
+                    let (fresh, paths) =
+                        index::refresh(self, &tx, &root, &modules, "verify", false)?;
                     ensure!(
                         fresh["generation"] == status["generation"],
                         "workspace changed during preview"
                     );
-                    rename::preview(tx, &self.home, &root, &status, &request, &modules, &mut v)?;
+                    rename::preview(
+                        tx,
+                        &self.home,
+                        &root,
+                        (&status, paths),
+                        &request,
+                        &modules,
+                        &mut v,
+                    )?;
                     v["review"]["parser"] = parser;
                 }
                 return Ok(v);

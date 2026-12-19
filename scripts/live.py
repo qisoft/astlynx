@@ -102,12 +102,53 @@ def run(root, file, source):
         assert path.read_text().count("renamed") == 2
 
 
+def reexports(project):
+    project.mkdir()
+    (project / "tsconfig.json").write_text('{"compilerOptions":{"moduleResolution":"node"}}')
+    sources = {
+        "impl.ts": "export function act() { return 7; }",
+        "first.ts": "export {act, act as stable} from './impl';",
+        "second.ts": "export {act, stable} from './first';",
+        "use.ts": "import {act, act as local, stable} from './second'; act(); local(); stable();",
+        "namespace.ts": "import * as api from './second'; api.act(); api.stable();",
+        "unrelated.ts": "export function act() {}",
+    }
+    for name, text in sources.items():
+        (project / name).write_text(text)
+    args = ("rename", project, "act", "perform", "--preview", "--from", "impl.ts")
+    for extra, reason in [
+        (" const perform = 2;", "collision"),
+        (" const obj = {act};", "shorthand"),
+    ]:
+        (project / "use.ts").write_text(sources["use.ts"] + extra)
+        failure = subprocess.run([binary, *args], capture_output=True, text=True)
+        assert failure.returncode and reason in failure.stderr, failure
+    (project / "use.ts").write_text(sources["use.ts"])
+    preview = cli(*args)
+    assert preview["summary"]["edits"] == 8, preview
+    assert all((project / name).read_text() == text for name, text in sources.items())
+    applied = cli("apply", project, preview["token"])
+    assert applied["verification"]["matches_plan"], applied
+    expected = {
+        "impl.ts": "export function perform() { return 7; }",
+        "first.ts": "export {perform, perform as stable} from './impl';",
+        "second.ts": "export {perform, stable} from './first';",
+        "use.ts": "import {perform, perform as local, stable} from './second'; perform(); local(); stable();",
+        "namespace.ts": "import * as api from './second'; api.perform(); api.stable();",
+        "unrelated.ts": sources["unrelated.ts"],
+    }
+    for name, text in expected.items():
+        assert (project / name).read_text() == text, name
+    print("TypeScript re-export chain, aliases and refusals OK", flush=True)
+
+
 with tempfile.TemporaryDirectory() as temp:
     tmp = Path(temp).resolve()
     os.environ["ASTLYNX_HOME"] = str(tmp / "db")
     failed = []
     try:
         if not os.getenv("ONLY") or os.getenv("ONLY") == "main.ts":
+            reexports(tmp / "reexports")
             project = tmp / "imports"
             project.mkdir()
             (project / "tsconfig.json").write_text(

@@ -6,6 +6,7 @@ use url::Url;
 pub(crate) mod explicit;
 mod residuals;
 mod review;
+pub(crate) mod typescript;
 pub use review::render_rename_review;
 
 struct Document {
@@ -43,7 +44,7 @@ fn offset(s: &str, pos: &Value) -> Result<usize> {
     ensure!(units == col, "invalid offset");
     Ok(s.len())
 }
-fn files(root: &Path, edit: &Value, new: &str) -> Result<Rename> {
+fn documents(edit: &Value) -> Result<BTreeMap<&str, &Value>> {
     let mut documents = BTreeMap::new();
     if let Some(map) = edit["changes"].as_object() {
         for (uri, changes) in map {
@@ -61,9 +62,13 @@ fn files(root: &Path, edit: &Value, new: &str) -> Result<Rename> {
             );
         }
     }
+    Ok(documents)
+}
+
+fn files(root: &Path, edit: &Value, new: &str) -> Result<Rename> {
     let mut result = BTreeMap::new();
     let mut original = None;
-    for (uri, edits) in documents {
+    for (uri, edits) in documents(edit)? {
         let path = Url::parse(uri)?
             .to_file_path()
             .map_err(|_| anyhow!("expected local URI"))?;
@@ -232,14 +237,29 @@ pub(super) fn preview(
     tx: rusqlite::Transaction<'_>,
     home: &Path,
     root: &Path,
-    status: &Value,
+    snapshot: (&Value, Arc<bindings::Paths>),
     request: &Value,
     modules: &[languages::Language],
     answer: &mut Value,
 ) -> Result<()> {
+    let (status, paths) = snapshot;
     let new = strv(request, "new_name");
     let generation = &status["generation"];
     let rename = files(root, &answer["result"], new)?;
+    if let Some(first) = answer
+        .as_object_mut()
+        .and_then(|a| a.remove("initial_typescript_edit"))
+    {
+        let graph = graph::Graph {
+            row_time: Default::default(),
+            modules,
+            paths,
+            c: &tx,
+            root: root.to_str().context("non UTF-8 root")?,
+            config: Value::Null,
+        };
+        typescript::validate(&graph, &rename, &first, new)?;
+    }
     if let Some(name) = request.get("name") {
         let path = root.join(strv(request, "file"));
         let doc = rename

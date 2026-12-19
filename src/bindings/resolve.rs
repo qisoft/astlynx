@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 const MAX_EXPORTS: usize = 64;
 
 impl Graph<'_> {
-    fn indexed_module(&self, importer: &str, spec: &str) -> Result<Option<String>> {
+    pub(crate) fn indexed_module(&self, importer: &str, spec: &str) -> Result<Option<String>> {
         let mut stmt = self
             .c
             .prepare_cached("SELECT 1 FROM files WHERE root=? AND path=?")?;
