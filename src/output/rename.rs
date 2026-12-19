@@ -2,10 +2,7 @@
 //! Never fall back to printing the raw daemon reply (it can contain a token).
 use super::{field, rows};
 use serde_json::Value;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt::Write,
-};
+use std::{collections::BTreeSet, fmt::Write};
 
 fn edits(out: &mut String, v: &Value) -> Option<()> {
     let summary = &v["summary"];
@@ -106,41 +103,16 @@ pub(crate) fn render(v: &Value) -> String {
             write!(out, " {}", check["failed"]).unwrap();
         }
     }
-    let scan = &v["residuals"];
-    let hits = rows(&scan["hits"]);
-    let mut counts = BTreeMap::new();
-    for hit in hits {
-        *counts.entry(field(hit, "context")).or_insert(0usize) += 1;
-    }
-    write!(
-        out,
-        "\nUnresolved references unknown · residuals={}",
-        hits.len()
-    )
-    .unwrap();
-    for (kind, n) in counts {
-        write!(out, " {}={n}", kind.escape_debug()).unwrap();
-    }
-    if scan["truncated"] == true {
-        write!(out, " truncated ({})", scan["limit"]).unwrap();
-    }
-    if scan["identifier_truncated"] == true {
-        out.push_str(" identifier_truncated");
-    }
-    if scan["skipped"].as_u64().is_some_and(|n| n > 0) {
-        write!(out, " skipped={}", scan["skipped"]).unwrap();
-    }
-    if let Some(skipped) = v.get("skipped") {
-        write!(out, "\nIndex skipped {skipped}").unwrap();
-    }
-    for warning in rows(&v["warnings"]).iter().filter_map(Value::as_str) {
-        write!(out, "\n! {}", warning.escape_debug()).unwrap();
-    }
+    out.push_str(&astlynx::render_rename_review(v));
     if let Some(token) = v["token"]
         .as_str()
         .filter(|_| complete && v.get("verification").is_none())
     {
-        write!(out, "\nToken: {token}").unwrap();
+        write!(
+            out,
+            "\nReview all sites and risks. Apply only after explicit approval.\nToken: {token}"
+        )
+        .unwrap();
     }
     out
 }
