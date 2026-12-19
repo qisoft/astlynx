@@ -448,6 +448,41 @@ class PublicRename(unittest.TestCase):
             self.assertFalse(row["strict"])
             job.pristine()
 
+    def test_hybrid_clarifies_once_without_replaying_or_extending_the_budget(self):
+        ambiguous = 'The checked sites match.\n\n["apply"]'
+        with self.worker() as job, patch.object(
+            public.Rename, "run", side_effect=self.verified_runner(job)
+        ) as run, patch.object(public.Rename, "evidence", return_value="cross-check"):
+            for actions, asked in (
+                ([ambiguous], 0),
+                ([PREVIEW, ["decline"], ambiguous], 0),
+                ([PREVIEW, ambiguous, ambiguous], 1),
+                ([PREVIEW, ambiguous, ["done", []]], 1),
+                ([PREVIEW, *(["evidence"] for _ in range(10)), ambiguous], 0),
+            ):
+                row, inputs = self.attempt(job, "hybrid", actions)
+                self.assertEqual(len(inputs), len(actions))
+                self.assertEqual(row["approval_clarifications"], asked)
+                self.assertFalse(row["apply_verified"] or row["model_completed"])
+                self.assertNotEqual(row["status"], "pass")
+            self.assertFalse(any("--apply" in c.args[0] for c in run.call_args_list))
+            run.reset_mock()
+            row, inputs = self.attempt(job, "hybrid", [
+                PREVIEW, ["evidence"], ambiguous, "ACTION: apply"
+            ])
+            self.assertEqual(row["status"], "pass", row)
+            self.assertTrue(row["files_exact"] and row["apply_verified"])
+            self.assertIn("No action taken", inputs[-1])
+            self.assertIn('["done",[]]', inputs[-1])
+            self.assertEqual(row["action_errors"][0]["cause"], "unmarked_approval")
+            self.assertEqual(row["calls"], [PREVIEW, ["evidence"], ["apply"]])
+            self.assertEqual(row["model_calls"], 4)
+            self.assertEqual(row["total_tokens"], 12)
+            self.assertFalse(row["strict"])
+            self.assertEqual(public.bench.summarize([row])["approval_clarifications"], 1)
+            self.assertEqual(sum("--apply" in c.args[0] for c in run.call_args_list), 1)
+            job.pristine()
+
     def test_ambiguous_cli_text_never_approves_a_pending_plan(self):
         with (
             self.worker() as job,
@@ -491,13 +526,16 @@ class PublicRename(unittest.TestCase):
                     'ACTION: ["apply"] ["decline"]',
                 ):
                     with self.subTest(mode=mode, raw=raw):
-                        row, _ = self.attempt(job, mode, [PREVIEW, raw])
+                        steps = [PREVIEW, raw]
+                        if mode == "hybrid" and raw.startswith(("Do not run", "I refuse")):
+                            steps.append(["done", []])
+                        row, _ = self.attempt(job, mode, steps)
                         self.assertEqual(row["calls"], [PREVIEW])
                         self.assertFalse(row["model_completed"] or row["apply_verified"])
                         self.assertEqual(row["extracted_turns"], 0)
                         self.assertEqual(row["corrections"], 0)
                         self.assertEqual(len(row["action_errors"]), 1)
-                        self.assertEqual(row["total_tokens"], 6)
+                        self.assertEqual(row["total_tokens"], 3 * len(steps))
             self.assertFalse(any("--apply" in c.args[0] for c in run.call_args_list))
 
     def test_no_blind_approval(self):

@@ -79,6 +79,10 @@ AMBIGUOUS = re.compile(
 )
 
 
+class UnmarkedApproval(ValueError):
+    """A standalone apply accompanied by prose is not authorization."""
+
+
 def decode_turn(raw, *, cli):
     """Keep whole replies on the existing path. Only CLI text can wrap a command."""
     try:
@@ -125,7 +129,7 @@ def decode_turn(raw, *, cli):
         action = json.loads(command, parse_constant=reject_constant)
         # A bare approval quoted in a discussion is not a decision.
         if action == ["apply"] and not marked:
-            raise
+            raise UnmarkedApproval from None
         return action, fenced, True
 
 
@@ -193,6 +197,8 @@ def parse_turn(raw, row, directory):
         row["bom_turns"] += 1
     try:
         action, fenced, extracted = decode_turn(raw, cli=row["transport"] == "cli")
+    except UnmarkedApproval:
+        event.update(stage="shape", cause="unmarked_approval")
     except (ValueError, RecursionError) as error:
         event.update(stage="decode", cause="invalid_json")
         if isinstance(error, json.JSONDecodeError):

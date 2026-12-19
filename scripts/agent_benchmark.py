@@ -193,6 +193,20 @@ def loop(tools, args, row, text, verifier, decide, auto_check):
             action = actions.parse_turn(raw, row, getattr(args, "malformed_dir", None))
             if action is None:
                 issue = row["action_errors"][-1]
+                if (
+                    issue["cause"] == "unmarked_approval"
+                    and getattr(tools, "can_clarify_approval", False)
+                    and turn < args.turns
+                    and not row["approval_clarifications"]
+                ):
+                    row["approval_clarifications"] += 1
+                    text = (
+                        "No action taken. An unmarked apply in prose is ambiguous. "
+                        'To stop without writing, send ["done",[]]. '
+                        "Only if you approve the current preview, send ACTION: apply. "
+                        "You may also continue investigating."
+                    )
+                    continue
                 if turn == args.turns or row["corrections"] >= row["action_corrections"]:
                     row.update(error_stage=issue["stage"], error=issue["cause"])
                     return "invalid_response" if issue["stage"] == "decode" else "invalid_action"
@@ -407,6 +421,7 @@ def evaluate(
         corrections=0,
         action_errors=[],
         extracted_turns=0,
+        approval_clarifications=0,
         bom_turns=0,
         provider=args.provider,
         transport=args.transport,
@@ -531,6 +546,7 @@ def summarize(rows):
         bom_turns=sum(r["bom_turns"] for r in rows),
         fenced_turns=sum(r["fenced_turns"] for r in rows),
         extracted_turns=sum(r["extracted_turns"] for r in rows),
+        approval_clarifications=sum(r["approval_clarifications"] for r in rows),
         rename_report_mismatches=sum(r["rename_report_mismatch"] for r in rows),
         exact_renames=sum(r.get("files_exact") is True for r in rows),
         auto_completions=sum(r.get("manual_completion") == "auto" for r in rows),
