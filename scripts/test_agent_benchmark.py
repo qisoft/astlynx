@@ -759,6 +759,7 @@ class AccountingTests(unittest.TestCase):
                 ("malformed", "decode", "invalid_json"),
                 ('Found it.\n["done",["orders.ts:2"]]', "decode", "invalid_json"),
                 ('ACTION: ["done",["orders.ts:2"]]', "decode", "invalid_json"),
+                ('ACTION:\n["done",["orders.ts:2"]]', "decode", "invalid_json"),
                 ('["done",NaN]', "decode", "invalid_json"),
                 ('["done",Infinity]', "decode", "invalid_json"),
                 ('["done",[]] ["read","orders.ts"]', "decode", "trailing_data"),
