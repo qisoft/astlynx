@@ -165,7 +165,7 @@ class ProtocolTests(unittest.TestCase):
         run.assert_called()
 
     @patch.object(Tools, "run", return_value="{}")
-    def test_protocol_four_repeats_are_grouped_per_task(self, _run):
+    def test_protocol_five_repeats_are_grouped_per_task(self, _run):
         args = bench.parse(
             [
                 "--trials",
@@ -183,7 +183,7 @@ class ProtocolTests(unittest.TestCase):
         with patch.object(bench, "parse", return_value=args), contextlib.redirect_stdout(output):
             bench.main()
         rows = [json.loads(line) for line in output.getvalue().splitlines()]
-        self.assertEqual(rows[0]["protocol"], 4)
+        self.assertEqual(rows[0]["protocol"], 5)
         self.assertEqual(rows[0]["transport"], "replay")
         for task in args.task:
             cases = [row for row in rows if row.get("task") == task]
@@ -230,6 +230,7 @@ for line in sys.stdin:
         if method != "turn/start":
             if method == "thread/start":
                 assert msg["params"]["ephemeral"] and msg["params"]["sandbox"] == "read-only"
+                assert "own line" in msg["params"]["baseInstructions"]
             emit(id=msg["id"], result=dict(account=dict(type="chatgpt"), thread=dict(id="t"), model="m"))
             continue
         assert msg["params"]["threadId"] == "t"
@@ -247,17 +248,18 @@ for line in sys.stdin:
     else:
         assert "--restricted" in sys.argv and "--no-session-persistence" in sys.argv
         assert sys.argv[sys.argv.index("--tools")+1] == ""
+        assert "own line" in sys.argv[sys.argv.index("--system-prompt")+1]
         text = msg["message"]["content"]
         emit(type="system", subtype="init", tools=[], mcp_servers=[])
         emit(type="result", session_id="s", result=next(actions), num_turns=1, is_error=False,
              stop_reason="end_turn", modelUsage={"m":{}}, usage=dict(input_tokens=6,
              output_tokens=5, cache_creation_input_tokens=1, cache_read_input_tokens=3))
     if "Rejected response" in text:
-        assert "No action was executed" in text and "expected_array" in text
+        assert "No action was executed" in text and "own line" in text
     elif "export function" in text:
         assert "Allowed navigation" not in text and "Work in" not in text
     else:
-        assert "Allowed navigation" in text
+        assert "Allowed navigation" in text and "own line" in text
 """
 
     def args(self, provider):
@@ -291,21 +293,50 @@ for line in sys.stdin:
                         self.assertEqual(row["requests"][1]["model"], "m")
                         self.assertIsNone(row["cost_usd"])
 
-    def test_cli_correction_keeps_session_and_both_usage_records(self):
+    def scripted_cli(self, provider, first, last='["done",["orders.ts:2"]]'):
+        stub = self.FAKE.replace('["read","orders.ts"]', first).replace(
+            '["done",["orders.ts:2"]]', last
+        )
         with tempfile.TemporaryDirectory() as path:
-            for provider in api.KEYS:
-                binary = Path(path) / provider
-                stub = self.FAKE.replace('["read","orders.ts"]', '{"action":"read"}')
-                binary.write_text(f"#!{sys.executable}\n" + stub)
-                binary.chmod(0o700)
-                with patch.dict(
-                    os.environ, {"PATH": path, "CODEX_HOME": path, "USER": "benchmark-user"}
-                ):
-                    row = bench.attempt(
-                        self.args(provider), "rg", "locate", "unique", "cold", "plain", 1
-                    )
+            binary = Path(path) / provider
+            binary.write_text(f"#!{sys.executable}\n" + stub)
+            binary.chmod(0o700)
+            with patch.dict(
+                os.environ, {"PATH": path, "CODEX_HOME": path, "USER": "benchmark-user"}
+            ):
+                return bench.attempt(
+                    self.args(provider), "rg", "locate", "unique", "cold", "plain", 1
+                )
+
+    def test_cli_extracts_one_command_without_extra_requests(self):
+        for provider in api.KEYS:
+            row = self.scripted_cli(
+                provider,
+                r'Checking the source.\n["read","orders.ts"]\nOne file.',
+                r'Found it.\n```json\nACTION: ["done",["orders.ts:2"]]\n```',
+            )
+            self.assertEqual(row["status"], "pass", row)
+            self.assertEqual(row["calls"], [["read", "orders.ts"]])
+            self.assertEqual(row["model_calls"], 2)
+            self.assertEqual(row["total_tokens"], 30)
+            self.assertEqual(row["action_errors"], [])
+            self.assertEqual(row["corrections"], 0)
+            self.assertEqual(row["fenced_turns"], 1)
+            self.assertEqual(row["extracted_turns"], 2)
+            self.assertFalse(row["strict"])
+            self.assertNotIn("Checking the source", json.dumps(row))
+
+    def test_cli_correction_keeps_session_and_both_usage_records(self):
+        for provider in api.KEYS:
+            for first, cause in (
+                ('{"action":"read"}', "expected_array"),
+                (r'Checking.\n["read","orders.ts"]\n["done",[]]', "invalid_json"),
+            ):
+                row = self.scripted_cli(provider, first)
                 self.assertEqual(row["status"], "pass", row)
                 self.assertEqual(row["calls"], [])
+                self.assertEqual(row["action_errors"][0]["cause"], cause)
+                self.assertEqual(row["extracted_turns"], 0)
                 self.assertEqual(row["corrections"], 1)
                 self.assertEqual([r["total_tokens"] for r in row["requests"]], [15, 15])
                 self.assertFalse(row["strict"])
@@ -480,7 +511,7 @@ for line in sys.stdin:
             file = args.malformed_dir / row["action_errors"][0]["file"]
             self.assertEqual(file.read_text(), "[]")
             self.assertIn('["done",[]]', decide.call_args_list[0].args[0])
-            self.assertEqual(row["protocol"], 4)
+            self.assertEqual(row["protocol"], 5)
             self.assertEqual(row["status"], "pass")
             self.assertFalse(row["strict"])
             self.assertEqual(row["calls"], [["find", "save"], ["read", "a.ts", 7]])
@@ -726,6 +757,8 @@ class AccountingTests(unittest.TestCase):
         for provider, payload, tokens in [("claude", claude, 20), ("codex", codex, 15)]:
             for raw, stage, cause in [
                 ("malformed", "decode", "invalid_json"),
+                ('Found it.\n["done",["orders.ts:2"]]', "decode", "invalid_json"),
+                ('ACTION: ["done",["orders.ts:2"]]', "decode", "invalid_json"),
                 ('["done",NaN]', "decode", "invalid_json"),
                 ('["done",Infinity]', "decode", "invalid_json"),
                 ('["done",[]] ["read","orders.ts"]', "decode", "trailing_data"),

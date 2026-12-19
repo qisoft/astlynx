@@ -24,7 +24,7 @@ from benchmark_tools import REGIMES, Tools
 
 # Keep the public driver's low-level parser available as bench.decode_action.
 decode_action = actions.decode_action
-PROTOCOL = 4
+PROTOCOL = 5
 TSCONFIG = '{"include":["*.ts"],"typeAcquisition":{"enable":false}}'
 
 TASKS = {
@@ -79,11 +79,11 @@ def verify(root, name, task, answer):
     )
 
 
-def prompt(tools):
+def prompt(tools, *, cli=False):
     if tools.rename_mode == "native":
         return f"""Rename the exported order storage function {tools.name} in orders.ts and its uses
 to persistOrder. Preserve aliases, comments, strings, the theme function and all other bytes.
-Reply with exactly one JSON array per turn, no prose or fences.
+{actions.CLI_FORMAT if cli else "Reply with exactly one JSON array per turn, no prose or fences."}
 Start with ["preview","{tools.name}","orders.ts"]. No search or coordinates needed.
 Review all sites, residuals and warnings. Only if approved, send ["apply"].
 Apply verifies the approved edits and ends the attempt. No manual edits or done action.
@@ -96,7 +96,7 @@ Files: {", ".join(sorted(tools.sources))}. Do not execute code."""
     return f"""Work in this TypeScript project. Files: {", ".join(sorted(tools.sources))}.
 Target the order storage function {tools.name}. Exclude the theme function.
 {TASKS[tools.task]} Ignore comments, strings and unrelated names.
-{actions.FORMAT}
+{actions.guidance(tools.rename_mode, cli)}
 Example read: ["read","example.ts"]. Use real project paths and integer positions.
 ["read",file] reads a numbered file. {edits} Positions are 1-based.
 Finish a lookup with the complete list of unique sites.
@@ -143,14 +143,15 @@ def measure(text):
 
 
 def play(tools, args, row, *, task_prompt=None, verifier=verify, auto_check=None):
-    guidance = actions.NATIVE_FORMAT if tools.rename_mode == "native" else actions.FORMAT
-    if tools.rename_mode == "hybrid":
-        guidance = 'Reply with one JSON array only. Only ["apply"] approves the latest preview.'
-    text = f"{task_prompt}\n{guidance}" if task_prompt else prompt(tools)
+    cli = args.transport == "cli"
+    text = (
+        f"{task_prompt}\n{actions.guidance(tools.rename_mode, cli)}"
+        if task_prompt
+        else prompt(tools, cli=cli)
+    )
     row["prompt_bytes"], row["prompt_tokens_estimate"] = measure(text)
     if args.provider != "replay" and (not args.live or not args.model):
         raise ValueError("live decisions require opt-in and model")
-    cli = args.transport == "cli"
     row["_stage"] = "session"
     with session(args.provider, args.model, live=args.live) if cli else nullcontext() as decide:
         status = loop(tools, args, row, text, verifier, decide, auto_check)
@@ -199,7 +200,7 @@ def loop(tools, args, row, text, verifier, decide, auto_check):
                 text = (
                     f"Rejected response ({issue['cause']}). No action was executed this turn. "
                     "Send one corrected action using the specified argument types. "
-                    + (actions.NATIVE_FORMAT if tools.rename_mode == "native" else actions.FORMAT)
+                    + actions.guidance(tools.rename_mode, args.transport == "cli")
                 )
                 continue
         op, *params = action
@@ -405,6 +406,7 @@ def evaluate(
         action_corrections=corrections,
         corrections=0,
         action_errors=[],
+        extracted_turns=0,
         bom_turns=0,
         provider=args.provider,
         transport=args.transport,
@@ -467,14 +469,7 @@ def evaluate(
             )
         if row["status"] == "pass" and row["files_exact"] is not True:
             row["status"] = "wrong"
-    row["strict"] = (
-        row["status"] == "pass"
-        and row["manual_completion"] != "auto"
-        and not row["action_errors"]
-        and not row["bom_turns"]
-        and not row["fenced_turns"]
-        and not row["rename_report_mismatch"]
-    )
+    row["strict"] = strict_pass(row)
     if begin is not None:
         row["elapsed_ms"] = round((time.perf_counter() - begin) * 1000, 3)
     usage = totals(row["requests"])
@@ -491,6 +486,18 @@ def evaluate(
         **usage,
         tool_calls=len(row["calls"]),
         model_calls=len(row["requests"]),
+    )
+
+
+def strict_pass(row):
+    return (
+        row["status"] == "pass"
+        and row["manual_completion"] != "auto"
+        and not row["action_errors"]
+        and not row["bom_turns"]
+        and not row["fenced_turns"]
+        and not row["extracted_turns"]
+        and not row["rename_report_mismatch"]
     )
 
 
@@ -523,6 +530,7 @@ def summarize(rows):
         malformed_turns=sum(len(r["action_errors"]) for r in rows),
         bom_turns=sum(r["bom_turns"] for r in rows),
         fenced_turns=sum(r["fenced_turns"] for r in rows),
+        extracted_turns=sum(r["extracted_turns"] for r in rows),
         rename_report_mismatches=sum(r["rename_report_mismatch"] for r in rows),
         exact_renames=sum(r.get("files_exact") is True for r in rows),
         auto_completions=sum(r.get("manual_completion") == "auto" for r in rows),

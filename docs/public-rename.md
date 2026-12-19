@@ -11,9 +11,18 @@ Use [public_rename.py](../scripts/public_rename.py) to compare four workflows on
 
 Manual searches see the initial snapshot. Reads show the in-memory edits and up to ten lines on either side. Each edit changes one whole identifier on a 1-based line. Searches and reads are capped at 24,000 characters. Both manual conditions use the same cap and edit rules and permit one protocol correction within the 12 turns. Native uses a strict two-turn cap without correction. Native preview always uses the real CLI and language server. The first decision must be `["preview",name,origin]`. The harness supplies the requested replacement and `--preview --from`, retains the local token and sends the plan without that token. An oversized plan fails closed. Only a separate `["apply"]` authorizes that exact token once. Native `["done",[]]` declines. There is no model request after apply, fallback edit, replay or automatic retry.
 
+All four modes use [protocol 5](agent-benchmark.md#protocol-5). The CLI may surround a single command line with brief prose and an optional code fence. For example, after a hybrid evidence check the following reply approves the pending plan.
+
+```text
+The declaration and both calls match the preview.
+ACTION: ["apply"]
+```
+
+The bare line `["apply"]` also works. A sentence mentioning that command, a quoted example or two commands cannot approve a plan. The harness counts extracted commands in `extracted_turns` and excludes those attempts from strict successes. The turn limits, verification and correction budgets still apply. Compare protocol 5 runs separately from earlier results.
+
 ## Manual completion
 
-Protocol 4 enables oracle-assisted early stopping for `rg` and `agent` by default. After each successful edit, the driver checks that the worker checkout is clean and that the entire overlay matches the frozen file set and bytes. A match ends the attempt without asking for `done`, even on turn 12. Partial changes and extra edits keep the loop running. The model receives no sites, counts or hints from the verifier. The last tool result counts toward output size, and usage includes only actual requests. A separate final check remains mandatory. This rule cannot approve a plan or recover a failed action.
+Since protocol 4, oracle-assisted early stopping is enabled for `rg` and `agent` by default. After each successful edit, the driver checks that the worker checkout is clean and that the entire overlay matches the frozen file set and bytes. A match ends the attempt without asking for `done`, even on turn 12. Partial changes and extra edits keep the loop running. The model receives no sites, counts or hints from the verifier. The last tool result counts toward output size, and usage includes only actual requests. A separate final check remains mandatory. This rule cannot approve a plan or recover a failed action.
 
 For the earlier submission requirement, add `--no-auto-complete` to either command or pass `auto_complete=False` to `run_job`. Keep these runs separate. Early stopping can omit further searches, an incorrect follow-up edit or a missing submission. It also adds local Git checks to elapsed time. The resulting success rates and token totals measure a workflow with access to the oracle. They cannot establish whether a model independently recognized completion or how much a search tool alone saved.
 
