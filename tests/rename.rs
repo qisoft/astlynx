@@ -1261,6 +1261,189 @@ fn warm_provider_oom_reports_limits_and_retires_the_worker() {
     assert_eq!(f.mcp(refs("a.ts"), false)["lsp_reused"], false);
 }
 
+fn reexport_fixture() -> Fixture {
+    let f = Fixture::new();
+    fs::write(f.root.join("a.ts"), "export const old = 1;").unwrap();
+    fs::write(f.root.join("b.ts"), "export {old} from './a';").unwrap();
+    fs::write(f.root.join("c.ts"), "import {old} from './b'; old();").unwrap();
+    let server = SERVER
+        .replace(
+            "dep = pathlib.Path",
+            r#"prefs = msg['params']['initializationOptions']['preferences']
+        assert prefs['quotePreference'] == 'single'
+        follow = prefs.get('providePrefixAndSuffixTextForRename') is False
+        dep = pathlib.Path"#,
+        )
+        .replace(
+            "== {'line':0, 'character':12}",
+            "== {'line':0, 'character':13}",
+        )
+        .replace(
+            "    else:\n        result = None",
+            r#"        def uri(name): return pathlib.Path(name).resolve().as_uri()
+        new = msg['params']['newName']
+        changes = {uri('a.ts'):[edit(13)], uri('b.ts'):[edit(8)]}
+        if follow:
+            if new == 'exhausted':
+                sys.stderr.write('JavaScript heap out of memory')
+                sys.exit(1)
+            consumer = pathlib.Path('c.ts').read_text()
+            changes[uri('c.ts')] = [edit(consumer.index('old')), edit(consumer.rindex('old'))]
+            if new == 'incomplete': changes[uri('c.ts')].pop()
+            if new == 'missing': del changes[uri('b.ts')]
+            if new == 'complex': changes[uri('b.ts')][0]['newText'] += ' as old'
+            if new == 'outside': changes[uri('../other.ts')] = [edit(0)]
+        else:
+            changes[uri('b.ts')][0]['newText'] += ' as old'
+        result = {'changes': changes}
+    else:
+        result = None"#,
+        );
+    fs::write(
+        f.home.join("providers.json"),
+        json!([{
+            "language":"typescript", "tsserver": true, "command":"python3", "args":["-c",server],
+            "options":{"preferences":{"quotePreference":"single"}}
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    f
+}
+
+#[test]
+fn typescript_reexport_approval_covers_downstream_files() {
+    let f = reexport_fixture();
+    let plan = success(f.rename(&["old", "updated", "--preview", "--from", "a.ts", "--json"]));
+    assert_eq!(plan["summary"]["edits"], 4);
+    assert_eq!(plan["outcome"], "approval_required");
+    assert!(plan.get("initial_typescript_edit").is_none());
+    let consumer = f.root.join("c.ts");
+    assert_eq!(
+        fs::read_to_string(&consumer).unwrap(),
+        "import {old} from './b'; old();"
+    );
+    fs::write(&consumer, "import {old} from './b'; old(); // changed").unwrap();
+    let stale = f.apply(plan["token"].as_str().unwrap());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("stale preview"));
+    let fresh = f.mcp(
+        json!({"op":"rename","file":"a.ts","line":1,"column":14,"new_name":"updated"}),
+        false,
+    );
+    assert_eq!(fresh["review"]["locations"]["c.ts"], json!(["1:9", "1:26"]));
+    let applied = f.mcp(json!({"op":"apply","token":fresh["token"]}), false);
+    assert_eq!(applied["verification"]["matches_plan"], true);
+    assert_eq!(
+        fs::read_to_string(&consumer).unwrap(),
+        "import {updated} from './b'; updated(); // changed"
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("b.ts")).unwrap(),
+        "export {updated} from './a';"
+    );
+}
+
+#[test]
+fn typescript_reexport_retry_rejects_unsafe_or_inconsistent_edits() {
+    let f = reexport_fixture();
+    let reject = |new: &str, expected: &str| {
+        let out = f.rename(&["old", new, "--preview", "--from", "a.ts", "--json"]);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && error.contains(expected),
+            "{new}: {error}"
+        );
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("token"));
+    };
+    let failed = success(f.rename(&["old", "exhausted", "--preview", "--from", "a.ts", "--json"]));
+    assert_eq!(failed["outcome"], "unavailable");
+    assert!(failed["unavailable"][0]
+        .as_str()
+        .unwrap()
+        .contains("out of memory"));
+    assert!(failed.get("token").is_none());
+    reject("missing", "omitted a document");
+    reject("incomplete", "omitted an import use");
+    reject("complex", "non-identifier edit refused");
+    reject("outside", "unsafe edit path");
+    reject("class", "reserved TypeScript name");
+    fs::write(f.root.join("b.ts"), "export {old as stable} from './a';").unwrap();
+    reject("updated", "expected an unaliased TypeScript export");
+    fs::write(
+        f.root.join("b.ts"),
+        "export {old} from './a'; export const updated = 1;",
+    )
+    .unwrap();
+    reject("updated", "collision");
+    fs::write(f.root.join("other.ts"), "export const updated = 2;").unwrap();
+    fs::write(
+        f.root.join("b.ts"),
+        "export {old} from './a'; export * from './other';",
+    )
+    .unwrap();
+    reject("updated", "star export collision");
+    fs::write(f.root.join("b.ts"), "export {old} from './a';").unwrap();
+    fs::write(
+        f.root.join("bridge.ts"),
+        "export * from './b'; export const updated = 2;",
+    )
+    .unwrap();
+    for (consumer, reason) in [
+        (
+            "import {old} from './bridge'; old();",
+            "unproven TypeScript re-export chain",
+        ),
+        (
+            "import * as api from './b'; console.log(api.old, api.old, api.old);",
+            "omitted a namespace use",
+        ),
+        (
+            "import {old} from './b'; old(); const updated = 2;",
+            "collision",
+        ),
+        (
+            "import {old} from './b'; old(); function f(updated: number) {}",
+            "collision",
+        ),
+        (
+            "import {old} from './b'; older();",
+            "complete TypeScript identifiers",
+        ),
+        (
+            "import {old} from './b'; const data = {old};",
+            "shorthand edit refused",
+        ),
+        (
+            "import {old} from './b'; const f = (old: number) => old;",
+            "unproven TypeScript retry edit",
+        ),
+        ("import * as old from './b'; old.old();", "namespace alias"),
+        ("import {old as old} from './b';", "explicit import alias"),
+        ("export {old as old} from './b';", "explicit export alias"),
+    ] {
+        fs::write(f.root.join("c.ts"), consumer).unwrap();
+        reject("updated", reason);
+    }
+    assert_eq!(
+        fs::read_to_string(f.root.join("a.ts")).unwrap(),
+        "export const old = 1;"
+    );
+}
+
+#[test]
+fn typescript_reexport_qualified_type_uses() {
+    let f = reexport_fixture();
+    fs::write(f.root.join("a.ts"), "export type  old = number;").unwrap();
+    fs::write(
+        f.root.join("c.ts"),
+        "import type * as api from './b'; type T = api.old | api.old;",
+    )
+    .unwrap();
+    let plan = success(f.rename(&["old", "updated", "--preview", "--from", "a.ts", "--json"]));
+    assert_eq!(plan["summary"]["edits"], 4);
+    assert_eq!(plan["outcome"], "approval_required");
+}
+
 #[test]
 fn hybrid_review_replaces_only_the_latest_plan_across_cli_and_mcp() {
     let f = Fixture::new();
@@ -1447,4 +1630,37 @@ fn rejected_hybrid_options_still_invalidate_approval() {
         );
     }
     assert_eq!(fs::read_to_string(f.root.join("a.ts")).unwrap(), SOURCE);
+}
+
+#[test]
+fn hybrid_reexport_preview_tracks_the_verified_downstream_plan() {
+    let f = reexport_fixture();
+    let plan = success(f.rename(&[
+        "old",
+        "updated",
+        "--preview",
+        "--from",
+        "a.ts",
+        "--hybrid",
+        "--json",
+    ]));
+    assert_eq!(plan["review"]["checks"]["file_hashes"], 3);
+    assert_eq!(plan["review"]["checks"]["edit_positions"], 4);
+    assert!(plan["review"]["parser"].is_object());
+    assert_eq!(plan["review"]["locations"]["c.ts"], json!(["1:9", "1:26"]));
+    f.mcp(json!({"op":"decline","hybrid":true}), false);
+    assert!(!f.apply(plan["token"].as_str().unwrap()).status.success());
+    let fresh = f.mcp(
+        json!({"op":"rename","name":"old","new_name":"updated","file":"a.ts","hybrid":true}),
+        false,
+    );
+    assert_ne!(plan["token"], fresh["token"]);
+    assert_eq!(
+        success(f.apply(fresh["token"].as_str().unwrap()))["outcome"],
+        "verified"
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("c.ts")).unwrap(),
+        "import {updated} from './b'; updated();"
+    );
 }
