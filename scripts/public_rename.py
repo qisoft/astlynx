@@ -780,6 +780,7 @@ def run_job(
     preview_format="json",
     mib=8192,
     snapshot=None,
+    auto_complete=True,
 ):
     """Run one live job, optionally reusing an open worker on this exact snapshot."""
     if (
@@ -843,9 +844,11 @@ def run_job(
             verifier=lambda _root, _name, _task, answer: not planned
             or (mode == "hybrid" and tools.verified and answer == ["apply"]),
             exact=tools.exact,
+            allow_auto_complete=auto_complete and mode in ("rg", "agent"),
         )
         if tools.failure:
             row.update(status="workflow_failure", error=tools.failure)
+        # Native approval and payload accounting are independent of manual stops.
         if tools.failed_payload:
             size, estimate = tools.failed_payload
             row["tool_outputs"].append({"bytes": size, "tokens_estimate": estimate})
@@ -875,6 +878,7 @@ def run_job(
             row["status"] = "pass" if row["files_exact"] is True else "wrong"
         row["strict"] = (
             row["status"] == "pass"
+            and row["manual_completion"] != "auto"
             and not row["fenced_turns"]
             and not row["rename_report_mismatch"]
             and not row.get("bom_turns")
@@ -913,11 +917,16 @@ def main():
     parser.add_argument("--mode", action="append", choices=TURNS)
     parser.add_argument("--trials", type=int, choices=range(1, 6), default=5)
     parser.add_argument("--live", action="store_true")
+    bench.add_completion_option(parser)
     args = parser.parse_args()
     modes = tuple(dict.fromkeys(args.mode or DEFAULT_MODES))
     data = args.manifest.read_bytes()
     cases = manifest(data, args.repo)
-    settings = {"preview_format": args.preview_format, "mib": args.mib}
+    settings = {
+        "preview_format": args.preview_format,
+        "mib": args.mib,
+        "auto_complete": args.auto_complete,
+    }
     with worker(
         args.root, args.commit, args.binary, args.state, mib=args.mib
     ) as snapshot:
@@ -927,6 +936,7 @@ def main():
             json.dumps(
                 dict(
                     type="config",
+                    protocol=bench.PROTOCOL,
                     repo=PROJECTS[args.repo],
                     commit=args.commit,
                     manifest_sha256=hashlib.sha256(data).hexdigest(),

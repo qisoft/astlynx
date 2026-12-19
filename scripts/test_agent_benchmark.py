@@ -58,6 +58,9 @@ class ProtocolTests(unittest.TestCase):
                     if action[0] == "edit":
                         t.invoke(*action)
                 self.assertTrue(bench.verify(root, name, "rename", []))
+                (root / "extra.ts").touch()
+                self.assertFalse(bench.verify(root, name, "rename", []))
+                (root / "extra.ts").unlink()
                 t.invoke("edit", "entry.ts", 9, name, "persistOrder")
                 self.assertFalse(bench.verify(root, name, "rename", []))
                 self.assertFalse(bench.verify(root, name, "locate", ["orders.ts:2"]))
@@ -151,6 +154,9 @@ class ProtocolTests(unittest.TestCase):
                     for start in ("cold", "warm"):
                         row = bench.attempt(args, regime, task, naming, start, "plain", 1)
                         self.assertEqual(row["status"], "pass")
+                        if task == "rename":
+                            expected = "auto" if regime in ("rg", "astlynx") else "explicit"
+                            self.assertEqual(row["manual_completion"], expected, regime)
                         self.assertEqual(row["reads"], 1)
                         self.assertEqual(row["tool_calls"], len(row["calls"]))
                         self.assertIsNone(row["total_tokens"])
@@ -159,7 +165,7 @@ class ProtocolTests(unittest.TestCase):
         run.assert_called()
 
     @patch.object(Tools, "run", return_value="{}")
-    def test_protocol_three_repeats_are_grouped_per_task(self, _run):
+    def test_protocol_four_repeats_are_grouped_per_task(self, _run):
         args = bench.parse(
             [
                 "--trials",
@@ -177,7 +183,7 @@ class ProtocolTests(unittest.TestCase):
         with patch.object(bench, "parse", return_value=args), contextlib.redirect_stdout(output):
             bench.main()
         rows = [json.loads(line) for line in output.getvalue().splitlines()]
-        self.assertEqual(rows[0]["protocol"], 3)
+        self.assertEqual(rows[0]["protocol"], 4)
         self.assertEqual(rows[0]["transport"], "replay")
         for task in args.task:
             cases = [row for row in rows if row.get("task") == task]
@@ -474,7 +480,7 @@ for line in sys.stdin:
             file = args.malformed_dir / row["action_errors"][0]["file"]
             self.assertEqual(file.read_text(), "[]")
             self.assertIn('["done",[]]', decide.call_args_list[0].args[0])
-            self.assertEqual(row["protocol"], 3)
+            self.assertEqual(row["protocol"], 4)
             self.assertEqual(row["status"], "pass")
             self.assertFalse(row["strict"])
             self.assertEqual(row["calls"], [["find", "save"], ["read", "a.ts", 7]])
@@ -520,6 +526,30 @@ for line in sys.stdin:
                     )
                 self.assertEqual(row["status"], expected)
                 self.assertEqual(row["model_calls"], 2 if answer is None else 1)
+
+    def test_public_adapter_preserves_custom_submission_requirements_by_default(self):
+        with bench.project("unused", "rg", "rename", "save", "plain") as tools:
+            tools.invoke = Mock(return_value="edited")
+            decide = Mock(side_effect=['["edit","orders.ts",2,"save","new"]', '["done",[]]'])
+            exact = Mock(return_value=True)
+            verifier = Mock(return_value=False)
+            with patch.object(bench, "session", return_value=contextlib.nullcontext(decide)):
+                row = bench.public_attempt(
+                    tools,
+                    self.args("codex"),
+                    public_repo="example/public",
+                    commit="a" * 40,
+                    case_id="custom",
+                    trial=1,
+                    start="cold",
+                    task_prompt="public rename",
+                    verifier=verifier,
+                    exact=exact,
+                )
+            self.assertEqual(row["status"], "wrong")
+            self.assertEqual(row["manual_completion"], "explicit")
+            verifier.assert_called_once()
+            exact.assert_called_once()
 
     preview = json.dumps(
         {
@@ -832,7 +862,7 @@ class AccountingTests(unittest.TestCase):
             self.assertEqual(self.run_stub("codex", [codex(raw)])["status"], "invalid_response")
 
     def test_rename_scores_files_separately_from_submission(self):
-        args = bench.parse([])
+        args = bench.parse(["--no-auto-complete"])
         args.live, args.model, args.transport = True, "stub", "api"
         args.provider = "claude"
         args.action_corrections = 0
@@ -856,6 +886,7 @@ class AccountingTests(unittest.TestCase):
                 row = bench.attempt(args, "rg", "rename", "unique", "cold", "plain", 1)
             self.assertEqual(row["files_exact"], count == 4)
             self.assertEqual(row["status"], status)
+            self.assertEqual(row["manual_completion"], "explicit" if answer is not None else None)
             self.assertEqual(row["rename_report_mismatch"], bool(answer))
             self.assertEqual(bench.summarize([row])["strict_pass_at_1"], strict)
         args.turns = 4
@@ -864,8 +895,51 @@ class AccountingTests(unittest.TestCase):
         self.assertTrue(row["files_exact"])
         self.assertEqual(row["status"], "turn_limit")
 
+    @patch.object(Tools, "run", return_value="candidate")
+    def test_failed_final_recheck_preserves_auto_stop_and_usage(self, _run):
+        args = bench.parse(["--turns", "4"])
+        args.live, args.model, args.transport, args.provider = True, "stub", "api", "claude"
+        for error in [KeyError(), IndexError(), TypeError()]:
+            with bench.project("unused", "rg", "rename", "save", "plain") as tools:
+                edits = [claude(json.dumps(a)) for a in bench.replay(tools) if a[0] == "edit"]
+                with patch.object(api, "request", side_effect=edits):
+                    exact = Mock(side_effect=[False, False, False, True, error])
+                    row = bench.evaluate(tools, args, 1, "cold", exact=exact)
+                self.assertEqual(row["manual_completion"], "auto")
+                self.assertEqual(row["status"], "infrastructure_error")
+                self.assertIsNone(row["files_exact"])
+                self.assertEqual(row["total_tokens"], 80)
+                self.assertFalse(row["strict"])
+
+    def test_auto_completion_on_last_turn_counts_only_observed_decisions(self):
+        args = bench.parse(["--turns", "5"])
+        args.live, args.model, args.transport, args.provider = True, "stub", "api", "claude"
+        with bench.project("unused", "rg", "rename", "save", "plain") as tools:
+            edits = [a for a in bench.replay(tools) if a[0] == "edit"]
+            responses = [claude("[]"), *[claude(json.dumps(a)) for a in edits]]
+            with patch.object(api, "request", side_effect=responses):
+                row = bench.evaluate(tools, args, 1, "cold")
+        self.assertEqual(row["status"], "pass")
+        self.assertTrue(row["files_exact"])
+        self.assertEqual(row["manual_completion"], "auto")
+        self.assertNotIn("answer", row)
+        self.assertFalse(row["strict"])
+        self.assertEqual(row["corrections"], 1)
+        self.assertEqual(row["calls"], edits)
+        self.assertEqual(row["model_calls"], 5)
+        self.assertEqual(row["total_tokens"], 100)
+
+    @patch.object(Tools, "close", side_effect=TimeoutError)
+    @patch.object(Tools, "run", return_value="candidate")
+    def test_auto_completion_does_not_hide_cleanup_failure(self, _run, _close):
+        row = bench.attempt(bench.parse([]), "rg", "rename", "unique", "cold", "plain", 1)
+        self.assertEqual(row["manual_completion"], "auto")
+        self.assertEqual(row["status"], "infrastructure_error")
+        self.assertEqual(row["cleanup_error"], "TimeoutError")
+        self.assertTrue(row["files_exact"])
+
     def test_correction_after_successful_edits_never_replays_them(self):
-        args = bench.parse(["--turns", "6"])
+        args = bench.parse(["--turns", "6", "--no-auto-complete"])
         args.live, args.model, args.transport, args.provider = True, "stub", "api", "claude"
         with bench.project("unused", "rg", "rename", "archiveOrder", "plain") as tools:
             edits = [a for a in bench.replay(tools) if a[0] == "edit"]
