@@ -236,11 +236,12 @@ pub(super) fn preview(
     tx: rusqlite::Transaction<'_>,
     home: &Path,
     root: &Path,
-    status: &Value,
+    snapshot: (&Value, Arc<bindings::Paths>),
     request: &Value,
     modules: &[languages::Language],
     answer: &mut Value,
 ) -> Result<()> {
+    let (status, paths) = snapshot;
     let new = strv(request, "new_name");
     let generation = &status["generation"];
     let rename = files(root, &answer["result"], new)?;
@@ -248,7 +249,15 @@ pub(super) fn preview(
         .as_object_mut()
         .and_then(|a| a.remove("initial_typescript_edit"))
     {
-        typescript::validate(&rename, &first, new)?;
+        let graph = graph::Graph {
+            row_time: Default::default(),
+            modules,
+            paths,
+            c: &tx,
+            root: root.to_str().context("non UTF-8 root")?,
+            config: Value::Null,
+        };
+        typescript::validate(&graph, &rename, &first, new)?;
     }
     if let Some(name) = request.get("name") {
         let path = root.join(strv(request, "file"));

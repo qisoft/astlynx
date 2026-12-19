@@ -1241,7 +1241,20 @@ fn typescript_reexport_retry_rejects_unsafe_or_inconsistent_edits() {
     .unwrap();
     reject("updated", "star export collision");
     fs::write(f.root.join("b.ts"), "export {old} from './a';").unwrap();
+    fs::write(
+        f.root.join("bridge.ts"),
+        "export * from './b'; export const updated = 2;",
+    )
+    .unwrap();
     for (consumer, reason) in [
+        (
+            "import {old} from './bridge'; old();",
+            "unproven TypeScript re-export chain",
+        ),
+        (
+            "import * as api from './b'; console.log(api.old, api.old, api.old);",
+            "omitted a namespace use",
+        ),
         (
             "import {old} from './b'; old(); const updated = 2;",
             "collision",
@@ -1273,4 +1286,18 @@ fn typescript_reexport_retry_rejects_unsafe_or_inconsistent_edits() {
         fs::read_to_string(f.root.join("a.ts")).unwrap(),
         "export const old = 1;"
     );
+}
+
+#[test]
+fn typescript_reexport_qualified_type_uses() {
+    let f = reexport_fixture();
+    fs::write(f.root.join("a.ts"), "export type  old = number;").unwrap();
+    fs::write(
+        f.root.join("c.ts"),
+        "import type * as api from './b'; type T = api.old | api.old;",
+    )
+    .unwrap();
+    let plan = success(f.rename(&["old", "updated", "--preview", "--from", "a.ts", "--json"]));
+    assert_eq!(plan["summary"]["edits"], 4);
+    assert_eq!(plan["outcome"], "approval_required");
 }

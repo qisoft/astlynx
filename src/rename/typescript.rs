@@ -14,7 +14,12 @@ pub(crate) fn needs_retry(edit: &Value, new: &str) -> Result<bool> {
     }))
 }
 
-pub(super) fn validate(rename: &Rename, first: &Value, new: &str) -> Result<()> {
+pub(super) fn validate(
+    graph: &graph::Graph<'_>,
+    rename: &Rename,
+    first: &Value,
+    new: &str,
+) -> Result<()> {
     ensure!(
         !oxc_syntax::keyword::is_reserved_keyword(new),
         "reserved TypeScript name"
@@ -51,20 +56,112 @@ pub(super) fn validate(rename: &Rename, first: &Value, new: &str) -> Result<()> 
         !exports.is_empty(),
         "expected an unaliased TypeScript export"
     );
+    let mut reachable: HashSet<_> = exports.keys().cloned().collect();
+    let mut downstream = BTreeMap::<PathBuf, Vec<PathBuf>>::new();
+    let mut required = HashSet::new();
     for (path, doc) in &rename.documents {
-        check_document(
+        let importer = path
+            .strip_prefix(graph.root)?
+            .to_str()
+            .context("non UTF-8 path")?;
+        let sources = check_document(
             path,
             doc,
             exports.remove(path).unwrap_or_default(),
             original.remove(path).unwrap_or_default(),
             new,
         )?;
+        for spec in sources.imports.union(&sources.exports) {
+            let file = graph
+                .indexed_module(importer, spec)?
+                .context("ambiguous TypeScript retry source")?;
+            let source = Path::new(graph.root).join(file);
+            required.insert(source.clone());
+            if sources.exports.contains(spec) {
+                downstream.entry(source).or_default().push(path.clone());
+            }
+        }
     }
+    // A provider can jump across a file with no text edits. Require a chain
+    // of named re-exports from an original preservation site, even for types.
+    let mut pending: Vec<_> = reachable.iter().cloned().collect();
+    while let Some(path) = pending.pop() {
+        for next in downstream.remove(&path).unwrap_or_default() {
+            if reachable.insert(next.clone()) {
+                pending.push(next);
+            }
+        }
+    }
+    ensure!(
+        required.is_subset(&reachable),
+        "unproven TypeScript re-export chain"
+    );
     Ok(())
 }
 
 fn range(span: Span) -> (usize, usize) {
     (span.start as usize, span.end as usize)
+}
+
+#[derive(Default)]
+struct Sources {
+    imports: HashSet<String>,
+    exports: HashSet<String>,
+}
+
+impl Sources {
+    // In a local export clause the identifier must already have been
+    // resolved as a use of an import or validated by the first edit.
+    fn record_export(&mut self, parent: AstKind<'_>, forwards_name: bool) -> bool {
+        let AstKind::ExportNamedDeclaration(decl) = parent else {
+            return false;
+        };
+        let Some(source) = &decl.source else {
+            return false;
+        };
+        if forwards_name {
+            self.exports.insert(source.value.to_string());
+        } else {
+            self.imports.insert(source.value.to_string());
+        }
+        true
+    }
+}
+
+fn import_source<'a>(parent: AstKind<'a>) -> Result<&'a str> {
+    let AstKind::ImportDeclaration(import) = parent else {
+        bail!("missing TypeScript import declaration")
+    };
+    Ok(import.source.value.as_str())
+}
+
+fn namespace_sites(
+    semantic: &oxc_semantic::Semantic<'_>,
+    symbol: oxc_semantic::SymbolId,
+    doc: &Document,
+) -> Result<Vec<(usize, usize)>> {
+    let nodes = semantic.nodes();
+    let mut members = vec![];
+    for reference in semantic.scoping().get_resolved_references(symbol) {
+        let property = match nodes.parent_kind(reference.node_id()) {
+            AstKind::StaticMemberExpression(m) => &m.property,
+            AstKind::TSQualifiedName(q) => &q.right,
+            _ => continue,
+        };
+        members.push((property.name, range(property.span)));
+    }
+    let edited = |site| doc.ranges.binary_search(&site).is_ok();
+    let Some(&(name, _)) = members.iter().find(|(_, site)| edited(*site)) else {
+        return Ok(vec![]);
+    };
+    let mut sites = vec![];
+    for (member, site) in members {
+        if member == name {
+            ensure!(edited(site), "TypeScript retry omitted a namespace use");
+            sites.push(site);
+        }
+    }
+    Ok(sites)
 }
 
 // Without prefix/suffix text, shorthand could silently change a property key,
@@ -75,7 +172,8 @@ fn check_document(
     mut exports: HashSet<(usize, usize)>,
     mut allowed: HashSet<(usize, usize)>,
     new: &str,
-) -> Result<()> {
+) -> Result<Sources> {
+    let mut sources = Sources::default();
     let ty = SourceType::from_path(path).map_err(|_| anyhow!("unknown TypeScript document"))?;
     ensure!(ty.is_typescript(), "expected a TypeScript document");
     let arena = oxc_allocator::Allocator::default();
@@ -99,10 +197,15 @@ fn check_document(
                 bail!("cannot exclude a TypeScript star export collision")
             }
             AstKind::ExportSpecifier(s) => {
-                if matches!(built.semantic.nodes().parent_kind(node.id()),
-                    AstKind::ExportNamedDeclaration(d) if d.source.is_some())
+                let local = range(s.local.span());
+                if edited(s.local.span())
+                    && !allowed.contains(&local)
+                    && sources.record_export(
+                        built.semantic.nodes().parent_kind(node.id()),
+                        s.local.span() == s.exported.span(),
+                    )
                 {
-                    allowed.insert(range(s.local.span()));
+                    allowed.insert(local);
                 }
                 ensure!(
                     s.exported.name() != new,
@@ -130,11 +233,12 @@ fn check_document(
                     .symbol_id
                     .get()
                     .context("unresolved namespace import")?;
-                let nodes = built.semantic.nodes();
-                for r in built.semantic.scoping().get_resolved_references(symbol) {
-                    if let AstKind::StaticMemberExpression(m) = nodes.parent_kind(r.node_id()) {
-                        allowed.insert(range(m.property.span));
-                    }
+                let sites = namespace_sites(&built.semantic, symbol, doc)?;
+                if sites.iter().any(|site| !allowed.contains(site)) {
+                    sources.imports.insert(
+                        import_source(built.semantic.nodes().parent_kind(node.id()))?.to_owned(),
+                    );
+                    allowed.extend(sites);
                 }
                 continue;
             }
@@ -142,7 +246,11 @@ fn check_document(
                 bail!("default import alias edit refused")
             }
             AstKind::ImportSpecifier(s) => {
-                allowed.insert(range(s.imported.span()));
+                if edited(s.imported.span()) && allowed.insert(range(s.imported.span())) {
+                    sources.imports.insert(
+                        import_source(built.semantic.nodes().parent_kind(node.id()))?.to_owned(),
+                    );
+                }
                 if !edited(s.local.span) {
                     continue;
                 }
@@ -194,5 +302,5 @@ fn check_document(
         identifiers.is_subset(&allowed),
         "unproven TypeScript retry edit outside an import or re-export"
     );
-    Ok(())
+    Ok(sources)
 }
