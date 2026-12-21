@@ -65,7 +65,7 @@ fn assertions_and_unknowns_survive_projection_and_limits() {
         &s.root,
         "inspect",
         "run",
-        &["--limit", "1", "--intent", "cache"],
+        &["--limit", "1", "--select", "effects,purity,determinism"],
     );
     assert_eq!(result["possible_conflicts"], json!(["idempotence"]));
     assert_eq!(result["unknown_count"], 1);
@@ -73,6 +73,12 @@ fn assertions_and_unknowns_survive_projection_and_limits() {
     assert_eq!(result["effects"]["observed"], 3);
     assert_eq!(result["effects"]["items"].as_array().unwrap().len(), 1);
     assert_eq!(result["output_limited"], true);
+    // The summary covers all kinds, whatever the display limit is.
+    let kinds = result["effect_kinds"].as_array().unwrap();
+    assert_eq!(kinds.len(), 2);
+    assert!(kinds
+        .iter()
+        .any(|k| k["kind"] == "event" && k["at_least"] == 2 && k["at_most"] == 2));
     assert!(result["properties"].get("idempotence").is_none());
     for bad in [
         json!({"intent":"nope"}),
@@ -142,7 +148,8 @@ fn distinguish_parameter_callbacks_local_updates_and_deferred_writes() {
     let writes = &register["effects"]["items"];
     assert_eq!(writes[0]["scope"], "argument");
     assert_eq!(writes[1]["timing"], "returned_callback");
-    assert_eq!(writes[1]["scope"], "captured");
+    // The closure captures the array, which still belongs to the caller.
+    assert_eq!(writes[1]["scope"], "argument");
     let field = card(&s, "value", "state");
     assert_eq!(field["state"]["items"][0]["access"], "read_write");
     assert_eq!(field["state"]["items"][0]["line"], 2);
@@ -158,18 +165,26 @@ fn conditional_effects_factory_uncertainty_and_reachable_sites() {
     s.write("time.ts","export function expired(deadline:number, now=Date.now()){if(deadline<0) throw 'invalid';return deadline<now}");
     s.write(
         "app.ts",
-        "import {expired as check} from './time'; function run(){return check(10)}",
+        "import {expired as check} from './time'; function run(at:number){return check(at)} function fixed(){return check(10)}",
     );
     s.write("id.ts","const make=(()=>{return function gen(){return crypto.getRandomValues([])}})(); function consume(){return make()}");
     let run = card(&s, "run", "effects,throws,determinism");
-    assert_eq!(run["throws"]["items"][0]["condition"], "(deadline<0)");
+    assert_eq!(run["throws"]["items"][0]["condition"], "deadline<0");
+    let fixed = card(&s, "fixed", "effects,throws");
+    assert_eq!(fixed["throws"]["observed"], 0);
+    assert_eq!(fixed["ruled_out"][0]["condition"], "deadline<0");
     assert!(run["effects"]["items"]
         .as_array()
         .unwrap()
         .iter()
         .any(|e| e["kind"] == "time"
             && e["direct"] == false
-            && e["condition"] == "now === undefined"));
+            && e["certain"] == true
+            && e["arguments"][0].as_str().unwrap().contains("now=undefined")));
+    assert_eq!(
+        card(&s, "expired", "effects")["effects"]["items"][0]["condition"],
+        "now === undefined"
+    );
     let factory = s.get("explain", "consume");
     assert!(kinds(&factory).contains(&"random"));
     assert_eq!(factory["incomplete"], true);
@@ -256,7 +271,7 @@ fn conditional_local_alias_of_a_modeled_function() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|e| e["kind"] == "random" && e["condition"] == "(seed===undefined)"));
+        .any(|e| e["kind"] == "random" && e["condition"] == "rand is Math.random"));
     assert!(!kinds(&s.get("effects", "unused")).contains(&"time"));
     assert!(!kinds(&s.get("effects", "reassigned")).contains(&"random"));
 }

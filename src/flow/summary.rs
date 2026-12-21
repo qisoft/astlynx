@@ -1,0 +1,369 @@
+//! What a walk adds up to: how often each effect can happen, in which order,
+//! and what is already done when something fails.
+use super::*;
+use std::collections::BTreeMap;
+
+/// Effects that stay after a failure.
+const DURABLE: &[&str] = &[
+    "db.write", "network", "event", "fs.write", "storage.write", "process",
+];
+
+pub(crate) fn durable(step: &Step) -> bool {
+    DURABLE.contains(&step.kind.as_str()) && step.transaction.is_none()
+}
+
+/// Local writes and bookkeeping do not reach the caller.
+pub(crate) fn visible(step: &Step) -> bool {
+    !step.quiet() && !(step.local() && step.kind.starts_with("mutation."))
+}
+
+/// A mutation of something that outlives the call.
+pub(crate) fn shared(step: &Step) -> bool {
+    step.kind.starts_with("mutation.") && !step.local()
+}
+
+/// Steps with the guards that are still open while counting.
+type Open<'s> = Vec<(&'s Step, Vec<&'s Guard>)>;
+
+/// Fewest and most steps that one normal call runs. Branches of one decision
+/// exclude each other, wherever the call path met it.
+fn count(steps: Open, depth: usize) -> (usize, usize) {
+    let decision = steps.iter().flat_map(|(_, guards)| guards).find(|g| {
+        steps
+            .iter()
+            .any(|(_, other)| other.iter().any(|o| g.excludes(o)))
+    });
+    let Some(&decision) = decision.filter(|_| depth < 12) else {
+        let sure = steps
+            .iter()
+            .filter(|(s, open)| s.once && !s.many && open.is_empty())
+            .count();
+        return (sure, steps.len());
+    };
+    let mut branches: BTreeMap<usize, Open> = BTreeMap::new();
+    let mut rest = vec![];
+    for (step, mut open) in steps {
+        match open.iter().position(|g| g.at == decision.at) {
+            Some(i) => {
+                let branch = open.remove(i).branch;
+                branches.entry(branch).or_default().push((step, open));
+            }
+            None => rest.push((step, open)),
+        }
+    }
+    let complete = decision.of > 0 && branches.len() == decision.of;
+    let bounds: Vec<_> = branches
+        .into_values()
+        .map(|b| count(b, depth + 1))
+        .collect();
+    let (low, high) = count(rest, depth + 1);
+    let least = bounds.iter().map(|b| b.0).min().unwrap_or(0);
+    let most = bounds.iter().map(|b| b.1).max().unwrap_or(0);
+    (low + if complete { least } else { 0 }, high + most)
+}
+
+/// One row per kind and target scope, computed before any display limit.
+pub(crate) fn kinds(steps: &[Step]) -> Vec<Value> {
+    let mut groups: Vec<(String, Vec<&Step>)> = vec![];
+    for s in steps.iter().filter(|s| visible(s)) {
+        let key = match s.scope {
+            Some(scope) if s.kind.starts_with("mutation.") => {
+                format!("{} {}", s.kind, scope.name())
+            }
+            _ => s.kind.clone(),
+        };
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, rows)) => rows.push(s),
+            None => groups.push((key, vec![s])),
+        }
+    }
+    groups.sort_by_key(|(k, rows)| {
+        (
+            rows[0].unknown(),
+            k.starts_with("mutation."),
+            matches!(k.as_str(), "log" | "timer"),
+        )
+    });
+    groups
+        .into_iter()
+        .map(|(_, rows)| {
+            let first = rows
+                .iter()
+                .find(|s| s.sure)
+                .or_else(|| rows.iter().find(|s| s.timing.is_none()))
+                .unwrap_or(&rows[0]);
+            let many = rows.iter().any(|s| s.many);
+            let open = rows.iter().map(|s| (*s, s.guards.iter().collect())).collect();
+            let (low, high) = count(open, 0);
+            let sure = rows.iter().filter(|s| s.sure).count();
+            let mut out = json!({
+                "kind": first.kind, "evidence": first.evidence,
+                "at_least": sure.max(low),
+                "at_most": if many { Value::Null } else { json!(high) },
+                "sites": rows.iter().map(|s| s.site().at()).collect::<BTreeSet<_>>().len(),
+                "first": first.site().json(),
+                "via": via(first),
+            });
+            if let Some(scope) = first.scope {
+                out["scope"] = json!(scope.name());
+            }
+            let count = |f: fn(&Step) -> bool| rows.iter().filter(|s| f(s)).count();
+            for (key, n) in [
+                ("deferred", count(|s| s.timing.is_some())),
+                ("in_transaction", count(|s| s.transaction.is_some())),
+                ("caught", count(|s| s.caught && s.kind == "error")),
+            ] {
+                if n > 0 {
+                    out[key] = json!(n);
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+/// Functions between the inspected one and the site.
+pub(crate) fn via(step: &Step) -> Vec<String> {
+    let mut out: Vec<String> = step
+        .chain
+        .iter()
+        .skip(1)
+        .map(|l| l.owner.clone())
+        .collect();
+    out.retain(|n| !n.is_empty());
+    out
+}
+
+/// Steps in evaluation order with their number, plus what a failure at each
+/// fallible step leaves behind.
+pub(crate) struct Sequence {
+    pub rows: Vec<Value>,
+    pub failures: Vec<Value>,
+    pub awaits: Vec<Value>,
+}
+
+fn fallible(step: &Step) -> bool {
+    matches!(
+        step.kind.as_str(),
+        "error" | "network" | "db.write" | "db.read" | "fs.read" | "fs.write" | "dispatch"
+    ) && !step.caught
+}
+
+fn excluded(a: &Step, b: &Step) -> bool {
+    a.guards
+        .iter()
+        .any(|g| b.guards.iter().any(|o| g.excludes(o)))
+}
+
+pub(crate) fn sequence(steps: &[Step]) -> Sequence {
+    let mut rows = vec![];
+    let mut failures: Vec<Value> = vec![];
+    let mut awaits = vec![];
+    let mut done: Vec<(usize, &Step)> = vec![];
+    // Shared state read before a suspension and written after it can be stale.
+    let mut reads: BTreeMap<String, Vec<(&Step, Option<&Step>)>> = BTreeMap::new();
+    let mut n = 0;
+    for step in steps {
+        let resource = step.data.get("resource").and_then(Value::as_str);
+        if step.quiet() {
+            if step.timing.is_some() {
+                continue;
+            }
+            if step.kind == "await" {
+                for (_, wait) in reads.values_mut().flatten() {
+                    wait.get_or_insert(step);
+                }
+            } else if let Some(id) = resource {
+                reads.entry(root(id)).or_default().push((step, None));
+            }
+            continue;
+        }
+        // An increment reads and writes at once.
+        let atomic = matches!(step.kind.as_str(), "mutation.increment" | "mutation.compound");
+        if shared(step) && !atomic && step.timing.is_none() && awaits.len() < 16 {
+            let latest = resource.and_then(|id| reads.get(&root(id))).and_then(|all| {
+                // The write itself starts by reading its receiver.
+                all.iter().rev().find(|(r, _)| {
+                    let (a, b) = (r.site(), step.site());
+                    (&a.path, a.line, a.column) != (&b.path, b.line, b.column)
+                })
+            });
+            if let Some((read, Some(wait))) = latest {
+                awaits.push(json!({"resource":resource,"read":read.site().json(),
+                    "await":wait.site().json(),"write":step.site().json()}));
+            }
+        }
+        if !visible(step) {
+            continue;
+        }
+        n += 1;
+        let mut row = item(step);
+        row["step"] = json!(n);
+        if fallible(step) && step.timing.is_none() {
+            let left: Vec<_> = done
+                .iter()
+                .filter(|(_, d)| !excluded(d, step))
+                .map(|(i, d)| json!({"step":i,"kind":d.kind,"certain":d.sure}))
+                .collect();
+            if !left.is_empty() {
+                failures.push(json!({"step":n,"kind":step.kind,"after":left}));
+            }
+        }
+        if (durable(step) || shared(step)) && step.timing.is_none() {
+            done.push((n, step));
+        }
+        rows.push(row);
+    }
+    awaits.dedup_by(|a, b| a["resource"] == b["resource"]);
+    Sequence {
+        rows,
+        failures,
+        awaits,
+    }
+}
+
+/// The value is a part of another object, such as `this.items[]`.
+pub(super) fn nested(id: &str) -> bool {
+    root(id) != id || id.starts_with("this.")
+}
+
+/// `this.items[].x` and `this.items` share storage.
+fn root(id: &str) -> String {
+    let start = id.rfind("::").map_or(0, |i| i + 2);
+    let skip = if id[start..].starts_with("this.") { 5 } else { 0 };
+    let from = start + skip;
+    let end = id[from..].find(['.', '[']).map_or(id.len(), |i| from + i);
+    id[..end].to_owned()
+}
+
+/// Storage name for people. Files are named only when they differ.
+pub(crate) fn label(id: &str, path: &str) -> String {
+    match id.rsplit_once("::") {
+        Some((file, name)) => {
+            let name = name.split('^').next().unwrap_or(name);
+            let file = file.split(':').next().unwrap_or(file);
+            if file == path {
+                name.to_owned()
+            } else {
+                format!("{name} ({file})")
+            }
+        }
+        None => id.to_owned(),
+    }
+}
+
+/// One step as a report row.
+pub(crate) fn item(step: &Step) -> Value {
+    let site = step.site();
+    let mut out = json!({
+        "kind":step.kind,"evidence":step.evidence,"site":site.json(),
+        "direct":step.chain.len()==1,"expr":site.via,"owner":site.owner,
+        "certain":step.sure,
+    });
+    let set = |out: &mut Value, key: &str, value: Value| {
+        out[key] = value;
+    };
+    let path = via(step);
+    if !path.is_empty() {
+        set(&mut out, "via", json!(path));
+    }
+    if step.many {
+        set(&mut out, "repeats", json!(true));
+    }
+    if !step.guards.is_empty() {
+        let mut texts: Vec<&str> = step.guards.iter().map(|g| g.text.as_str()).collect();
+        let mut seen = HashSet::new();
+        texts.retain(|t| seen.insert(*t));
+        set(&mut out, "condition", json!(texts.join(" && ")));
+    }
+    if let Some(timing) = step.timing {
+        set(&mut out, "timing", json!(timing));
+    }
+    if step.caught {
+        set(&mut out, "caught", json!(true));
+    }
+    if let Some(at) = &step.transaction {
+        set(&mut out, "transaction", json!(at));
+    }
+    if let Some(scope) = step.scope {
+        set(&mut out, "scope", json!(scope.name()));
+    }
+    if step.unknown() {
+        set(&mut out, "reason", json!(step.reason));
+    }
+    let known: Vec<_> = step
+        .chain
+        .iter()
+        .filter_map(|l| {
+            l.bindings
+                .as_ref()
+                .map(|b| format!("{}({b})", l.target.as_ref().map_or("", |t| strv(t, "name"))))
+        })
+        .collect();
+    if !known.is_empty() {
+        set(&mut out, "arguments", json!(known));
+    }
+    for (key, value) in &step.data {
+        set(&mut out, key, value.clone());
+    }
+    out
+}
+
+/// The full call path of a step.
+pub(crate) fn chain(step: &Step) -> Value {
+    let mut out = item(step);
+    out["chain"] = step
+        .chain
+        .iter()
+        .map(|l| {
+            let mut link = l.json();
+            link["via"] = json!(l.via);
+            link["from"] = json!(l.owner);
+            if let Some(b) = &l.bindings {
+                link["arguments"] = json!(b);
+            }
+            if let Some(t) = &l.target {
+                link["definition"] = t.clone();
+            }
+            link
+        })
+        .collect();
+    out
+}
+
+/// Evidence for protection against repeated or partial execution. Absence of
+/// evidence is reported as unknown, never as unprotected or safe.
+pub(crate) fn protection(steps: &[Step]) -> Value {
+    let sent: Vec<_> = steps
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.kind.as_str(),
+                "network" | "db.write" | "event" | "fs.write" | "storage.write"
+            )
+        })
+        .collect();
+    let mut keys = vec![];
+    for s in &sent {
+        if let Some(key) = s.data.get("identity") {
+            let varies = key["varies_with"].as_array().is_some_and(|a| !a.is_empty());
+            keys.push(json!({
+                "site":s.site().json(),"key":key["key"],
+                "repeat":if varies { "a repeated call sends another key" }
+                    else if key["certain"] == true { "a repeated call sends the same key for equal arguments" }
+                    else { "the key is conditional or not fully known" },
+                "varies_with":key["varies_with"],
+            }));
+        }
+    }
+    let boundaries: BTreeSet<_> = steps
+        .iter()
+        .filter_map(|s| s.transaction.clone())
+        .collect();
+    json!({
+        "status":"unknown",
+        "idempotency_keys":keys,
+        "transactions":boundaries,
+        "writes_outside_transactions":sent.iter().filter(|s| s.transaction.is_none() && s.kind != "event").count(),
+    })
+}

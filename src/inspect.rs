@@ -1,8 +1,12 @@
 //! Task-oriented projections over a single graph snapshot.
 use crate::*;
 use std::collections::BTreeSet;
+mod compare;
+pub(crate) mod edge;
+mod text;
+pub use text::render;
 
-const PROPERTIES: &[&str] = &[
+pub(crate) const PROPERTIES: &[&str] = &[
     "purity",
     "determinism",
     "idempotence",
@@ -13,6 +17,11 @@ const FIELDS: &[&str] = &[
     "signature",
     "type",
     "location",
+    "source",
+    "sequence",
+    "inputs",
+    "uses",
+    "tests",
     "callers",
     "callees",
     "impact",
@@ -33,24 +42,70 @@ const FIELDS: &[&str] = &[
     "writes",
     "dependencies",
 ];
-const PRESETS: &[(&str, &str)] = &[
-    ("understand", "signature,callees,callers,effects,properties"),
-    ("retry", "signature,effects,idempotence,transactions"),
-    ("cache", "signature,effects,purity,determinism"),
-    ("parallelize", "signature,effects,transactions"),
-    ("refactor", "signature,callers,callees,impact,invariants"),
-    ("test", "signature,callees,effects,determinism"),
-    ("remove", "signature,callers,references,impact"),
-    ("debug", "signature,paths,properties"),
-    ("state", "signature,state"),
+/// Sections that need a parsed body. JavaScript and TypeScript only.
+const PARSED: &[&str] = &["source", "sequence", "inputs", "uses"];
+/// Name, sections for JavaScript and TypeScript, sections for other languages.
+const PRESETS: &[(&str, &str, &str)] = &[
+    (
+        "understand",
+        "source,sequence,inputs,uses",
+        "signature,callees,callers,effects,properties",
+    ),
+    (
+        "retry",
+        "source,sequence,idempotence,transactions",
+        "signature,effects,idempotence,transactions",
+    ),
+    (
+        "cache",
+        "source,inputs,purity,determinism",
+        "signature,effects,purity,determinism",
+    ),
+    (
+        "parallelize",
+        "source,sequence,inputs,transactions",
+        "signature,effects,transactions",
+    ),
+    (
+        "refactor",
+        "source,uses,impact,tests,invariants",
+        "signature,callers,callees,impact,invariants",
+    ),
+    (
+        "test",
+        "source,sequence,inputs,determinism",
+        "signature,callees,effects,determinism",
+    ),
+    (
+        "remove",
+        "source,uses,impact,tests",
+        "signature,callers,references,impact",
+    ),
+    ("debug", "source,paths,properties", "signature,paths,properties"),
+    ("state", "source,state", "signature,state"),
 ];
+pub(crate) const MAX_BATCH: usize = 8;
 
 pub fn schema(fields: &mut Value) {
     fields["intent"] = json!({"type":"string","enum":PRESETS.iter().map(|p|p.0).collect::<Vec<_>>(),"description":"Inspect preset. Defaults to understand. Use state for fields or variables."});
-    fields["select"] = json!({"type":"array","items":{"type":"string","enum":FIELDS},"minItems":1,"uniqueItems":true,"description":"Explicit inspect sections instead of an intent. Omit unneeded sections to skip their queries."});
+    fields["select"] = json!({"type":"array","items":{"type":"string","enum":FIELDS},"minItems":1,"uniqueItems":true,"description":"Explicit inspect sections instead of an intent. Omit unneeded sections to skip their queries. coverage names what was not checked."});
+    fields["owner"] = json!({"type":"string","description":"Class or object that holds the inspected member. Owner.member in name means the same."});
+    fields["compare"] = json!({"type":"string","pattern":"^R[0-9a-f]{16}$","description":"For inspect. Compare a saved card with the current source after an edit. Returns changed facts, rebinding status and affected tests. Read-only."});
 }
 
-fn selection(q: &Value) -> Result<BTreeSet<&str>> {
+/// Bare name and owner of an inspect target.
+fn target(q: &Value) -> (&str, Option<&str>) {
+    let name = strv(q, "name");
+    match (q["owner"].as_str(), name.rsplit_once('.')) {
+        (Some(owner), _) => (name, Some(owner)),
+        (None, Some((owner, member))) if !owner.is_empty() && !member.is_empty() => {
+            (member, Some(owner.rsplit('.').next().unwrap()))
+        }
+        _ => (name, None),
+    }
+}
+
+fn selection(q: &Value, parsed: bool) -> Result<BTreeSet<&str>> {
     if let Some(fields) = q.get("select") {
         ensure!(q.get("intent").is_none(), "choose select or intent");
         let fields = fields.as_array().context("select must be an array")?;
@@ -70,15 +125,17 @@ fn selection(q: &Value) -> Result<BTreeSet<&str>> {
             .iter()
             .find(|p| Some(p.0) == intent)
             .context("unknown inspect intent")?;
-        Ok(preset.1.split(',').collect())
+        Ok(if parsed { preset.1 } else { preset.2 }.split(',').collect())
     }
 }
 
 pub(crate) fn validate(q: &Value) -> Result<()> {
     if q["op"] != "inspect" {
         ensure!(
-            q.get("intent").is_none() && q.get("select").is_none(),
-            "intent and select require inspect"
+            ["intent", "select", "owner", "compare"]
+                .iter()
+                .all(|k| q.get(k).is_none()),
+            "intent, select, owner and compare require inspect"
         );
         return Ok(());
     }
@@ -89,28 +146,50 @@ pub(crate) fn validate(q: &Value) -> Result<()> {
                 "root"
                     | "op"
                     | "name"
+                    | "owner"
                     | "file"
+                    | "line"
+                    | "column"
                     | "format"
                     | "limit"
                     | "intent"
                     | "select"
                     | "handle"
                     | "item"
+                    | "compare"
                     | "save_result"
                     | "watch"
+                    | "verify_lsp"
+                    | "reuse_lsp"
+                    | "provider"
             ),
             "unsupported inspect field {key}"
         );
     }
     ensure!(
-        q.get("file")
-            .is_none_or(|f| f.as_str().is_some_and(|s| !s.is_empty())),
-        "inspect file required"
+        ["file", "owner"].iter().all(|k| q
+            .get(k)
+            .is_none_or(|f| f.as_str().is_some_and(|s| !s.is_empty()))),
+        "inspect file and owner must be nonempty"
     );
     ensure!(
         q.get("limit")
             .is_none_or(|n| n.as_u64().is_some_and(|i| (1..=500).contains(&i))),
         "limit must be 1..500"
+    );
+    ensure!(
+        ["line", "column"]
+            .iter()
+            .all(|k| q.get(k).is_none_or(|n| n.as_u64().is_some_and(|i| i > 0))),
+        "line and column are 1-based"
+    );
+    ensure!(
+        q.get("line").is_none() || q.get("file").is_some(),
+        "a position requires file"
+    );
+    ensure!(
+        q.get("column").is_none() || q.get("line").is_some(),
+        "column requires line"
     );
     ensure!(
         q.get("format")
@@ -121,7 +200,26 @@ pub(crate) fn validate(q: &Value) -> Result<()> {
         q.get("handle").is_none() || q["save_result"] != true,
         "cannot save a handle again"
     );
-    selection(q)?;
+    ensure!(
+        q.get("compare").is_none()
+            || ["handle", "save_result", "select", "intent", "verify_lsp"]
+                .iter()
+                .all(|k| q.get(k).is_none()),
+        "compare accepts only an optional target and limit"
+    );
+    ensure!(
+        q.get("verify_lsp").is_none_or(Value::is_boolean),
+        "expected boolean verify_lsp"
+    );
+    ensure!(
+        q["verify_lsp"] == true || q.get("provider").is_none(),
+        "provider requires verify_lsp"
+    );
+    ensure!(
+        q["verify_lsp"] != true || q["save_result"] != true,
+        "save the card without verify_lsp"
+    );
+    selection(q, true)?;
     Ok(())
 }
 
@@ -164,7 +262,7 @@ fn summarize(event: &Value) -> Value {
     result
 }
 
-fn section(v: &mut Value, key: &str, mut rows: Vec<Value>, more: bool, limit: usize) {
+pub(crate) fn section(v: &mut Value, key: &str, mut rows: Vec<Value>, more: bool, limit: usize) {
     let count = rows.len();
     rows.truncate(limit);
     if more || count > limit {
@@ -177,18 +275,68 @@ fn section(v: &mut Value, key: &str, mut rows: Vec<Value>, more: bool, limit: us
 }
 
 impl graph::Graph<'_> {
+    /// Declarations that match a name and an optional owner or position.
+    fn declarations(
+        &self,
+        q: &Value,
+        file: Option<&str>,
+        fields: bool,
+    ) -> Result<(Vec<Value>, bool, bool)> {
+        const WINDOW: usize = 256;
+        let (name, owner) = target(q);
+        let scope = file.map(|p| (p, ""));
+        let narrow = |rows: Vec<Value>| -> Result<Vec<Value>> {
+            let mut rows = rows;
+            for key in ["line", "column"] {
+                if let Some(n) = q.get(key) {
+                    rows.retain(|r| r[key] == *n);
+                }
+            }
+            if let Some(owner) = owner {
+                let mut kept = vec![];
+                for row in rows {
+                    if self.holder(&row)? == owner {
+                        kept.push(row);
+                    }
+                }
+                rows = kept;
+            }
+            Ok(rows)
+        };
+        let mut rows = self.rows("definitions", name, scope, WINDOW + 1)?;
+        let mut more = rows.len() > WINDOW;
+        rows = narrow(rows)?;
+        let field = rows.is_empty();
+        if field || fields {
+            let extra = self.rows("field", name, scope, WINDOW + 1)?;
+            more |= extra.len() > WINDOW;
+            rows.extend(narrow(extra)?);
+        }
+        Ok((rows, field, more))
+    }
+
+    /// Name of the class or object literal around a declaration.
+    fn holder(&self, row: &Value) -> Result<String> {
+        let owner = strv(row, "owner").split('@').next().unwrap();
+        if owner == "<module>" && self.parsed(row) {
+            return flow::card::holder(self, row);
+        }
+        Ok(owner.to_owned())
+    }
+
+    fn parsed(&self, row: &Value) -> bool {
+        languages::for_path(self.modules, strv(row, "path"))
+            .is_some_and(|m| m.family() == "ecmascript")
+    }
+
     pub(crate) fn inspect(&self, q: &Value, file: Option<String>, limit: usize) -> Result<Value> {
-        let mut fields = selection(q)?;
-        let name = strv(q, "name");
-        let scope = file.as_deref().map(|p| (p, ""));
-        let mut defs = self.rows("definitions", name, scope, limit + 1)?;
-        let field = defs.is_empty();
+        let (name, _) = target(q);
+        let explicit = q.get("select").is_some() || q.get("intent").is_some();
+        let selected = selection(q, true)?;
         let wants_state = ["state", "reads", "writes"]
             .iter()
-            .any(|k| fields.contains(k));
-        if field || wants_state {
-            defs.extend(self.rows("field", name, scope, limit + 1)?);
-        }
+            .any(|k| selected.contains(k));
+        let (defs, field, more) = self.declarations(q, file.as_deref(), wants_state)?;
         let mut v = json!({"name":name,"evidence":"inferred","incomplete":false,"output_limited":false,"status":"resolved"});
         if defs.len() != 1 {
             v["status"] = json!(if defs.is_empty() {
@@ -197,18 +345,31 @@ impl graph::Graph<'_> {
                 "ambiguous"
             });
             v["incomplete"] = json!(true);
-            let more = defs.len() > limit;
-            section(
-                &mut v,
-                "candidates",
-                defs.into_iter().map(|x| loc(&x)).collect(),
-                more,
-                limit,
-            );
+            let mut rows = vec![];
+            for d in defs.iter().take(limit.max(12)) {
+                let mut row = loc(d);
+                row["owner"] = json!(self.holder(d)?);
+                row["detail"] = d["detail"].clone();
+                rows.push(row);
+            }
+            let hidden = defs.len() > rows.len();
+            section(&mut v, "candidates", rows, more, limit);
+            v["candidates"]["observed"] = json!(defs.len());
+            v["candidates"]["more"] = json!(more || hidden || defs.len() > limit);
             return Ok(v);
         }
-        if field && q.get("select").is_none() && q.get("intent").is_none() {
-            fields = BTreeSet::from(["signature", "state"]);
+        let parsed = self.parsed(&defs[0]);
+        let mut fields = if parsed {
+            selected
+        } else {
+            selection(q, false)?
+        };
+        if field && !explicit {
+            fields = if parsed {
+                BTreeSet::from(["source", "state"])
+            } else {
+                BTreeSet::from(["signature", "state"])
+            };
         }
         let d = &defs[0];
         let path = strv(d, "path");
@@ -228,7 +389,9 @@ impl graph::Graph<'_> {
         }
         if q["save_result"] == true {
             ensure!(!field, "field handles are unsupported");
-            v["items"] = json!([d]);
+            let mut row = d.clone();
+            row["snapshot"] = self.snapshot(d)?;
+            v["items"] = json!([row]);
         }
         let gaps = self.rows("coverage", "", Some((path, "")), 1)?;
         if !gaps.is_empty()
@@ -238,6 +401,20 @@ impl graph::Graph<'_> {
         {
             v["incomplete"] = json!(true);
             v["partial_extraction"] = json!(true);
+        }
+        let flow = parsed && {
+            let edge = q.get("edge").filter(|e| e.is_object());
+            let options = flow::card::Options { limit, edge };
+            flow::card::card(self, d, &fields, &options, &mut v)?
+        };
+        if !flow {
+            for key in PARSED.iter().filter(|k| fields.contains(*k)) {
+                v["coverage"][key] = json!("unavailable for this language or declaration");
+            }
+        }
+        if fields.contains("tests") {
+            let (rows, more) = self.tests(d)?;
+            section(&mut v, "tests", rows, more, limit);
         }
         for key in ["callers", "callees", "impact", "references"] {
             let dependencies = key == "callees" && fields.contains("dependencies");
@@ -252,7 +429,9 @@ impl graph::Graph<'_> {
             }
             let mut query = json!({"op":key,"name":name});
             if key != "references" {
-                query["file"] = json!(path)
+                query["file"] = json!(path);
+                query["line"] = d["line"].clone();
+                query["column"] = d["column"].clone();
             }
             if key == "impact" {
                 query["depth"] = json!(2)
@@ -305,6 +484,9 @@ impl graph::Graph<'_> {
             if key == "references" {
                 v[key]["basis"] = json!("spelling candidates across the project")
             }
+        }
+        if flow {
+            return Ok(v);
         }
         if wants_state || fields.contains("state") {
             self.state(&mut v, d, limit, &fields)?
@@ -377,6 +559,27 @@ impl graph::Graph<'_> {
 }
 
 impl graph::Graph<'_> {
+    /// Test files that reach a declaration through known call sites.
+    fn tests(&self, d: &Value) -> Result<(Vec<Value>, bool)> {
+        let (rows, extra, more) = graph::edges::Edges::new(self).changed_sites(d, 200)?;
+        let found: BTreeSet<_> = rows
+            .iter()
+            .chain(&extra)
+            .filter(|r| changes::test_path(strv(r, "path")))
+            .map(|r| {
+                let owner = strv(r, "owner").split('@').next().unwrap();
+                (strv(r, "path").to_owned(), owner.to_owned())
+            })
+            .collect();
+        Ok((
+            found
+                .into_iter()
+                .map(|(path, owner)| json!({"path":path,"owner":owner}))
+                .collect(),
+            more,
+        ))
+    }
+
     fn state(&self, v: &mut Value, d: &Value, limit: usize, fields: &BTreeSet<&str>) -> Result<()> {
         // Candidate references, never claims about the identity of two objects.
         let name = strv(d, "name");
@@ -432,7 +635,9 @@ impl graph::Graph<'_> {
                 .iter()
                 .filter(|r| match key {
                     "reads" => matches!(strv(r, "access"), "read" | "read_write" | "unknown"),
-                    "writes" => matches!(strv(r, "access"), "write" | "read_write" | "unknown"),
+                    "writes" => {
+                        matches!(strv(r, "access"), "write" | "read_write" | "delete" | "unknown")
+                    }
                     _ => true,
                 })
                 .cloned()
@@ -450,6 +655,11 @@ fn access_kind(mut node: tree_sitter::Node) -> &'static str {
         match p.kind() {
             "member_expression" if is("property") => node = p,
             "assignment_expression" if is("left") => return "write",
+            "unary_expression"
+                if p.child(0).is_some_and(|op| op.kind() == "delete") =>
+            {
+                return "delete"
+            }
             "augmented_assignment_expression" if is("left") => return "read_write",
             "update_expression" => return "read_write",
             "public_field_definition" | "field_definition" | "variable_declarator"
@@ -464,164 +674,3 @@ fn access_kind(mut node: tree_sitter::Node) -> &'static str {
     "unknown"
 }
 
-fn position(s: &Value) -> String {
-    format!(
-        "{}:{}:{}",
-        strv(s, "path").escape_debug(),
-        s["line"],
-        s["column"]
-    )
-}
-
-pub fn render(v: &Value) -> String {
-    let mut lines = vec![format!(
-        "{} · {} · inferred",
-        strv(v, "name").escape_debug(),
-        strv(v, "status")
-    )];
-    if v["location"].is_object() {
-        lines.push(position(&v["location"]))
-    }
-    for key in ["signature", "type", "handle", "warning"] {
-        if let Some(x) = v.get(key) {
-            lines.push(format!("{key} {x}"))
-        }
-    }
-    if let Some(properties) = v["properties"].as_object() {
-        for (k, p) in properties {
-            let mut line = format!("{k} {}", strv(p, "evidence"));
-            if let Some(risk) = p["risk"].as_str() {
-                line.push_str(&format!(" · {risk}"))
-            }
-            if let Some(claim) = p.get("declared") {
-                line.push_str(&format!(" {claim}"))
-            }
-            lines.push(line);
-        }
-    }
-    for k in [
-        "candidates",
-        "callers",
-        "callees",
-        "dependencies",
-        "impact",
-        "references",
-        "effects",
-        "mutations",
-        "throws",
-        "unknowns",
-        "paths",
-        "state",
-        "reads",
-        "writes",
-    ] {
-        let section = &v[k];
-        let Some(items) = section["items"].as_array() else {
-            continue;
-        };
-        lines.push(format!(
-            "{k} {}/{}{}",
-            items.len(),
-            section["observed"],
-            if section["more"] == true { "+" } else { "" }
-        ));
-        if let Some(b) = section["basis"].as_str() {
-            lines.push(b.into())
-        }
-        for item in items {
-            if k == "paths" {
-                let mut chain = vec![format!(
-                    "  {} {}",
-                    strv(item, "kind").escape_debug(),
-                    strv(item, "evidence")
-                )];
-                if let Some(steps) = item["chain"].as_array() {
-                    for step in steps {
-                        let mut text =
-                            format!("{} {}", position(step), strv(step, "via").escape_debug());
-                        for key in ["scope", "condition", "timing"] {
-                            if let Some(value) = step.get(key) {
-                                text.push_str(&format!(" {key}={value}"))
-                            }
-                        }
-                        chain.push(text);
-                    }
-                }
-                if let Some(site) = item.get("site") {
-                    chain.push(position(site))
-                }
-                if let Some(reason) = item.get("reason").filter(|_| item["evidence"] == "unknown") {
-                    chain.push(reason.to_string())
-                }
-                lines.push(chain.join(" → "));
-                continue;
-            }
-            let site = item.get("site").unwrap_or(item);
-            let mut parts = vec![position(site)];
-            if let Some(detail) = item.get("detail").filter(|_| item["match"].is_string()) {
-                parts.push(detail.to_string());
-            }
-            for field in [
-                "kind",
-                "evidence",
-                "match",
-                "access",
-                "name",
-                "owner",
-                "via",
-                "scope",
-                "target",
-                "condition",
-                "timing",
-                "reason",
-                "depth",
-                "parent",
-            ] {
-                if let Some(val) = item.get(field).filter(|x| !x.is_null()) {
-                    parts.push(match field {
-                        "condition" | "depth" | "parent" => format!("{field}={val}"),
-                        _ => val
-                            .as_str()
-                            .map(|s| s.escape_debug().to_string())
-                            .unwrap_or_else(|| val.to_string()),
-                    });
-                }
-            }
-            for key in ["timing_at", "condition_at"] {
-                if let Some(at) = item.get(key) {
-                    parts.push(format!("{key}={}", position(at)))
-                }
-            }
-            if item["direct"] == false {
-                parts.push("transitive".into())
-            }
-            if let Some(target) = item.get("definition") {
-                parts.push(format!("→ {}", position(target)))
-            }
-            lines.push(format!("  {}", parts.join(" ")));
-        }
-    }
-    for key in [
-        "incomplete",
-        "truncated",
-        "partial_extraction",
-        "output_limited",
-        "unknown_count",
-        "possible_conflicts",
-        "refresh",
-        "skipped",
-    ] {
-        if let Some(x) = v
-            .get(key)
-            .filter(|x| **x != false && **x != 0 && x.as_array().is_none_or(|a| !a.is_empty()))
-        {
-            if let Some(a) = x.as_array().filter(|_| key == "skipped") {
-                lines.push(format!("skipped {}", a.len()))
-            } else {
-                lines.push(format!("{key} {x}"))
-            }
-        }
-    }
-    lines.push("Syntax candidates. Absence of risk is not a guarantee.".into());
-    lines.join("\n")
-}

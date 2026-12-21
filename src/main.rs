@@ -277,9 +277,11 @@ fn mcp(home: &Path) -> Result<()> {
                         "queries":{
                             "type":"array","minItems":1,"maxItems":batch::MAX_QUERIES,
                             "items":{"type":"object","required":["op"],"additionalProperties":false,
-                                "properties":{"op":{"type":"string","enum":batch::READS},
+                                "properties":{"op":{"type":"string","enum":batch::READS.iter().chain(&["inspect"]).collect::<Vec<_>>()},
                                     "name":{"type":"string"},"file":{"type":"string"},
-                                    "limit":{"type":"integer","minimum":1,"maximum":500}}}
+                                    "limit":{"type":"integer","minimum":1,"maximum":500},
+                                    "owner":{"type":"string"},"line":{"type":"integer"},"column":{"type":"integer"},
+                                    "intent":{"type":"string"},"select":{"type":"array","items":{"type":"string"}}}}
                         },
                         "file":{"type":"string"},"module":{"type":"string"},"require":{"type":"boolean"},
                         "method":{"type":"string"},"provider":{"type":"string"},"name":{"type":"string"},
@@ -349,7 +351,8 @@ fn main() -> Result<()> {
         println!("astlynx edit ROOT JSON_ARRAY|- [--preview] [--json] (preview only, each site requires file, line, UTF-16 column, old, new)");
         println!("astlynx find ROOT NAME --task locate|references|impact|rename [--from FILE] [--budget N] [--max-tokens N]");
         println!("astlynx route ROOT NAME --task locate|references|impact|rename [--verify-lsp]");
-        println!("astlynx inspect ROOT NAME [--from FILE] [--intent TASK | --select FIELD,...] [--save-result] [--limit N]");
+        println!("astlynx inspect ROOT NAME|OWNER.NAME [--from FILE [--line N [--column N]]] [--intent TASK | --select FIELD,...] [--save-result] [--verify-lsp] [--limit N]");
+        println!("astlynx inspect ROOT --compare HANDLE [NAME --from FILE --line N] (saved card against the current source)");
         println!("{}", output::HELP);
         println!(
             "astlynx callers|references|impact|effects ROOT NAME [--context auto|0..{}] [--budget N]",
@@ -408,6 +411,13 @@ fn main() -> Result<()> {
             "--intent" if op == "inspect" => {
                 ensure!(q.get("intent").is_none(), "duplicate --intent");
                 q["intent"] = json!(args.next().context("intent required")?);
+            }
+            "--owner" | "--compare" if op == "inspect" => {
+                ensure!(q.get(&a[2..]).is_none(), "duplicate {a}");
+                q[&a[2..]] = json!(args.next().with_context(|| a.clone())?);
+            }
+            "--line" | "--column" if op == "inspect" => {
+                q[&a[2..]] = json!(args.next().with_context(|| a.clone())?.parse::<u64>()?);
             }
             "--save-result" => q["save_result"] = json!(true),
             "--handle" => {
@@ -522,6 +532,7 @@ fn main() -> Result<()> {
             );
             q["new_name"] = json!(values[0]);
         }
+        "inspect" if q.get("compare").is_some() && values.is_empty() => {}
         "route" | "find" | "inspect" => {
             ensure!(values.len() == 1, "expected {op} ROOT NAME --task TASK");
             q["name"] = json!(values[0]);

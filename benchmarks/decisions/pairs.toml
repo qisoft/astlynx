@@ -216,7 +216,7 @@ expect = { writes = [0, 1] }
 [[pair.variant]]
 source = "function write(x:boolean){x=true;if(x)db.insert(1)}\nfunction run(){write(false)}"
 calls = ["run()"]
-expect = { writes = [0, 1] }
+expect = { writes = [1, 1] }
 [[pair.variant]]
 source = "function write(x=true){if(x)db.insert(1)}\nfunction run(){write()}"
 calls = ["run()"]
@@ -245,3 +245,53 @@ expect = { writes = [0, 0] }
 source = "function run(){const go=db.insert;return go}"
 calls = ["run()"]
 expect = { writes = [0, 0] }
+
+# Added after the first run of decision_pairs.py. They guard the new walk
+# against false precision.
+[[pair]]
+name = "values that change on the way"
+symbol = "run"
+[[pair.variant]]
+source = "function run(n:number){let ready=false;for(let i=0;i<n;i++){if(ready)db.insert(1);ready=true}}"
+calls = ["run(1)", "run(2)"]
+expect = { writes = [0, -1] }
+[[pair.variant]]
+source = "function run(x:boolean){let on=true;if(x)on=false;if(on)db.insert(1)}"
+calls = ["run(true)", "run(false)"]
+expect = { writes = [0, 1] }
+[[pair.variant]]
+source = "function run(x:boolean){let on=true;const off=()=>{on=x};off();if(on)db.insert(1)}"
+calls = ["run(true)", "run(false)"]
+expect = { writes = [0, 1] }
+[[pair.variant]]
+source = "function make(){const list:number[]=[];return list}\nfunction run(){const a=make(),b=make();a.push(1);b.push(1)}"
+calls = ["run()"]
+expect = { same_target = false }
+[[pair.variant]]
+source = "function run(x:boolean){if(x)db.insert(1);else db.insert(2)}"
+calls = ["run(true)", "run(false)"]
+expect = { writes = [1, 1] }
+[[pair.variant]]
+source = "function run(){try{db.insert(1);throw Error()}catch{db.insert(2)}}"
+calls = ["run()"]
+expect = { writes = [2, 2] }
+[[pair.variant]]
+source = "function run(items:number[]){return items.map(()=>db.insert(1))}"
+calls = ["run([])", "run([1,2])"]
+expect = { writes = [0, -1] }
+[[pair.variant]]
+source = "function run(o:{send?:()=>void}){o.send?.()}"
+calls = ["run({})", "run({send(){}})"]
+expect = { writes = [0, 0], unknown = true }
+[[pair.variant]]
+source = "function go(done:()=>void){done();done()}\nfunction run(){go(()=>db.insert(1))}"
+calls = ["run()"]
+expect = { writes = [2, 2] }
+[[pair.variant]]
+source = "function a(x:boolean){if(x)db.insert(1)}\nfunction b(x:boolean){if(!x)db.insert(2)}\nfunction run(p:boolean,q:boolean){a(p);b(q)}"
+calls = ["run(true,false)", "run(false,true)"]
+expect = { writes = [0, 2] }
+[[pair.variant]]
+source = "function run(x:number){if(x>1){if(x>2)return;db.insert(1)}db.insert(2)}"
+calls = ["run(3)", "run(2)", "run(1)"]
+expect = { writes = [0, 2] }

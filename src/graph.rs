@@ -154,6 +154,7 @@ impl Graph<'_> {
         let file = strv(q, "file");
         ensure!(
             !name.is_empty()
+                || q.get("saved").is_some()
                 || matches!(
                     op,
                     "symbols" | "imports" | "diagnostics" | "types" | "implementations"
@@ -210,7 +211,12 @@ impl Graph<'_> {
             "callers" | "impact" | "callees" => {
                 return edges::Edges::new(self).query(q, file.as_deref(), limit);
             }
-            "inspect" => return self.inspect(q, file, limit),
+            "inspect" => {
+                return match q.get("saved") {
+                    Some(saved) => self.compare(q, file, saved, limit),
+                    None => self.inspect(q, file, limit),
+                }
+            }
             "path" | "explain" => return self.trace(q, file, limit),
             "effects" | "purity" | "determinism" | "idempotence" | "transactions"
             | "invariants" => return self.effects(name, None, file, false, None),
@@ -486,88 +492,23 @@ impl Graph<'_> {
                 count <= 1
             });
         }
-        let has = |names: &[&str]| {
-            events.iter().any(|e| {
+        let kinds: BTreeSet<&str> = events
+            .iter()
+            .filter(|e| {
                 let local = e["chain"]
                     .as_array()
                     .and_then(|c| c.last())
                     .is_some_and(|s| s["scope"] == "local");
-                names.contains(&strv(e, "kind"))
-                    && !(local && strv(e, "kind").starts_with("mutation."))
+                !(local && strv(e, "kind").starts_with("mutation."))
             })
-        };
+            .map(|e| strv(e, "kind"))
+            .collect();
         let contract = if request.is_some() {
             &Value::Null
         } else {
             &self.config["contracts"][name]
         };
-        let mut conflicts = vec![];
-        let mut properties = json!({});
-        for (property, reason) in [
-            (
-                "purity",
-                if has(&[
-                    "db.write",
-                    "network",
-                    "fs.write",
-                    "event",
-                    "mutation.increment",
-                    "mutation.assign",
-                    "mutation.array",
-                    "mutation.compound",
-                    "db.read",
-                    "fs.read",
-                    "time",
-                    "random",
-                    "error",
-                ]) {
-                    Some("possible observable effect or mutation")
-                } else {
-                    None
-                },
-            ),
-            (
-                "determinism",
-                if has(&["time", "random", "network", "fs.read", "db.read"]) {
-                    Some("depends on external state")
-                } else {
-                    None
-                },
-            ),
-            (
-                "idempotence",
-                if has(&["mutation.increment", "mutation.compound", "event"]) {
-                    Some("repetition may accumulate or emit again")
-                } else {
-                    None
-                },
-            ),
-            (
-                "transactions",
-                if has(&["transaction"]) {
-                    Some("transaction API present; coverage unverified")
-                } else {
-                    None
-                },
-            ),
-            (
-                "invariants",
-                if has(&["invariant.check"]) {
-                    Some("assertion present; enforcement depends on runtime and control flow")
-                } else {
-                    None
-                },
-            ),
-        ] {
-            let claim = &contract[property];
-            let conflict = !matches!(property, "transactions" | "invariants")
-                && claim == true
-                && reason.is_some();
-            if conflict {
-                conflicts.push(property)
-            }
-            properties[property] = json!({"evidence":if !claim.is_null(){"declared"}else if reason.is_some(){"inferred"}else{"unknown"},"declared":claim,"risk":reason,"possible_conflict":conflict});
-        }
+        let (properties, conflicts) = properties(&kinds, contract);
         let mut result = json!({"name":name,"effects":events,"properties":properties,"possible_conflicts":conflicts,"truncated":truncated,"cached":false,"scope":"Syntax only. Chains inferred from paths and spelling. No proof of reachability, purity, atomicity or repeat safety."});
         // A lockfile alone cannot detect an in-place package edit or a pnpm
         // symlink change. Re-resolve on demand and share immutable units only.
@@ -597,6 +538,67 @@ impl Graph<'_> {
         )?;
         Ok(result)
     }
+}
+/// Risks that the observed effect kinds suggest, compared with the contract.
+pub(crate) fn properties(
+    kinds: &BTreeSet<&str>,
+    contract: &Value,
+) -> (Value, Vec<&'static str>) {
+    let has = |names: &[&str]| names.iter().any(|n| kinds.contains(n));
+    let writes = kinds.iter().any(|k| k.starts_with("mutation."));
+    let outside = &[
+        "db.read",
+        "db.write",
+        "error",
+        "event",
+        "fs.read",
+        "fs.write",
+        "navigation",
+        "network",
+        "process",
+        "random",
+        "storage.read",
+        "storage.write",
+        "time",
+        "timer",
+    ];
+    let mut conflicts = vec![];
+    let mut properties = json!({});
+    for (property, reason) in [
+        (
+            "purity",
+            (writes || has(outside)).then_some("possible observable effect or mutation"),
+        ),
+        (
+            "determinism",
+            has(&["time", "random", "network", "fs.read", "db.read", "storage.read"])
+                .then_some("depends on external state"),
+        ),
+        (
+            "idempotence",
+            has(&["mutation.increment", "mutation.compound", "event"])
+                .then_some("repetition may accumulate or emit again"),
+        ),
+        (
+            "transactions",
+            has(&["transaction"]).then_some("transaction API present; coverage unverified"),
+        ),
+        (
+            "invariants",
+            has(&["invariant.check"])
+                .then_some("assertion present; enforcement depends on runtime and control flow"),
+        ),
+    ] {
+        let claim = &contract[property];
+        let conflict = !matches!(property, "transactions" | "invariants")
+            && claim == true
+            && reason.is_some();
+        if conflict {
+            conflicts.push(property)
+        }
+        properties[property] = json!({"evidence":if !claim.is_null(){"declared"}else if reason.is_some(){"inferred"}else{"unknown"},"declared":claim,"risk":reason,"possible_conflict":conflict});
+    }
+    (properties, conflicts)
 }
 pub(crate) fn key(d: &Value) -> String {
     format!("{}@{}:{}", strv(d, "name"), d["line"], d["column"])

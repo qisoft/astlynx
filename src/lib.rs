@@ -12,6 +12,7 @@ mod bindings;
 mod changes;
 pub mod context;
 mod cross_check;
+mod flow;
 mod graph;
 pub mod handles;
 mod index;
@@ -163,6 +164,7 @@ impl Ledger {
         // Reject unknown, expired and ambiguous handles before scanning a workspace.
         let saved = q
             .get("handle")
+            .or_else(|| q.get("compare"))
             .map(|_| self.handles.select(r, q))
             .transpose()?;
         let target = saved.as_ref().map_or(q, |(_, item)| item);
@@ -236,11 +238,17 @@ impl Ledger {
         let refresh_us = start.elapsed().as_micros();
         let mut resolved = None;
         if let Some((generation, item)) = &saved {
+            // A comparison looks back on purpose. Everything else needs the
+            // generation that produced the handle.
             ensure!(
-                status["generation"] == *generation,
+                q.get("compare").is_some() || status["generation"] == *generation,
                 "stale result handle; repeat search"
             );
-            if op != "expand" {
+            if q.get("compare").is_some() {
+                let mut next = q.clone();
+                next["saved"] = item.clone();
+                resolved = Some(next);
+            } else if op != "expand" {
                 resolved = Some(handles::resolve(&tx, r, q, item)?);
             }
         }
@@ -340,7 +348,7 @@ impl Ledger {
                 } else {
                     let limit = q["limit"]
                         .as_u64()
-                        .unwrap_or(if op == "inspect" { 6 } else { 40 })
+                        .unwrap_or(if op == "inspect" { 12 } else { 40 })
                         .clamp(1, 500) as usize;
                     let mut page = if op == "expand" {
                         let (_, mut item) = saved.context("result handle required")?;
@@ -385,6 +393,8 @@ impl Ledger {
         }
         if check {
             cross_check::verification(self, &root, &modules, q, &mut result);
+        } else if q["verify_lsp"] == true && op == "inspect" {
+            inspect::edge::verify(self, &mut c, &root, &modules, q, &status, &mut result)?;
         } else if q["verify_lsp"] == true && matches!(op, "callers" | "callees" | "impact") {
             graph::verify_call(self, &root, &modules, q, &mut result);
         }

@@ -1,0 +1,606 @@
+//! Every use of a declaration, and what the uses say about its stability.
+//! State and mutation reports share this classification.
+use super::{resolve::*, *};
+
+const WINDOW: usize = 500;
+
+#[derive(Clone)]
+pub(crate) struct Use {
+    pub path: String,
+    pub line: usize,
+    pub column: usize,
+    pub access: &'static str,
+    /// The surrounding expression.
+    pub via: String,
+    pub owner: String,
+}
+impl Use {
+    /// May change what a later read sees.
+    pub fn writes(&self) -> bool {
+        writes(self.access)
+    }
+    pub fn json(&self) -> Value {
+        json!({"path":self.path,"line":self.line,"column":self.column,"access":self.access,
+            "owner":self.owner,"via":self.via})
+    }
+}
+pub(crate) fn writes(access: &str) -> bool {
+    matches!(access, "write" | "read_write" | "delete" | "mutate")
+}
+/// The object leaves the file's sight. Somebody else may write it.
+pub(crate) fn escapes(access: &str) -> bool {
+    matches!(
+        access,
+        "argument" | "returned" | "alias" | "property" | "receiver_call"
+    )
+}
+
+#[derive(Default)]
+pub(crate) struct Uses {
+    pub rows: Vec<Use>,
+    /// Same spelling, but the receiver could not be resolved.
+    pub unresolved: Vec<Use>,
+    /// Same spelling, proven to mean something else.
+    pub unrelated: usize,
+    pub more: bool,
+}
+
+/// How the value at a node is used. `node` is an identifier reference or a
+/// member expression.
+///
+/// `own` tells whether a method name belongs to project code of the object.
+pub(crate) fn access(
+    unit: &Unit,
+    node: NodeId,
+    own: &dyn Fn(&str) -> bool,
+) -> (&'static str, Span) {
+    let nodes = unit.sem.nodes();
+    let mut node = node;
+    let mut deep = false;
+    let mut method = None;
+    loop {
+        let span = nodes.kind(node).span();
+        let (parent, kind) = unwrap_parent(unit, node);
+        let inside = |s: Span| s.contains_inclusive(span);
+        let whole = kind.span();
+        return (
+            match kind {
+                AstKind::StaticMemberExpression(m) if inside(m.object.span()) => {
+                    method = Some(m.property.name.as_str());
+                    deep = true;
+                    node = parent;
+                    continue;
+                }
+                AstKind::ComputedMemberExpression(m) if inside(m.object.span()) => {
+                    method = None;
+                    deep = true;
+                    node = parent;
+                    continue;
+                }
+                AstKind::PrivateFieldExpression(m) if inside(m.object.span()) => {
+                    method = None;
+                    deep = true;
+                    node = parent;
+                    continue;
+                }
+                AstKind::AssignmentExpression(a) if inside(a.left.span()) => {
+                    if a.operator.is_assign() {
+                        "write"
+                    } else {
+                        "read_write"
+                    }
+                }
+                AstKind::AssignmentExpression(_) if !deep => "alias",
+                AstKind::UpdateExpression(_) => "read_write",
+                AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Delete => "delete",
+                AstKind::ArrayAssignmentTarget(_)
+                | AstKind::ObjectAssignmentTarget(_)
+                | AstKind::AssignmentTargetWithDefault(_)
+                | AstKind::AssignmentTargetPropertyIdentifier(_)
+                | AstKind::AssignmentTargetPropertyProperty(_)
+                | AstKind::AssignmentTargetRest(_) => "write",
+                AstKind::ForOfStatement(s) if inside(s.left.span()) => "write",
+                AstKind::ForInStatement(s) if inside(s.left.span()) => "write",
+                AstKind::CallExpression(c) if inside(c.callee.span()) => match method {
+                    None if !deep => "call",
+                    None => "receiver_call",
+                    Some(name) if own(name) => "call",
+                    Some(name) => match (builtin::anywhere(name), builtin::collection(name)) {
+                        (builtin::Method::Array, _) | (_, builtin::Method::Collection) => "mutate",
+                        (builtin::Method::Read, _) => "read",
+                        _ if matches!(name, "get" | "has" | "at") => "read",
+                        _ => "receiver_call",
+                    },
+                },
+                AstKind::NewExpression(c) if inside(c.callee.span()) => "call",
+                AstKind::CallExpression(c) if !deep => {
+                    // Object.assign and its relatives write the first argument.
+                    let callee = unit.slice(c.callee.span());
+                    let first = c.arguments.first().is_some_and(|a| inside(a.span()));
+                    if first && builtin::global(callee, 1) == Some("assign") {
+                        "mutate"
+                    } else {
+                        "argument"
+                    }
+                }
+                AstKind::NewExpression(_) if !deep => "argument",
+                AstKind::ReturnStatement(_) if !deep => "returned",
+                AstKind::ExpressionStatement(_)
+                    if !deep
+                        && matches!(
+                            nodes.parent_kind(nodes.parent_id(parent)),
+                            AstKind::ArrowFunctionExpression(a) if a.expression
+                        ) =>
+                {
+                    "returned"
+                }
+                AstKind::VariableDeclarator(_) if !deep => "alias",
+                AstKind::ObjectProperty(_) if !deep => "property",
+                AstKind::ArrayExpression(_) if !deep => "property",
+                AstKind::SpreadElement(_) => "read",
+                AstKind::JSXExpressionContainer(_) if !deep => "property",
+                AstKind::JSXOpeningElement(_) => "call",
+                AstKind::ExportSpecifier(_) | AstKind::ExportDefaultDeclaration(_) => "export",
+                AstKind::TSTypeReference(_)
+                | AstKind::TSClassImplements(_)
+                | AstKind::TSInterfaceHeritage(_)
+                | AstKind::TSTypeQuery(_)
+                | AstKind::TSQualifiedName(_) => "type",
+                AstKind::Class(_) => "extends",
+                _ => "read",
+            },
+            whole,
+        );
+    }
+}
+
+impl<'a> Engine<'a, '_, '_> {
+    fn use_at(&self, unit: &Rc<Unit<'a>>, node: NodeId, at: u32) -> Use {
+        self.use_of(unit, node, at, &|_| false)
+    }
+
+    fn use_of(
+        &self,
+        unit: &Rc<Unit<'a>>,
+        node: NodeId,
+        at: u32,
+        own: &dyn Fn(&str) -> bool,
+    ) -> Use {
+        let (access, span) = access(unit, node, own);
+        let (line, column) = unit.pos(at);
+        Use {
+            path: unit.path.clone(),
+            line,
+            column,
+            access,
+            via: compact(unit.slice(span), 90),
+            owner: unit
+                .owner(node)
+                .map_or_else(|| "<module>".into(), |(name, _)| name),
+        }
+    }
+
+    fn references(
+        &self,
+        unit: &Rc<Unit<'a>>,
+        id: SymbolId,
+        own: &dyn Fn(&str) -> bool,
+        out: &mut Vec<Use>,
+    ) {
+        for r in unit.sem.scoping().get_resolved_references(id) {
+            let at = unit.sem.nodes().kind(r.node_id()).span().start;
+            out.push(self.use_of(unit, r.node_id(), at, own));
+        }
+    }
+
+    /// Methods of an object that project code defines.
+    fn methods(&mut self, unit: &Rc<Unit<'a>>, id: SymbolId) -> Result<HashSet<String>> {
+        let mut out = HashSet::new();
+        match self.symbol(unit, id)?.val {
+            Val::Object(Kind::Literal(shape)) => {
+                let props = shape.props.borrow();
+                out.extend(
+                    props
+                        .iter()
+                        .filter(|(_, v)| matches!(v.val, Val::Func(_)))
+                        .map(|(k, _)| k.clone()),
+                );
+            }
+            Val::Object(Kind::Instance(class, _)) => {
+                let mut at = Some(class);
+                for _ in 0..8 {
+                    let Some(class) = at.take() else { break };
+                    for item in &class.class.body.body {
+                        if let ClassElement::MethodDefinition(m) = item {
+                            out.insert(class.unit.key(&m.key));
+                        }
+                    }
+                    if let Some(Val::Class(next)) = self.superclass(&class).map(|v| v.val) {
+                        at = Some(next);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(out)
+    }
+
+    /// Uses of a declared symbol in its own file and through imports.
+    pub fn symbol_uses(&mut self, unit: &Rc<Unit<'a>>, id: SymbolId) -> Result<Uses> {
+        let mut uses = Uses::default();
+        let methods = self.methods(unit, id)?;
+        let own = |name: &str| methods.contains(name);
+        self.references(unit, id, &own, &mut uses.rows);
+        if !unit.is_module(id) {
+            return Ok(uses);
+        }
+        let name = unit.sem.scoping().symbol_name(id).to_owned();
+        let rows = self.units.graph.rows("references", &name, None, WINDOW + 1)?;
+        uses.more |= rows.len() > WINDOW;
+        let mut done = HashSet::new();
+        for row in rows.iter().take(WINDOW) {
+            let path = strv(row, "path");
+            if path == unit.path {
+                continue;
+            }
+            let Some(other) = self.units.get(path)? else {
+                uses.more = true;
+                continue;
+            };
+            let Some((at, node)) = position(&other, row) else {
+                continue;
+            };
+            let target = |found: Option<Found<'a>>| {
+                matches!(found, Some(Found::Symbol(u, i)) if u.path == unit.path && i == id)
+            };
+            match other.sem.nodes().kind(node) {
+                AstKind::ImportSpecifier(s) => {
+                    let Some(local) = s.local.symbol_id.get() else {
+                        continue;
+                    };
+                    let found = self.imported(&other, local)?;
+                    if target(found) {
+                        if done.insert((path.to_owned(), local)) {
+                            self.references(&other, local, &own, &mut uses.rows);
+                        }
+                    } else {
+                        uses.unrelated += 1;
+                    }
+                }
+                AstKind::ExportSpecifier(_) => {
+                    let found = self.exported(path, &name, 0)?;
+                    if target(found) {
+                        let mut row = self.use_at(&other, node, at);
+                        row.access = "export";
+                        uses.rows.push(row);
+                    }
+                }
+                AstKind::StaticMemberExpression(m) => {
+                    let Expression::Identifier(object) = &m.object else {
+                        continue;
+                    };
+                    let Some(local) = other.symbol(object) else {
+                        continue;
+                    };
+                    if let Some(Found::Namespace(module)) = self.imported(&other, local)? {
+                        let found = self.exported(&module, &name, 0)?;
+                        if target(found) {
+                            uses.rows.push(self.use_at(&other, node, at));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(uses)
+    }
+
+    fn related(&mut self, a: &Rc<ClassRef<'a>>, b: &Rc<ClassRef<'a>>) -> bool {
+        let same = |x: &Rc<ClassRef>, y: &Rc<ClassRef>| {
+            x.unit.path == y.unit.path && x.class.span == y.class.span
+        };
+        for (from, to) in [(a, b), (b, a)] {
+            let mut at = from.clone();
+            for _ in 0..8 {
+                if same(&at, to) {
+                    return true;
+                }
+                match self.superclass(&at).map(|v| v.val) {
+                    Some(Val::Class(next)) => at = next,
+                    _ => break,
+                }
+            }
+        }
+        false
+    }
+
+    /// Uses of a class member. The receiver decides whether a spelling counts.
+    pub fn member_uses(&mut self, class: &Rc<ClassRef<'a>>, name: &str) -> Result<Uses> {
+        let mut uses = Uses::default();
+        if name.starts_with('#') {
+            for node in class.unit.sem.nodes().iter() {
+                if let AstKind::PrivateFieldExpression(p) = node.kind() {
+                    if class.class.span.contains_inclusive(p.span) && p.field.name == name[1..] {
+                        uses.rows
+                            .push(self.use_at(&class.unit, node.id(), p.field.span.start));
+                    }
+                }
+            }
+            return Ok(uses);
+        }
+        let mut rows = self
+            .units
+            .graph
+            .rows("references", name, Some((&class.unit.path, "")), WINDOW + 1)?;
+        let others = self.units.graph.rows("references", name, None, WINDOW + 1)?;
+        uses.more = others.len() > WINDOW;
+        rows.extend(others.into_iter().filter(|r| r["path"] != class.unit.path));
+        rows.truncate(WINDOW);
+        for row in &rows {
+            let Some(unit) = self.units.get(strv(row, "path"))? else {
+                uses.more = true;
+                continue;
+            };
+            let Some((at, node)) = position(&unit, row) else {
+                continue;
+            };
+            let nodes = unit.sem.nodes();
+            let (object, node) = match nodes.kind(node) {
+                AstKind::StaticMemberExpression(m) => (&m.object, node),
+                // const { field } = object
+                AstKind::BindingProperty(p) => {
+                    let init = nodes.ancestor_kinds(node).find_map(|k| match k {
+                        AstKind::VariableDeclarator(v) => v.init.as_ref(),
+                        _ => None,
+                    });
+                    match init {
+                        Some(init) if unit.key(&p.key) == name => (init, node),
+                        _ => continue,
+                    }
+                }
+                _ => continue,
+            };
+            let mut row = self.use_at(&unit, node, at);
+            let kind = match object.get_inner_expression() {
+                Expression::ThisExpression(_) => {
+                    let own = nodes.ancestor_kinds(node).find_map(|k| match k {
+                        AstKind::Class(c) => Some(c),
+                        _ => None,
+                    });
+                    own.map(|c| Kind::Instance(self.class_ref(&unit, c), true))
+                }
+                inner => {
+                    let this = nodes
+                        .ancestor_kinds(node)
+                        .find_map(|k| match k {
+                            AstKind::Class(c) => Some(c),
+                            _ => None,
+                        })
+                        .map(|c| {
+                            Arg::object(
+                                Kind::Instance(self.class_ref(&unit, c), true),
+                                "this".into(),
+                                Home::Receiver,
+                            )
+                        });
+                    let frame = self.outside(&unit, false, this);
+                    let value = self.quietly(|e| e.expr(&frame, inner, &Cx::default()))?;
+                    match value.val {
+                        Val::Object(kind) => Some(kind),
+                        _ => None,
+                    }
+                }
+            };
+            match kind {
+                Some(Kind::Instance(other, _)) => {
+                    if self.related(class, &other) {
+                        uses.rows.push(row);
+                    } else {
+                        uses.unrelated += 1;
+                    }
+                }
+                Some(Kind::Interface(u, ty)) => {
+                    let (found, more) = self.implementers(&u, &ty, name)?;
+                    let hit = found.iter().any(|d| {
+                        d.class.as_ref().is_some_and(|c| {
+                            c.unit.path == class.unit.path && c.class.span == class.class.span
+                        })
+                    });
+                    if hit {
+                        row.via = compact(&format!("{} (as {ty})", row.via), 100);
+                        uses.rows.push(row);
+                    } else if more {
+                        uses.unresolved.push(row);
+                    } else {
+                        uses.unrelated += 1;
+                    }
+                }
+                Some(Kind::Unknown | Kind::Promise(_)) | None => uses.unresolved.push(row),
+                Some(_) => uses.unrelated += 1,
+            }
+        }
+        Ok(uses)
+    }
+
+    /// Uses of an object-literal member such as `db.insert`.
+    pub fn property_uses(&mut self, def: &Rc<Def<'a>>) -> Result<Option<Uses>> {
+        let unit = &def.unit;
+        let holder = unit.sem.nodes().iter().find_map(|n| match n.kind() {
+            AstKind::ObjectProperty(p) if p.key.span().start == def.at => Some(n.id()),
+            _ => None,
+        });
+        let Some(node) = holder else {
+            return Ok(None);
+        };
+        let nodes = unit.sem.nodes();
+        let (_, parent) = unwrap_parent(unit, nodes.parent_id(node));
+        let AstKind::VariableDeclarator(v) = parent else {
+            return Ok(None);
+        };
+        let Some(id) = v
+            .id
+            .get_binding_identifier()
+            .and_then(|id| id.symbol_id.get())
+        else {
+            return Ok(None);
+        };
+        let holder = self.symbol_uses(unit, id)?;
+        let mut uses = Uses {
+            more: holder.more,
+            ..Uses::default()
+        };
+        for row in holder.rows {
+            let Some(other) = self.units.get(&row.path)? else {
+                continue;
+            };
+            let at = other.offset(row.line, row.column).unwrap_or(0);
+            let Some(&node) = other.names().get(&at) else {
+                continue;
+            };
+            let (parent, kind) = unwrap_parent(&other, node);
+            match kind {
+                AstKind::StaticMemberExpression(m) => {
+                    if m.property.name == def.name {
+                        uses.rows
+                            .push(self.use_at(&other, parent, m.property.span.start));
+                    }
+                }
+                AstKind::ComputedMemberExpression(m) => {
+                    if !matches!(&m.expression, Expression::StringLiteral(s) if s.value != def.name)
+                    {
+                        let mut use_ = self.use_at(&other, parent, m.span.start);
+                        use_.via = compact(&format!("{} (computed key)", use_.via), 100);
+                        uses.rows.push(use_);
+                    }
+                }
+                AstKind::ObjectProperty(_)
+                | AstKind::CallExpression(_)
+                | AstKind::VariableDeclarator(_)
+                | AstKind::ReturnStatement(_) => uses.unresolved.push(row),
+                _ => {}
+            }
+        }
+        Ok(Some(uses))
+    }
+
+    pub fn item_uses(&mut self, item: &Item<'a>) -> Result<Uses> {
+        match item {
+            Item::Symbol(unit, id) => self.symbol_uses(unit, *id),
+            Item::Class(c) => {
+                match c.class.id.as_ref().and_then(|id| id.symbol_id.get()) {
+                    Some(id) => self.symbol_uses(&c.unit.clone(), id),
+                    None => Ok(Uses::default()),
+                }
+            }
+            Item::Field(class, name) => self.member_uses(class, name),
+            Item::Callable(def) => {
+                if let Some(class) = &def.class {
+                    return self.member_uses(class, &def.name);
+                }
+                if let Some(uses) = self.property_uses(def)? {
+                    return Ok(uses);
+                }
+                let node = def.unit.names().get(&def.at).copied();
+                let id = node.and_then(|n| match def.unit.sem.nodes().kind(n) {
+                    AstKind::BindingIdentifier(id) => id.symbol_id.get(),
+                    _ => None,
+                });
+                match id {
+                    Some(id) => self.symbol_uses(&def.unit.clone(), id),
+                    None => Ok(Uses::default()),
+                }
+            }
+        }
+    }
+
+    /// Can a later read see another value? Lists the evidence either way.
+    pub fn stability(&mut self, input: &Input<'a>) -> Result<Value> {
+        let (uses, declared, fixed) = match &input.source {
+            Source::Environment => {
+                return Ok(json!({"stable":"no","reason":"environment"}));
+            }
+            Source::Symbol(unit, id) => {
+                let uses = self.symbol_uses(unit, *id)?;
+                let span = unit.sem.scoping().symbol_span(*id);
+                let fixed = match unit.declaration(*id).1 {
+                    AstKind::VariableDeclarator(v) => {
+                        v.kind.is_const()
+                            && v.init.as_ref().is_some_and(|e| {
+                                matches!(
+                                    self.symbol(unit, *id),
+                                    Ok(Arg {
+                                        val: Val::Num(_) | Val::Str(_) | Val::Bool(_) | Val::Null,
+                                        ..
+                                    })
+                                ) || e.get_inner_expression().is_literal()
+                                    || unit.slice(e.span()).starts_with("Object.freeze(")
+                            })
+                    }
+                    _ => false,
+                };
+                (uses, (unit.clone(), span), fixed)
+            }
+            Source::Member(class, name) => {
+                let uses = self.member_uses(class, name)?;
+                let (span, fixed) = match own_member(class, name, false, false) {
+                    Some(Member::Property(_, p)) => (
+                        p.key.span(),
+                        p.readonly && p.value.as_ref().is_some_and(|v| v.is_literal()),
+                    ),
+                    Some(Member::Param(_, p)) => (p.span, false),
+                    _ => (class.class.span, false),
+                };
+                (uses, (class.unit.clone(), span), fixed)
+            }
+        };
+        let (line, _) = declared.0.pos(declared.1.start);
+        let mut out = json!({"declared":{"path":declared.0.path,"line":line}});
+        // Assignments in a constructor happen before anyone can read.
+        let member = matches!(input.source, Source::Member(..));
+        let writers: Vec<_> = uses
+            .rows
+            .iter()
+            .filter(|u| u.writes() && !(member && u.owner == "constructor"))
+            .collect();
+        if fixed && writers.is_empty() {
+            out["stable"] = json!("yes");
+            return Ok(out);
+        }
+        let leaks: Vec<_> = uses
+            .rows
+            .iter()
+            .chain(&uses.unresolved)
+            .filter(|u| escapes(u.access) || uses.unresolved.iter().any(|x| x.at() == u.at()) && u.writes())
+            .collect();
+        if !writers.is_empty() {
+            out["stable"] = json!("no");
+            out["reason"] = json!("written elsewhere");
+            out["writers"] = json!(writers.iter().map(|w| w.json()).collect::<Vec<_>>());
+        } else if uses.more || !leaks.is_empty() {
+            out["stable"] = json!("unknown");
+            out["reason"] = json!(if uses.more {
+                "not every reference was checked"
+            } else {
+                "the object is handed to other code"
+            });
+            out["escapes"] = json!(leaks.iter().map(|w| w.json()).collect::<Vec<_>>());
+        } else {
+            out["stable"] = json!("no writer found");
+        }
+        Ok(out)
+    }
+}
+
+impl Use {
+    fn at(&self) -> (&str, usize, usize) {
+        (&self.path, self.line, self.column)
+    }
+}
+
+fn position<'a>(unit: &Unit<'a>, row: &Value) -> Option<(u32, NodeId)> {
+    let at = unit.offset(
+        row["line"].as_u64()? as usize,
+        row["column"].as_u64()? as usize,
+    )?;
+    Some((at, *unit.names().get(&at)?))
+}

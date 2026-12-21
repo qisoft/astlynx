@@ -22,7 +22,7 @@ astlynx rename ABS_ROOT --handle HANDLE [--item N] NEW_NAME (preview only)";
 
 pub fn extend_schema(fields: &mut Value) {
     fields["save_result"] = json!({"type":"boolean","description":"Save an inspect, symbols or definitions page in the daemon for up to 10 minutes. Returns handle on nonempty pages."});
-    fields["handle"] = json!({"type":"string","pattern":"^R[0-9a-f]{16}$","description":"Use a saved declaration with expand, inspect, impact or rename preview in the same absolute root. Omit name, file, line and column."});
+    fields["handle"] = json!({"type":"string","pattern":"^R[0-9a-f]{16}$","description":"Use a saved declaration with expand, inspect, impact or rename preview in the same absolute root. Omit name, owner, file, line and column."});
     fields["item"] = json!({"type":"integer","minimum":1,"maximum":500,"description":"1-based saved declaration. Required for multiple or truncated results."});
 }
 
@@ -38,12 +38,18 @@ pub fn validate(q: &Value) -> Result<()> {
             ensure!(q["watch"] != true, "cannot save a watched result");
         }
     }
-    if q.get("handle").is_none() {
+    if let Some(id) = q.get("compare") {
+        ensure!(op == "inspect", "compare requires inspect");
+        ensure!(q["watch"] != true, "cannot compare a watched result");
+        well_formed(id)?;
+    } else if q.get("handle").is_none() {
         ensure!(
             op != "expand" && q.get("item").is_none(),
             "result handle required"
         );
-        return Ok(());
+    }
+    if q.get("handle").is_none() {
+        return item(q);
     }
     ensure!(
         matches!(op, "expand" | "impact" | "rename" | "inspect"),
@@ -54,6 +60,7 @@ pub fn validate(q: &Value) -> Result<()> {
             && q["changed"] != true
             && [
                 "name",
+                "owner",
                 "file",
                 "line",
                 "column",
@@ -65,7 +72,17 @@ pub fn validate(q: &Value) -> Result<()> {
             .all(|key| q.get(key).is_none()),
         "handle cannot be combined with watch, changed, token or another target"
     );
-    let id = strv(q, "handle");
+    well_formed(&q["handle"])?;
+    item(q)?;
+    ensure!(
+        op != "rename" || !strv(q, "new_name").is_empty(),
+        "new_name required"
+    );
+    Ok(())
+}
+
+fn well_formed(id: &Value) -> Result<()> {
+    let id = id.as_str().unwrap_or("");
     ensure!(
         id.len() == 17
             && id.starts_with('R')
@@ -74,15 +91,14 @@ pub fn validate(q: &Value) -> Result<()> {
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
         "invalid result handle"
     );
-    if let Some(item) = q.get("item") {
-        ensure!(
-            item.as_u64().is_some_and(|n| (1..=500).contains(&n)),
-            "item must be 1..500"
-        );
-    }
+    Ok(())
+}
+
+fn item(q: &Value) -> Result<()> {
     ensure!(
-        op != "rename" || !strv(q, "new_name").is_empty(),
-        "new_name required"
+        q.get("item")
+            .is_none_or(|item| item.as_u64().is_some_and(|n| (1..=500).contains(&n))),
+        "item must be 1..500"
     );
     Ok(())
 }
@@ -157,7 +173,7 @@ impl Cache {
         let pages = self.pages();
         let page = pages
             .iter()
-            .find(|p| p.id == q["handle"] && p.root == root)
+            .find(|p| p.id == *q.get("handle").unwrap_or(&q["compare"]) && p.root == root)
             .context("unknown or expired result handle for this root; repeat search")?;
         let mut items: Vec<Value> = serde_json::from_slice(&page.rows)?;
         ensure!(
@@ -180,7 +196,11 @@ pub(crate) fn resolve(c: &Connection, root: &str, q: &Value, row: &Value) -> Res
     let mut resolved = q.clone();
     resolved["file"] = json!(path);
     resolved["name"] = json!(name);
-    if q["op"] == "impact" || q["op"] == "inspect" {
+    if q["op"] == "inspect" {
+        // The generation is unchanged, so the exact position still holds.
+        resolved["line"] = row["line"].clone();
+        resolved["column"] = row["column"].clone();
+    } else if q["op"] == "impact" {
         // Graph impact is scoped by path and name, not declaration position.
         let count: usize = c.query_row(
             "SELECT count(*) FROM files f JOIN blobs b ON b.id=f.blob JOIN facts t ON t.blob=b.seq

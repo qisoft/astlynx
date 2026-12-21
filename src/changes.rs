@@ -115,7 +115,7 @@ struct Report {
     limit: usize,
 }
 
-fn test_path(path: &str) -> bool {
+pub(crate) fn test_path(path: &str) -> bool {
     let path = path.to_ascii_lowercase();
     let stem = Path::new(&path)
         .file_stem()
