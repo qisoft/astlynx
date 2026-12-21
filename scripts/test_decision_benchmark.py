@@ -55,7 +55,9 @@ class Driver(unittest.TestCase):
                 lines = bench.prompt(task, arm).splitlines()
                 self.assertEqual([x for x in lines if x not in bench.tool_text(arm)], plain)
             self.assertEqual(
-                bench.prompt(task, "new").replace(bench.NEW_ONLY, "") if bench.NEW_ONLY else bench.prompt(task, "new"),
+                bench.prompt(task, "new")
+                .replace(bench.NEW_FIELDS, bench.FIELDS)
+                .replace(bench.NEW_SELECTS, bench.SELECTS),
                 bench.prompt(task, "base"))
             for secret in ("oracle", "unsafe", "reference"):
                 self.assertNotIn(secret, bench.prompt(task, "new").split())

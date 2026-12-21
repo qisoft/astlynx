@@ -1,223 +1,11 @@
 //! Assembles the sections of an inspect card from one walk.
-use super::{resolve::Item, state::Uses, *};
+use super::{resolve::Item, source::{choose, extent, outline, surroundings, typings, Excerpt, WHOLE_BODY}, state::Uses, *};
 use crate::inspect::section;
-use std::collections::BTreeMap;
-
-/// Source budget of one card in bytes, line heads included.
-const SOURCE: usize = 9000;
-const WHOLE_FILE: usize = 70;
-const WHOLE_BODY: usize = 90;
-const CALLEE_BODY: usize = 45;
 
 const TRACED: &[&str] = &[
     "source", "inputs", "sequence", "effects", "mutations", "throws", "unknowns", "paths",
     "properties", "purity", "determinism", "idempotence", "transactions", "invariants",
 ];
-
-struct Piece {
-    path: String,
-    /// Lines to show, 1-based.
-    lines: BTreeSet<usize>,
-    role: &'static str,
-    name: String,
-    /// Set when lines of a longer body are left out.
-    total: Option<usize>,
-}
-
-/// Include the doc comment and the statement around a declaration.
-fn extent(unit: &Unit, span: Span) -> (usize, usize) {
-    let nodes = unit.sem.nodes();
-    let mut start = span.start;
-    let end = span.end;
-    for n in nodes.iter() {
-        let s = n.kind().span();
-        if s.start < start
-            && s.end >= end
-            && matches!(
-                n.kind(),
-                AstKind::ExportNamedDeclaration(_)
-                    | AstKind::ExportDefaultDeclaration(_)
-                    | AstKind::VariableDeclaration(_)
-            )
-            && s.size() < span.size() + 200
-        {
-            start = s.start;
-        }
-    }
-    let mut first = unit.line(start);
-    let last = unit.line(end.saturating_sub(1).max(start));
-    if let Some(c) = unit
-        .sem
-        .comments()
-        .iter()
-        .rev()
-        .find(|c| c.span.end <= start)
-    {
-        let gap = &unit.text[c.span.end as usize..start as usize];
-        if gap.trim().is_empty() && gap.matches('\n').count() <= 1 {
-            let from = unit.line(c.span.start);
-            // A long comment is documentation, not evidence.
-            first = from.max(first.saturating_sub(6));
-        }
-    }
-    (first, last)
-}
-
-/// Lines of a long body that decide what it does.
-fn critical(unit: &Unit, def: &Def, steps: &[Step]) -> BTreeSet<usize> {
-    let span = def.span;
-    let mut out = BTreeSet::new();
-    let (first, last) = extent(unit, span);
-    let head = def
-        .call
-        .body()
-        .map_or(first, |b| unit.line(b.span.start));
-    out.extend(first..=head.min(first + 12));
-    out.insert(last);
-    for step in steps {
-        for link in &step.chain {
-            if link.path == unit.path && (first..=last).contains(&link.line) {
-                out.insert(link.line);
-            }
-        }
-    }
-    for n in unit.sem.nodes().iter() {
-        let s = n.kind().span();
-        if s.start < span.start || s.end > span.end {
-            continue;
-        }
-        let from = unit.line(s.start);
-        match n.kind() {
-            AstKind::IfStatement(i) => {
-                out.extend(from..=unit.line(i.test.span().end).min(from + 3))
-            }
-            AstKind::ReturnStatement(_) | AstKind::ThrowStatement(_) => {
-                out.extend(from..=unit.line(s.end - 1).min(from + 2))
-            }
-            AstKind::ForStatement(_)
-            | AstKind::ForOfStatement(_)
-            | AstKind::ForInStatement(_)
-            | AstKind::WhileStatement(_)
-            | AstKind::SwitchStatement(_)
-            | AstKind::SwitchCase(_)
-            | AstKind::CatchClause(_)
-            | AstKind::AwaitExpression(_)
-            | AstKind::AssignmentExpression(_) => {
-                out.insert(from);
-            }
-            _ => {}
-        }
-    }
-    close_gaps(&mut out, 1);
-    out
-}
-
-/// Showing a line costs less than marking its absence.
-fn close_gaps(lines: &mut BTreeSet<usize>, gap: usize) {
-    let all: Vec<_> = lines.iter().copied().collect();
-    for w in all.windows(2) {
-        if w[1] - w[0] <= gap + 1 {
-            lines.extend(w[0]..w[1]);
-        }
-    }
-}
-
-struct Source<'a> {
-    pieces: Vec<Piece>,
-    omitted: Vec<String>,
-    left: usize,
-    units: HashMap<String, Rc<Unit<'a>>>,
-}
-
-impl<'a> Source<'a> {
-    fn shown(&self, path: &str, line: usize) -> bool {
-        self.pieces
-            .iter()
-            .any(|p| p.path == path && p.lines.contains(&line))
-    }
-
-    fn add(
-        &mut self,
-        unit: &Rc<Unit<'a>>,
-        mut lines: BTreeSet<usize>,
-        role: &'static str,
-        name: &str,
-        total: Option<usize>,
-        force: bool,
-    ) -> bool {
-        lines.retain(|&l| !self.shown(&unit.path, l));
-        if lines.is_empty() {
-            return true;
-        }
-        let cost: usize = 40
-            + lines
-                .iter()
-                .map(|&l| unit.line_text(l).len() + 6)
-                .sum::<usize>();
-        if cost > self.left && !force {
-            if !self.omitted.iter().any(|n| n == name) {
-                self.omitted.push(name.to_owned());
-            }
-            return false;
-        }
-        self.left = self.left.saturating_sub(cost);
-        self.units.insert(unit.path.clone(), unit.clone());
-        self.pieces.push(Piece {
-            path: unit.path.clone(),
-            lines,
-            role,
-            name: name.into(),
-            total,
-        });
-        true
-    }
-
-    fn declaration(
-        &mut self,
-        unit: &Rc<Unit<'a>>,
-        span: Span,
-        role: &'static str,
-        name: &str,
-    ) -> bool {
-        let (a, b) = extent(unit, span);
-        self.add(unit, (a..=b).collect(), role, name, None, false)
-    }
-
-    fn json(&self) -> Value {
-        // Join pieces of one file so that its header appears once.
-        let mut files: Vec<(&str, BTreeSet<usize>, Vec<Value>)> = vec![];
-        for p in &self.pieces {
-            let mut part = json!({"role":p.role,"name":p.name});
-            if let Some(total) = p.total {
-                part["body_lines"] = json!(total);
-                part["partial"] = json!(true);
-            }
-            match files.iter_mut().find(|(path, ..)| *path == p.path) {
-                Some((_, lines, parts)) => {
-                    lines.extend(&p.lines);
-                    parts.push(part);
-                }
-                None => files.push((&p.path, p.lines.clone(), vec![part])),
-            }
-        }
-        let items: Vec<_> = files
-            .into_iter()
-            .map(|(path, mut lines, parts)| {
-                close_gaps(&mut lines, 1);
-                let unit = &self.units[path];
-                let count = unit.text.lines().count();
-                lines.retain(|&l| l >= 1 && l <= count);
-                let text: Vec<_> = lines
-                    .iter()
-                    .map(|&l| format!("{l}| {}", unit.line_text(l)))
-                    .collect();
-                json!({"path":path,"start":lines.first(),"end":lines.last(),"file_lines":count,
-                    "parts":parts,"lines":text})
-            })
-            .collect();
-        json!({"items":items,"omitted":self.omitted})
-    }
-}
 
 fn declaration_text(unit: &Unit, line: usize) -> String {
     compact(unit.line_text(line), 110)
@@ -286,12 +74,10 @@ pub(crate) fn card(
     let wants = |names: &[&str]| names.iter().any(|n| fields.contains(n));
     let mut coverage = json!({});
     let traced = wants(TRACED);
-    let mut source = Source {
-        pieces: vec![],
-        omitted: vec![],
-        left: SOURCE,
-        units: HashMap::new(),
-    };
+    let mut source = Excerpt::new();
+    // A change of the declaration is judged by the code around it, and edited
+    // there. What it calls stays the same.
+    let changing = wants(&["source"]) && wants(&["tests", "callers", "references", "impact"]);
     v["declaration"] = json!(match &item {
         Item::Callable(def) if def.class.is_some() => "method",
         Item::Callable(_) => "function",
@@ -309,7 +95,7 @@ pub(crate) fn card(
                 trace(&mut engine, def, fields, limit, v)?;
                 coverage["effects"] = json!(if engine.limited { "bounded" } else { "checked" });
                 if wants(&["source"]) {
-                    choose(&mut engine, def, &mut source);
+                    choose(&mut engine, def, !changing, &mut source);
                 }
             } else {
                 coverage["effects"] = json!("not checked");
@@ -321,7 +107,8 @@ pub(crate) fn card(
         }
         Item::Class(class) => {
             coverage["effects"] = json!("not checked, inspect a method");
-            if wants(&["source"]) {
+            // Member heads are the signature of a class.
+            if wants(&["source", "signature", "properties"]) {
                 outline(class, &mut source);
             }
         }
@@ -348,7 +135,7 @@ pub(crate) fn card(
             }
         }
     }
-    if wants(&["uses", "state", "reads", "writes"]) {
+    if changing || wants(&["uses", "state", "reads", "writes"]) {
         let uses = engine.item_uses(&item)?;
         let rows = use_rows(&uses);
         for key in ["uses", "state", "reads", "writes"] {
@@ -390,14 +177,14 @@ pub(crate) fn card(
                     name: String::new(),
                     home: Home::Module,
                     site: blank(),
-                    source: super::Source::Symbol(unit.clone(), *id),
+                    source: Source::Symbol(unit.clone(), *id),
                 },
                 Item::Field(class, name) => Input {
                     id: String::new(),
                     name: name.clone(),
                     home: Home::Receiver,
                     site: blank(),
-                    source: super::Source::Member(class.clone(), name.clone()),
+                    source: Source::Member(class.clone(), name.clone()),
                 },
                 _ => unreachable!(),
             };
@@ -408,22 +195,18 @@ pub(crate) fn card(
             v["stability"] = stability;
         }
         if wants(&["source"]) {
-            // The code around each use, while the budget lasts.
-            for u in uses.rows.iter().take(limit) {
-                if let Some(unit) = engine.units.get(&u.path)? {
-                    if source.shown(&u.path, u.line) || matches!(item, Item::Callable(_)) {
-                        continue;
-                    }
-                    let from = u.line.saturating_sub(1).max(1);
-                    let to = (u.line + 1).min(unit.text.lines().count());
-                    source.add(&unit, (from..=to).collect(), "use", &u.owner, None, false);
-                }
+            let code = matches!(item, Item::Callable(_) | Item::Class(_));
+            if !code || changing {
+                surroundings(&mut engine, &uses, code, limit, &mut source)?;
             }
         }
     } else {
         coverage["uses"] = json!("not checked");
     }
     if wants(&["source"]) {
+        typings(&mut engine, strv(d, "path"), strv(d, "name"), &mut source)?;
+    }
+    if !source.empty() {
         v["source"] = source.json();
     }
     v["coverage"] = coverage;
@@ -551,12 +334,27 @@ fn trace<'a>(
         v["protection"] = summary::protection(&steps);
     }
     if has(&["sequence"]) {
-        let s = summary::sequence(&steps);
+        let mut s = summary::sequence(&steps);
         let more = s.rows.len() > limit;
+        if more {
+            // Show what matters most, still in evaluation order.
+            s.rows.sort_by_key(summary::rank);
+            let mut rest = s.rows.split_off(limit);
+            s.rows.sort_by_key(|r| r["step"].as_u64());
+            s.rows.append(&mut rest);
+        }
         section(v, "sequence", s.rows, engine.limited, limit);
         // Failure facts refer to steps by number, also to hidden ones.
         if !s.failures.is_empty() {
             let count = s.failures.len();
+            let shown: BTreeSet<_> = v["sequence"]["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r["step"].as_u64())
+                .collect();
+            s.failures
+                .sort_by_key(|f| f["step"].as_u64().is_none_or(|n| !shown.contains(&n)));
             v["after_failure"] = json!({"items":s.failures.into_iter().take(limit).collect::<Vec<_>>(),
                 "observed":count,"more":more && count > limit});
         }
@@ -607,106 +405,6 @@ fn trace<'a>(
     Ok(())
 }
 
-/// Target first, then the code it reaches, nearest first.
-fn choose<'a>(engine: &mut Engine<'a, '_, '_>, def: &Rc<Def<'a>>, out: &mut Source<'a>) {
-    let unit = &def.unit;
-    let (first, last) = extent(unit, def.span);
-    let count = unit.text.lines().count();
-    if last - first < WHOLE_BODY {
-        let lines = if count <= WHOLE_FILE {
-            (1..=count).collect()
-        } else {
-            (first..=last).collect()
-        };
-        out.add(unit, lines, "target", &def.name, None, true);
-    } else {
-        let lines = critical(unit, def, &engine.steps);
-        out.add(unit, lines, "target", &def.name, Some(last - first + 1), true);
-    }
-    // Declarations of the state that the target reads.
-    for input in engine.inputs.clone() {
-        if let super::Source::Symbol(unit, id) = &input.source {
-            let line = unit.line(unit.sem.scoping().symbol_span(*id).start);
-            out.add(
-                unit,
-                BTreeSet::from([line]),
-                "state",
-                &input.name,
-                None,
-                false,
-            );
-        }
-    }
-    let mut depth: BTreeMap<(String, u32), usize> = BTreeMap::new();
-    for step in &engine.steps {
-        for (i, link) in step.chain.iter().enumerate() {
-            if let Some(t) = &link.target {
-                let key = (
-                    strv(t, "path").to_owned(),
-                    t["line"].as_u64().unwrap_or(0) as u32,
-                );
-                let at = depth.entry(key).or_insert(i);
-                *at = (*at).min(i);
-            }
-        }
-    }
-    let mut seen = HashSet::from([(def.unit.path.clone(), def.at)]);
-    let mut callees: Vec<_> = engine
-        .visited
-        .iter()
-        .filter(|d| seen.insert((d.unit.path.clone(), d.at)))
-        .cloned()
-        .collect();
-    // Callees with effects first. Pure helpers follow in call order.
-    callees.sort_by_key(|d| {
-        let key = (d.unit.path.clone(), d.unit.line(d.at) as u32);
-        depth.get(&key).map_or(100, |i| *i)
-    });
-    for d in callees {
-        let (a, b) = extent(&d.unit, d.span);
-        let name = match &d.class {
-            Some(c) => format!("{}.{}", c.name, d.name),
-            None if d.name.is_empty() => "callback".into(),
-            None => d.name.clone(),
-        };
-        if b - a < CALLEE_BODY {
-            out.add(&d.unit, (a..=b).collect(), "callee", &name, None, false);
-        } else {
-            let lines = critical(&d.unit, &d, &engine.steps);
-            out.add(&d.unit, lines, "callee", &name, Some(b - a + 1), false);
-        }
-    }
-}
-
-/// A small class as it is, a large one as its member heads.
-fn outline<'a>(class: &Rc<ClassRef<'a>>, out: &mut Source<'a>) {
-    let unit = &class.unit;
-    let (first, last) = extent(unit, class.class.span);
-    if last - first < 2 * WHOLE_BODY {
-        let lines = (first..=last).collect();
-        if out.add(unit, lines, "target", &class.name, None, false) {
-            return;
-        }
-        out.omitted.clear();
-    }
-    let mut lines = BTreeSet::from([first]);
-    lines.extend(first..=unit.line(class.class.body.span.start));
-    for item in &class.class.body.body {
-        let from = unit.line(item.span().start);
-        let to = match item {
-            ClassElement::MethodDefinition(m) => m
-                .value
-                .body
-                .as_ref()
-                .map_or(unit.line(m.span.end - 1), |b| unit.line(b.span.start)),
-            _ => unit.line(item.span().end - 1),
-        };
-        lines.extend(from..=to.min(from + 6));
-    }
-    let total = Some(last - first + 1);
-    out.add(unit, lines, "target", &class.name, total, true);
-}
-
 /// Name of the class or object variable that holds a declaration.
 pub(crate) fn holder(graph: &Graph, row: &Value) -> Result<String> {
     let pool = Pool::new();
@@ -735,4 +433,14 @@ pub(crate) fn holder(graph: &Graph, row: &Value) -> Result<String> {
         }
     }
     none()
+}
+
+/// The name receives a function, as in `target.name = function () {}`.
+pub(crate) fn assigned(graph: &Graph, row: &Value) -> Result<bool> {
+    let pool = Pool::new();
+    let mut engine = Engine::new(graph, &pool);
+    let line = row["line"].as_u64().unwrap_or(0) as usize;
+    let column = row["column"].as_u64().unwrap_or(0) as usize;
+    let item = engine.item(strv(row, "path"), line, column)?;
+    Ok(matches!(item, Some(Item::Callable(_))))
 }

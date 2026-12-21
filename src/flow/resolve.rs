@@ -156,6 +156,25 @@ impl<'a> Engine<'a, '_, '_> {
                         }))));
                     }
                 }
+                // target.name = function () {}
+                AstKind::AssignmentExpression(a) => {
+                    let name = match a.left.as_member_expression() {
+                        Some(MemberExpression::StaticMemberExpression(m)) => &m.property,
+                        _ => continue,
+                    };
+                    if name.span.start == at {
+                        if let Some(call) = callable(&a.right) {
+                            return Ok(Some(Item::Callable(Rc::new(Def {
+                                unit: unit.clone(),
+                                name: name.name.to_string(),
+                                at,
+                                span: a.span,
+                                call,
+                                class: None,
+                            }))));
+                        }
+                    }
+                }
                 AstKind::VariableDeclarator(v) => {
                     let Some(id) = v
                         .id

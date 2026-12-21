@@ -58,10 +58,12 @@ FIELDS = (
     "signature, type, location, callers, callees, impact, references, effects, mutations, "
     "throws, unknowns, paths, properties, state, reads, writes, dependencies"
 )
-# Arguments that the base binary rejects. Names and value ranges only, no advice
-# and no claims about the card, so a difference comes from the output.
-NEW_ONLY = ""
-NEW_OPTIONS = ()
+# Arguments that the base binary rejects. Names only, no advice and no claims
+# about the card, so a difference comes from the output.
+SELECTS = "file selects the declaration."
+NEW_SELECTS = "file and owner select the declaration."
+NEW_FIELDS = f"source, {FIELDS}, sequence, inputs, uses, tests"
+NEW_OPTIONS = ("owner", "line", "column")
 
 
 def version(arm):
@@ -72,16 +74,17 @@ def version(arm):
 def tool_text(arm):
     lines = []
     if arm.startswith(("new", "base")):
+        new = arm.startswith("new")
+        fields = NEW_FIELDS if new else FIELDS
         options = {
             "new-default": "No options except file.",
             "new-full": "No options except file.",
             "new-intent": f"Required option intent, one of {INTENTS}. Optional file.",
-            "new-select": f"Required option select, a comma-separated list of {FIELDS}. Optional file.",
+            "new-select": f"Required option select, a comma-separated list of {fields}. Optional file.",
         }.get(
             arm,
-            f"Options are all optional. file selects the declaration. intent is one of {INTENTS}. "
-            f"Alternatively select is a comma-separated list of {FIELDS}. limit is 1 to 100 rows per section."
-            + (NEW_ONLY if arm.startswith("new") else ""),
+            f"Options are all optional. {NEW_SELECTS if new else SELECTS} intent is one of {INTENTS}. "
+            f"Alternatively select is a comma-separated list of {fields}. limit is 1 to 100 rows per section.",
         )
         lines.append(
             '["inspect", name, {options}] prints a card with inferred facts about one symbol. ' + options

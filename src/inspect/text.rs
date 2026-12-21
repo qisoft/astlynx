@@ -96,7 +96,7 @@ fn step(row: &Value) -> String {
         notes.push(scope.to_owned());
     }
     if let Some(c) = row["condition"].as_str() {
-        notes.push(format!("if {c}"));
+        notes.push(format!("if {}", flow::compact(c, 90)));
     } else if row["certain"] == false && row.get("timing").is_none() && row["repeats"] != true {
         notes.push("maybe".into());
     }
@@ -172,10 +172,12 @@ fn source(v: &Value, out: &mut Vec<String>) {
             if whole { " whole file" } else { "" },
             if parts.is_empty() { String::new() } else { format!(" {}", parts.join(", ")) }
         ));
+        // Line numbers alone show the gaps of an outline.
+        let outline = v["declaration"] == "class";
         let mut last = None;
         for line in names(&file["lines"]) {
             let n: Option<u64> = line.split('|').next().and_then(|n| n.parse().ok());
-            if last.zip(n).is_some_and(|(a, b): (u64, u64)| b > a + 1) {
+            if !outline && last.zip(n).is_some_and(|(a, b): (u64, u64)| b > a + 1) {
                 out.push("…".into());
             }
             last = n;
@@ -239,7 +241,18 @@ fn uses(v: &Value, key: &str, out: &mut Vec<String>) {
     } else {
         out.push(heading(v, key, key));
     }
-    for r in rows(v, key) {
+    // Test files are named once. Their lines rarely decide anything.
+    let (tests, code): (Vec<&Value>, Vec<&Value>) =
+        rows(v, key).iter().partition(|r| r["test"] == true);
+    let few = tests.len() <= 3;
+    let mut files: Vec<(&str, usize)> = vec![];
+    for r in &tests {
+        match files.iter_mut().find(|(f, _)| *f == strv(r, "path")) {
+            Some((_, n)) => *n += 1,
+            None => files.push((strv(r, "path"), 1)),
+        }
+    }
+    for r in code.into_iter().chain(tests.into_iter().filter(|_| few)) {
         let mut line = format!("  {} {}", at(r), strv(r, "access"));
         if r["owner"] != "<module>" {
             line.push_str(&format!(" in {}", strv(r, "owner")));
@@ -252,6 +265,10 @@ fn uses(v: &Value, key: &str, out: &mut Vec<String>) {
             line.push_str(" · receiver unresolved");
         }
         out.push(line);
+    }
+    if !few {
+        let files: Vec<_> = files.iter().map(|(f, n)| format!("{f} ({n})")).collect();
+        out.push(format!("  tests: {}", files.join(", ")));
     }
     let n = &section["same_name_unrelated"];
     if n.as_u64().is_some_and(|n| n > 0) {
@@ -289,25 +306,35 @@ fn inputs(v: &Value, out: &mut Vec<String>) {
         match strv(r, "stable") {
             "no" => {
                 line.push_str(" CHANGES");
-                let writers: Vec<_> = r["writers"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
+                let all = r["writers"].as_array().map_or(&[][..], Vec::as_slice);
+                let writers: Vec<_> = all
+                    .iter()
                     .take(6)
-                    .map(|w| format!("{} {} `{}`", strv(w, "owner"), at(w), strv(w, "via")))
+                    .map(|w| {
+                        let site = if w["path"] == v["location"]["path"] {
+                            format!("{}:{}", strv(w, "owner"), w["line"])
+                        } else {
+                            format!("{} {}", strv(w, "owner"), at(w))
+                        };
+                        if all.len() > 2 {
+                            site
+                        } else {
+                            format!("{site} `{}`", flow::compact(strv(w, "via"), 60))
+                        }
+                    })
                     .collect();
                 line.push_str(&if writers.is_empty() {
                     format!(" · {}", strv(r, "reason"))
                 } else {
-                    format!(" · written by {}", writers.join("; "))
+                    format!(" · written by {}", writers.join(", "))
                 });
             }
             "unknown" => line.push_str(&format!(" may change · {}", strv(r, "reason"))),
             other => line.push_str(&format!(" {other}")),
         }
         if r["declared"].is_object() {
-            line.push_str(&format!(" · {}", at(&r["declared"])));
             if !shown(&r["declared"]) {
+                line.push_str(&format!(" · {}", at(&r["declared"])));
                 line.push_str(&format!(" `{}`", strv(r, "text")));
             }
         }
@@ -329,6 +356,10 @@ fn parsed(v: &Value) -> String {
             out.push(format!("{key} {x}"));
         }
     }
+    if let Some(also) = v["also_declared"].as_array() {
+        let all: Vec<_> = also.iter().map(at).collect();
+        out.push(format!("also declared at {}", all.join(", ")));
+    }
     effects(v, &mut out);
     if v.get("sequence").is_some() && !rows(v, "sequence").is_empty() {
         out.push(heading(v, "sequence", "steps in order"));
@@ -338,21 +369,15 @@ fn parsed(v: &Value) -> String {
     }
     let failures = rows(v, "after_failure");
     if !failures.is_empty() {
-        // Later failures repeat what earlier ones already left behind.
-        let text: Vec<_> = failures
+        let shown = 4;
+        let mut text: Vec<_> = failures
             .iter()
-            .map(|f| {
-                let after: Vec<_> = f["after"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|a| {
-                        format!("{}{}", a["step"], if a["certain"] == true { "" } else { "?" })
-                    })
-                    .collect();
-                format!("{} leaves {}", f["step"], after.join(","))
-            })
+            .take(shown)
+            .map(|f| format!("{} leaves {}", f["step"], done(&f["after"])))
             .collect();
+        if failures.len() > shown {
+            text.push(format!("{} more", failures.len() - shown));
+        }
         out.push(format!(
             "failure at step: {} already done",
             text.join("; ")
@@ -447,7 +472,11 @@ fn parsed(v: &Value) -> String {
                 .map(|c| {
                     let owner = strv(c, "owner");
                     let dot = if owner.is_empty() { "" } else { "." };
-                    format!("{owner}{dot}{} {}", strv(c, "name"), at(c))
+                    let name = match strv(c, "name") {
+                        "" => "function",
+                        name => name,
+                    };
+                    format!("{owner}{dot}{name} {}", at(c))
                 })
                 .collect();
             out.push(format!(
@@ -763,4 +792,28 @@ fn plain(v: &Value) -> String {
     }
     lines.push("Syntax candidates. Absence of risk is not a guarantee.".into());
     lines.join("\n")
+}
+
+/// Steps that happened before a failure. `?` marks steps that may not run.
+fn done(after: &Value) -> String {
+    let mut runs: Vec<(u64, u64, bool)> = vec![];
+    for a in after.as_array().into_iter().flatten() {
+        let step = a["step"].as_u64().unwrap_or(0);
+        let certain = a["certain"] == true;
+        match runs.last_mut() {
+            Some((_, end, same)) if *end + 1 == step && *same == certain => *end = step,
+            _ => runs.push((step, step, certain)),
+        }
+    }
+    let text: Vec<_> = runs
+        .iter()
+        .map(|(start, end, certain)| {
+            let mark = if *certain { "" } else { "?" };
+            match end - start {
+                0 => format!("{start}{mark}"),
+                _ => format!("{start}-{end}{mark}"),
+            }
+        })
+        .collect();
+    text.join(",")
 }

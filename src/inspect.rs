@@ -223,6 +223,26 @@ pub(crate) fn validate(q: &Value) -> Result<()> {
     Ok(())
 }
 
+/// A class or function may merge with interfaces of the same name in its file.
+/// Keep the declaration that has code and return the others.
+fn merged(defs: &mut Vec<Value>) -> Vec<Value> {
+    let typed = |d: &Value| {
+        strv(d, "detail")
+            .split_whitespace()
+            .any(|w| matches!(w, "interface" | "type" | "namespace"))
+    };
+    let code = defs.iter().filter(|d| !typed(d)).count();
+    let together = defs
+        .windows(2)
+        .all(|w| w[0]["path"] == w[1]["path"] && w[0]["owner"] == w[1]["owner"]);
+    if defs.len() < 2 || code != 1 || !together {
+        return vec![];
+    }
+    let (types, rest) = std::mem::take(defs).into_iter().partition(typed);
+    *defs = rest;
+    types.iter().map(loc).collect()
+}
+
 fn loc(site: &Value) -> Value {
     json!({"path":site["path"],"line":site["line"],"column":site["column"]})
 }
@@ -306,7 +326,20 @@ impl graph::Graph<'_> {
         let mut rows = self.rows("definitions", name, scope, WINDOW + 1)?;
         let mut more = rows.len() > WINDOW;
         rows = narrow(rows)?;
-        let field = rows.is_empty();
+        let mut field = rows.is_empty();
+        if field {
+            // Functions assigned to a property are not declarations in the
+            // index. Their names are references.
+            let all = self.rows("references", name, scope, WINDOW + 1)?;
+            more |= all.len() > WINDOW;
+            for row in all {
+                if self.parsed(&row) && flow::card::assigned(self, &row)? {
+                    rows.push(row);
+                }
+            }
+            rows = narrow(rows)?;
+            field = rows.is_empty();
+        }
         if field || fields {
             let extra = self.rows("field", name, scope, WINDOW + 1)?;
             more |= extra.len() > WINDOW;
@@ -336,7 +369,8 @@ impl graph::Graph<'_> {
         let wants_state = ["state", "reads", "writes"]
             .iter()
             .any(|k| selected.contains(k));
-        let (defs, field, more) = self.declarations(q, file.as_deref(), wants_state)?;
+        let (mut defs, field, more) = self.declarations(q, file.as_deref(), wants_state)?;
+        let also = merged(&mut defs);
         let mut v = json!({"name":name,"evidence":"inferred","incomplete":false,"output_limited":false,"status":"resolved"});
         if defs.len() != 1 {
             v["status"] = json!(if defs.is_empty() {
@@ -374,6 +408,9 @@ impl graph::Graph<'_> {
         let d = &defs[0];
         let path = strv(d, "path");
         v["location"] = loc(d);
+        if !also.is_empty() {
+            v["also_declared"] = json!(also);
+        }
         if fields.contains("signature") {
             v["signature"] = d["detail"].clone();
             if strv(d, "detail").chars().count() >= parser::DETAIL_LIMIT {

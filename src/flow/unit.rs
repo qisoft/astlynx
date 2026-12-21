@@ -27,6 +27,7 @@ pub(crate) struct Unit<'a> {
     lines: Vec<u32>,
     shapes: OnceCell<HashMap<Span, NodeId>>,
     names: OnceCell<HashMap<u32, NodeId>>,
+    statements: OnceCell<Vec<Span>>,
 }
 
 impl<'a> Unit<'a> {
@@ -54,6 +55,7 @@ impl<'a> Unit<'a> {
             lines,
             shapes: OnceCell::new(),
             names: OnceCell::new(),
+            statements: OnceCell::new(),
         })
     }
 
@@ -111,6 +113,24 @@ impl<'a> Unit<'a> {
             })
             .get(&span)
             .copied()
+    }
+    /// Export and variable statements, which wrap other declarations.
+    pub fn statements(&self) -> &[Span] {
+        self.statements.get_or_init(|| {
+            self.sem
+                .nodes()
+                .iter()
+                .filter(|n| {
+                    matches!(
+                        n.kind(),
+                        AstKind::ExportNamedDeclaration(_)
+                            | AstKind::ExportDefaultDeclaration(_)
+                            | AstKind::VariableDeclaration(_)
+                    )
+                })
+                .map(|n| n.kind().span())
+                .collect()
+        })
     }
     /// Nodes by the offset of the name they use or declare.
     pub fn names(&self) -> &HashMap<u32, NodeId> {

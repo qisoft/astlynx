@@ -308,6 +308,10 @@ impl<'a> Engine<'a, '_, '_> {
                 _ => {}
             }
         }
+        if call.recv.is_none() && matches!(value.val, Val::Object(Kind::Builtin)) {
+            // Settles a promise that this code created.
+            return Ok(call.plain());
+        }
         if value.home == Home::Global {
             if let Some(out) = self.global(call, &value.id, cx)? {
                 return Ok(out);
@@ -545,6 +549,7 @@ impl<'a> Engine<'a, '_, '_> {
             Ok((value, acts))
         })?;
         if acts {
+            self.visited.push(def.clone());
             self.effect(call, cx, &kind, "inferred", "call spelling model");
             if let Some(step) = self.steps.last_mut().filter(|_| self.path.dead.is_none()) {
                 step.data.insert("implementation".into(), json!(site));
@@ -1288,6 +1293,7 @@ impl<'a> Engine<'a, '_, '_> {
                 let steps = std::mem::take(&mut self.steps);
                 let inputs = std::mem::take(&mut self.inputs);
                 let path = std::mem::take(&mut self.path);
+                let handed = std::mem::take(&mut self.handed);
                 self.stack.push(id);
                 self.owner.push(def.name.clone());
                 let result = self
@@ -1299,6 +1305,7 @@ impl<'a> Engine<'a, '_, '_> {
                 let steps = std::mem::replace(&mut self.steps, steps);
                 let inputs = std::mem::replace(&mut self.inputs, inputs);
                 let path = std::mem::replace(&mut self.path, path);
+                self.handed = handed;
                 result?;
                 let mut value: Option<Arg> = None;
                 for next in frame.returns.take() {
@@ -1370,6 +1377,24 @@ impl<'a> Engine<'a, '_, '_> {
         Ok(if is_async { promise_of(value) } else { value })
     }
 
+    /// The same function was handed out before in this activation. Its steps
+    /// are already listed and can now run once more.
+    fn released(&mut self, def: &Def<'a>, timing: &'static str) -> bool {
+        let known = self.handed.iter().find(|(path, at, when, range)| {
+            *path == def.unit.path
+                && *at == def.at
+                && *when == timing
+                && range.end <= self.steps.len()
+        });
+        let Some((_, _, _, range)) = known.cloned() else {
+            return false;
+        };
+        for step in &mut self.steps[range] {
+            step.many = true;
+        }
+        true
+    }
+
     pub(super) fn release(
         &mut self,
         value: &Arg<'a>,
@@ -1398,6 +1423,7 @@ impl<'a> Engine<'a, '_, '_> {
                     || self
                         .stack
                         .contains(&(c.def.unit.path.clone(), c.def.at))
+                    || self.released(&c.def, timing)
                 {
                     return Ok(());
                 }
@@ -1421,6 +1447,7 @@ impl<'a> Engine<'a, '_, '_> {
                     })
                     .collect();
                 let (line, column) = c.def.unit.pos(c.def.call.span().start);
+                let first = self.steps.len();
                 let link = Link {
                     path: c.def.unit.path.clone(),
                     line,
@@ -1448,6 +1475,8 @@ impl<'a> Engine<'a, '_, '_> {
                     Use::Value,
                 )?;
                 self.path = before;
+                let range = first..self.steps.len();
+                self.handed.push((c.def.unit.path.clone(), c.def.at, timing, range));
             }
             Val::Any(all) => {
                 for c in all.functions.clone() {

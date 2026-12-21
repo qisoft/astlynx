@@ -18,6 +18,7 @@ mod builtin;
 mod calls;
 pub(crate) mod card;
 mod resolve;
+mod source;
 pub(crate) mod state;
 mod summary;
 mod unit;
@@ -529,6 +530,8 @@ fn push(guards: &mut Vec<Guard>, guard: &Guard) -> bool {
     room
 }
 
+/// Definition, timing and the steps of a function given to other code.
+type Handed = (String, u32, &'static str, std::ops::Range<usize>);
 type Memo<'a> = HashMap<(String, u32, String), Rc<Outcome<'a>>>;
 
 struct Outcome<'a> {
@@ -558,6 +561,7 @@ pub(crate) struct Engine<'a, 'g, 'db> {
     error: Option<anyhow::Error>,
     overrides: HashMap<(String, usize, usize), (String, usize, usize)>,
     path: Path,
+    handed: Vec<Handed>,
     stack: Vec<(String, u32)>,
     owner: Vec<String>,
     frames: usize,
@@ -599,6 +603,7 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
             error: None,
             overrides: HashMap::new(),
             path: Path::default(),
+            handed: vec![],
             stack: vec![],
             owner: vec![],
             frames: 0,
@@ -731,6 +736,7 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
         let pruned = std::mem::take(&mut self.pruned);
         let visited = self.visited.len();
         let path = std::mem::take(&mut self.path);
+        let handed = std::mem::take(&mut self.handed);
         self.silent += 1;
         let result = work(self);
         self.silent -= 1;
@@ -739,6 +745,7 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
         self.pruned = pruned;
         self.visited.truncate(visited);
         self.path = path;
+        self.handed = handed;
         result
     }
 

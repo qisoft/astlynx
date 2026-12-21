@@ -309,6 +309,23 @@ pub(crate) fn item(step: &Step) -> Value {
     out
 }
 
+/// Order of display when not every step fits. Smaller is more important.
+pub(crate) fn rank(row: &Value) -> (usize, usize, usize, usize) {
+    let kind = strv(row, "kind");
+    (
+        usize::from(row.get("timing").is_some()),
+        match kind {
+            "db.write" | "network" | "event" | "fs.write" | "transaction" | "storage.write" => 0,
+            "error" | "time" | "random" | "db.read" | "fs.read" => 1,
+            "log" | "timer" => 3,
+            _ if row["evidence"] == "unknown" => 2,
+            _ => 1,
+        },
+        row["via"].as_array().map_or(0, Vec::len),
+        row["step"].as_u64().unwrap_or(0) as usize,
+    )
+}
+
 /// The full call path of a step.
 pub(crate) fn chain(step: &Step) -> Value {
     let mut out = item(step);
