@@ -271,6 +271,10 @@ impl Graph<'_> {
         }
         let mut deps = BTreeSet::new();
         let mut queue = VecDeque::from([(name.to_owned(), Vec::<Value>::new(), file.clone())]);
+        // Functions reached again by another path. They follow once every
+        // function was seen, so that they never hide a kind of effect.
+        let mut repeats = VecDeque::new();
+        let mut repeats_omitted = 0;
         let mut events = vec![];
         let mut expanded = BTreeSet::new();
         let mut truncated = false;
@@ -284,11 +288,26 @@ impl Graph<'_> {
                 &mut events,
             );
         }
-        while let Some((symbol, mut chain, bound)) = queue.pop_front() {
-            if expanded.len() >= 256 || events.len() >= 256 || chain.len() > 32 {
-                truncated = true;
+        let mut visits = 0;
+        let mut replayed = false;
+        loop {
+            let (again, (symbol, mut chain, bound)) = match queue.pop_front() {
+                Some(next) => (false, next),
+                None => match repeats.pop_front() {
+                    Some(next) => (true, next),
+                    None => break,
+                },
+            };
+            visits += 1;
+            if visits > 512 || expanded.len() >= 256 || events.len() >= 256 || chain.len() > 32 {
+                if again || replayed {
+                    repeats_omitted += 1 + repeats.len() + queue.len();
+                } else {
+                    truncated = true;
+                }
                 break;
             }
+            replayed |= again;
             deps.insert(symbol.clone());
             let module = project_only && symbol == "<module>" && chain.is_empty();
             let defs = if module {
@@ -307,7 +326,10 @@ impl Graph<'_> {
                     continue;
                 }
             }
-            if !expanded.insert((symbol.clone(), strv(d, "path").to_owned())) {
+            if !expanded.insert((symbol.clone(), strv(d, "path").to_owned())) && !again {
+                if trace.is_none() {
+                    repeats.push_back((symbol, chain, bound));
+                }
                 continue;
             }
             if let Some(trace) = trace.as_deref_mut() {
@@ -354,7 +376,11 @@ impl Graph<'_> {
                 }
                 for site in rows.into_iter().take(256) {
                     if events.len() >= 256 || queue.len() >= 512 {
-                        truncated = true;
+                        if again {
+                            repeats_omitted += 1;
+                        } else {
+                            truncated = true;
+                        }
                         break;
                     }
                     let mut target = strv(&site, "name");
@@ -416,6 +442,10 @@ impl Graph<'_> {
                                     .is_none_or(|m| m.package.meta.resolver != "node")
                             {
                                 events.push(json!({"kind":"unresolved","chain":path,"evidence":"unknown","reason":"unresolved language import"}));
+                                continue;
+                            }
+                            if again {
+                                repeats_omitted += 1;
                                 continue;
                             }
                             let default = !self
@@ -510,6 +540,9 @@ impl Graph<'_> {
         };
         let (properties, conflicts) = properties(&kinds, contract);
         let mut result = json!({"name":name,"effects":events,"properties":properties,"possible_conflicts":conflicts,"truncated":truncated,"cached":false,"scope":"Syntax only. Chains inferred from paths and spelling. No proof of reachability, purity, atomicity or repeat safety."});
+        if repeats_omitted > 0 {
+            result["repeated_paths_omitted"] = json!(repeats_omitted);
+        }
         // A lockfile alone cannot detect an in-place package edit or a pnpm
         // symlink change. Re-resolve on demand and share immutable units only.
         if libraries.attempted {

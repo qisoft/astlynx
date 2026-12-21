@@ -228,7 +228,11 @@ impl Ledger {
         } else {
             let mode = if op == "edit" {
                 "verify"
-            } else if q["save_result"] == true || saved.is_some() {
+            } else if q["save_result"] == true
+                || saved.is_some()
+                || (op == "inspect" && q["verify_lsp"] == true)
+            {
+                // These bind an answer to one generation of the sources.
                 "handle"
             } else {
                 op

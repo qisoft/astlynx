@@ -100,7 +100,7 @@ fn priority(op: &str, e: &Value) -> u8 {
             | "mutation.compound",
         ) => 1,
         _ if e["evidence"] == "unknown" || kind == "cycle" => 4,
-        (_, "mutation.assign" | "error") => 3,
+        (_, "mutation.assign" | "mutation.delete" | "error") => 3,
         _ => 2,
     }
 }

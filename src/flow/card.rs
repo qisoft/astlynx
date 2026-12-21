@@ -210,13 +210,7 @@ pub(crate) fn card(
         v["source"] = source.json();
     }
     v["coverage"] = coverage;
-    let mut files: Vec<_> = engine
-        .visited
-        .iter()
-        .map(|d| d.unit.path.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let mut files = engine.units.paths();
     files.truncate(64);
     v["dependencies_seen"] = json!(files);
     engine.libraries_used(v)?;

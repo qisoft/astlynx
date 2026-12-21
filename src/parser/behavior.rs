@@ -79,6 +79,23 @@ impl Bindings {
                     );
                 }
             }
+        } else if matches!(n.kind(), "statement_block" | "program" | "switch_body") {
+            // A function is visible in its whole block, also above its line.
+            let mut cursor = n.walk();
+            for item in n.named_children(&mut cursor) {
+                let item = item.child_by_field_name("declaration").unwrap_or(item);
+                if matches!(
+                    item.kind(),
+                    "function_declaration" | "generator_function_declaration" | "class_declaration"
+                ) {
+                    if let Some(id) = item.child_by_field_name("name") {
+                        self.lexical
+                            .entry(n.id())
+                            .or_default()
+                            .insert(raw(id, s).into(), Binding::Local);
+                    }
+                }
+            }
         } else if n.kind() == "variable_declarator" {
             let Some(name) = n
                 .child_by_field_name("name")
@@ -159,6 +176,9 @@ impl Bindings {
         let target = match n.kind() {
             "assignment_expression" | "augmented_assignment_expression" => field("left"),
             "update_expression" => field("argument"),
+            "unary_expression" if field("operator").is_some_and(|o| o.kind() == "delete") => {
+                field("argument")
+            }
             "call_expression" | "new_expression" => {
                 let Some(f) = field("function").or_else(|| field("constructor")) else {
                     return;

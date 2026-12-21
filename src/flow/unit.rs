@@ -265,6 +265,18 @@ impl<'a, 'g, 'db> Units<'a, 'g, 'db> {
         }
     }
 
+    /// Every file that contributed to the analysis.
+    pub fn paths(&self) -> Vec<String> {
+        let mut out: Vec<_> = self
+            .loaded
+            .iter()
+            .filter(|(_, unit)| unit.is_some())
+            .map(|(path, _)| path.clone())
+            .collect();
+        out.sort();
+        out
+    }
+
     pub fn get(&mut self, path: &str) -> Result<Option<Rc<Unit<'a>>>> {
         if let Some(unit) = self.loaded.get(path) {
             return Ok(unit.clone());

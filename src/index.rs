@@ -255,7 +255,7 @@ pub fn refresh(
             continue;
         }
         let stamp = format!(
-            "6:{}:{}:{}:{}:{}:{}:{}",
+            "7:{}:{}:{}:{}:{}:{}:{}",
             module.key,
             meta.ino(),
             meta.len(),
@@ -444,7 +444,7 @@ pub fn refresh(
 }
 
 pub(crate) fn blob_id(module: &languages::Language, bytes: &[u8]) -> String {
-    format!("6:{}:{}", module.key, hash(bytes))
+    format!("7:{}:{}", module.key, hash(bytes))
 }
 
 pub(crate) fn store_blob(

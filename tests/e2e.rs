@@ -15,6 +15,8 @@ mod context;
 mod cross_check;
 #[path = "cases/edit.rs"]
 mod edit;
+#[path = "cases/evidence.rs"]
+mod evidence;
 #[path = "cases/find.rs"]
 mod find;
 #[path = "cases/graph.rs"]
