@@ -77,7 +77,10 @@ impl<'a> Engine<'a, '_, '_> {
                         let class = || {
                             Rc::new(ClassRef {
                                 unit: unit.clone(),
-                                name: c.id.as_ref().map_or_else(String::new, |i| i.name.to_string()),
+                                name: c
+                                    .id
+                                    .as_ref()
+                                    .map_or_else(String::new, |i| i.name.to_string()),
                                 class: c,
                             })
                         };
@@ -130,12 +133,14 @@ impl<'a> Engine<'a, '_, '_> {
                         .get_binding_identifier()
                         .filter(|id| id.span.start == at)
                     {
-                        let class = unit.sem.nodes().ancestor_kinds(node.id()).find_map(|k| {
-                            match k {
-                                AstKind::Class(c) => Some(c),
-                                _ => None,
-                            }
-                        });
+                        let class =
+                            unit.sem
+                                .nodes()
+                                .ancestor_kinds(node.id())
+                                .find_map(|k| match k {
+                                    AstKind::Class(c) => Some(c),
+                                    _ => None,
+                                });
                         if let Some(c) = class {
                             return Ok(Some(Item::Field(
                                 self.class_ref(&unit, c),
@@ -176,10 +181,9 @@ impl<'a> Engine<'a, '_, '_> {
                     }
                 }
                 AstKind::VariableDeclarator(v) => {
-                    let Some(id) = v
-                        .id
-                        .get_binding_identifier()
-                        .filter(|id| id.span.start == at)
+                    let Some(id) =
+                        v.id.get_binding_identifier()
+                            .filter(|id| id.span.start == at)
                     else {
                         continue;
                     };
@@ -320,9 +324,7 @@ impl<'a> Engine<'a, '_, '_> {
                 Some(found) => self.found(found)?,
                 None => blank,
             },
-            AstKind::TSEnumDeclaration(_) => {
-                Arg::object(Kind::Builtin, label.clone(), Home::Local)
-            }
+            AstKind::TSEnumDeclaration(_) => Arg::object(Kind::Builtin, label.clone(), Home::Local),
             AstKind::VariableDeclarator(v) => {
                 let mut value = match (&v.id.kind, &v.init) {
                     (BindingPatternKind::BindingIdentifier(_), Some(init)) => {
@@ -442,10 +444,10 @@ impl<'a> Engine<'a, '_, '_> {
         }) else {
             return Ok(None);
         };
-        self.from_module(&unit.path.clone(), &source, &name, 0)
+        self.module_export(&unit.path.clone(), &source, &name, 0)
     }
 
-    pub(super) fn from_module(
+    pub(super) fn module_export(
         &mut self,
         importer: &str,
         source: &str,
@@ -483,11 +485,10 @@ impl<'a> Engine<'a, '_, '_> {
                         match decl {
                             Declaration::VariableDeclaration(v) => {
                                 for v in &v.declarations {
-                                    found |= v
-                                        .id
-                                        .get_binding_identifiers()
-                                        .iter()
-                                        .any(|id| id.name == name);
+                                    found |=
+                                        v.id.get_binding_identifiers()
+                                            .iter()
+                                            .any(|id| id.name == name);
                                 }
                             }
                             _ => found = decl.id().is_some_and(|id| id.name == name),
@@ -502,7 +503,7 @@ impl<'a> Engine<'a, '_, '_> {
                         }
                         let local = s.local.name().to_string();
                         return match &d.source {
-                            Some(from) => self.from_module(path, &from.value, &local, hops),
+                            Some(from) => self.module_export(path, &from.value, &local, hops),
                             None => match root(&local) {
                                 Some(id) => self.follow_symbol(&unit, id).map(Some),
                                 None => Ok(None),
@@ -531,7 +532,7 @@ impl<'a> Engine<'a, '_, '_> {
                 }
                 Statement::ExportAllDeclaration(d) => match &d.exported {
                     Some(alias) if alias.name() == name => {
-                        return self.from_module(path, &d.source.value, "*", hops)
+                        return self.module_export(path, &d.source.value, "*", hops)
                     }
                     None if name != "default" => stars.push(d.source.value.to_string()),
                     _ => {}
@@ -567,7 +568,7 @@ impl<'a> Engine<'a, '_, '_> {
         }
         let mut found = None;
         for source in stars {
-            if let Some(next) = self.from_module(path, &source, name, hops)? {
+            if let Some(next) = self.module_export(path, &source, name, hops)? {
                 if matches!(next, Found::External(..)) {
                     continue;
                 }
@@ -580,7 +581,7 @@ impl<'a> Engine<'a, '_, '_> {
         Ok(found)
     }
 
-    fn follow_symbol(&mut self, unit: &Rc<Unit<'a>>, id: SymbolId) -> Result<Found<'a>> {
+    pub(super) fn follow_symbol(&mut self, unit: &Rc<Unit<'a>>, id: SymbolId) -> Result<Found<'a>> {
         Ok(match self.imported(unit, id)? {
             Some(found) => found,
             None => Found::Symbol(unit.clone(), id),
@@ -730,7 +731,7 @@ impl<'a> Engine<'a, '_, '_> {
         }
     }
 
-    fn settle<T>(&mut self, value: Option<Result<T>>) -> Option<T> {
+    pub(super) fn settle<T>(&mut self, value: Option<Result<T>>) -> Option<T> {
         match value? {
             Ok(value) => Some(value),
             Err(e) => {
@@ -777,12 +778,9 @@ impl<'a> Engine<'a, '_, '_> {
                     });
                     return closure_of(def, Some(object.clone()));
                 }
-                let kind = p
-                    .type_annotation
-                    .as_ref()
-                    .map_or(Kind::Unknown, |t| {
-                        self.type_kind(&owner.unit, &t.type_annotation)
-                    });
+                let kind = p.type_annotation.as_ref().map_or(Kind::Unknown, |t| {
+                    self.type_kind(&owner.unit, &t.type_annotation)
+                });
                 let mut out = part;
                 let value = match (&kind, &p.value) {
                     (Kind::Unknown | Kind::Interface(..), Some(init)) => {
@@ -832,221 +830,6 @@ impl<'a> Engine<'a, '_, '_> {
                 part
             }
         }
-    }
-
-    fn interface_member(&mut self, unit: &Rc<Unit<'a>>, ty: &str, name: &str) -> Option<Kind<'a>> {
-        let id = unit.sem.scoping().get_root_binding(ty)?;
-        let AstKind::TSInterfaceDeclaration(decl) = unit.declaration(id).1 else {
-            return None;
-        };
-        for s in &decl.body.body {
-            if let TSSignature::TSPropertySignature(p) = s {
-                if unit.key(&p.key) == name && !p.optional {
-                    return Some(
-                        self.type_kind(unit, &p.type_annotation.as_ref()?.type_annotation),
-                    );
-                }
-            }
-        }
-        None
-    }
-
-    /// Functions that a computed key can select.
-    pub(super) fn choices(&mut self, object: &Arg<'a>, shape: &Rc<Shape<'a>>) -> Arg<'a> {
-        let mut found: Vec<_> = shape
-            .props
-            .borrow()
-            .iter()
-            .filter_map(|(k, a)| match &a.val {
-                Val::Func(c) => Some((k.clone(), c.clone())),
-                _ => None,
-            })
-            .collect();
-        found.sort_by_key(|(_, c)| (c.def.unit.path.clone(), c.def.at));
-        let mut out = object.part("[]");
-        if !found.is_empty() {
-            out.exact = false;
-            out.val = Val::Any(Rc::new(Choice {
-                functions: found.into_iter().map(|(_, c)| c).collect(),
-                globals: vec![],
-                open: shape.open.get(),
-            }));
-        }
-        out
-    }
-
-    pub(super) fn type_kind(&mut self, unit: &Rc<Unit<'a>>, ty: &'a TSType<'a>) -> Kind<'a> {
-        self.typed(unit, ty, 0)
-    }
-
-    fn typed(&mut self, unit: &Rc<Unit<'a>>, ty: &'a TSType<'a>, depth: usize) -> Kind<'a> {
-        if depth > 5 {
-            return Kind::Unknown;
-        }
-        match ty {
-            TSType::TSArrayType(_) | TSType::TSTupleType(_) => Kind::Array,
-            TSType::TSStringKeyword(_)
-            | TSType::TSNumberKeyword(_)
-            | TSType::TSBooleanKeyword(_)
-            | TSType::TSBigIntKeyword(_)
-            | TSType::TSSymbolKeyword(_)
-            | TSType::TSLiteralType(_)
-            | TSType::TSTemplateLiteralType(_) => Kind::Builtin,
-            TSType::TSTypeOperatorType(t) => self.typed(unit, &t.type_annotation, depth + 1),
-            TSType::TSParenthesizedType(t) => self.typed(unit, &t.type_annotation, depth + 1),
-            TSType::TSUnionType(u) => {
-                let mut kinds = u
-                    .types
-                    .iter()
-                    .filter(|t| {
-                        !matches!(t, TSType::TSUndefinedKeyword(_) | TSType::TSNullKeyword(_))
-                    })
-                    .map(|t| self.typed(unit, t, depth + 1))
-                    .collect::<Vec<_>>();
-                if kinds.len() == 1 || kinds.iter().all(|k| matches!(k, Kind::Builtin)) {
-                    kinds.pop().unwrap_or(Kind::Unknown)
-                } else {
-                    Kind::Unknown
-                }
-            }
-            TSType::TSIntersectionType(u) => u
-                .types
-                .iter()
-                .map(|t| self.typed(unit, t, depth + 1))
-                .find(|k| !matches!(k, Kind::Unknown))
-                .unwrap_or(Kind::Unknown),
-            TSType::TSTypeReference(r) => {
-                let inner = r.type_arguments.as_ref().and_then(|a| a.params.first());
-                let TSTypeName::IdentifierReference(id) = &r.type_name else {
-                    return Kind::Unknown;
-                };
-                let Some(symbol) = unit.symbol(id) else {
-                    return match id.name.as_str() {
-                        "Array" | "ReadonlyArray" => Kind::Array,
-                        "Map" | "WeakMap" | "ReadonlyMap" => Kind::Map,
-                        "Set" | "WeakSet" | "ReadonlySet" => Kind::Set,
-                        "Promise" | "PromiseLike" => {
-                            let kind =
-                                inner.map_or(Kind::Unknown, |t| self.typed(unit, t, depth + 1));
-                            Kind::Promise(Rc::new(match kind {
-                                Kind::Unknown => Arg::unknown(),
-                                kind => Arg {
-                                    exact: false,
-                                    ..Arg::object(kind, String::new(), Home::Local)
-                                },
-                            }))
-                        }
-                        "Readonly" | "NonNullable" | "Required" | "Partial" | "Awaited" => {
-                            inner.map_or(Kind::Unknown, |t| self.typed(unit, t, depth + 1))
-                        }
-                        "Date" | "RegExp" | "Error" | "URL" | "URLSearchParams" | "String"
-                        | "Number" | "Uint8Array" | "ArrayBuffer" => Kind::Builtin,
-                        _ => Kind::Unknown,
-                    };
-                };
-                let found = self.follow_symbol(unit, symbol);
-                match self.settle(Some(found)) {
-                    Some(Found::Symbol(unit, id)) => match unit.declaration(id).1 {
-                        AstKind::Class(c) => Kind::Instance(self.class_ref(&unit, c), true),
-                        AstKind::TSInterfaceDeclaration(d) => {
-                            Kind::Interface(unit.clone(), d.id.name.to_string())
-                        }
-                        AstKind::TSTypeAliasDeclaration(d) => {
-                            self.typed(&unit, &d.type_annotation, depth + 1)
-                        }
-                        AstKind::TSEnumDeclaration(_) => Kind::Builtin,
-                        _ => Kind::Unknown,
-                    },
-                    Some(Found::External(module, name)) => Kind::External(module, name),
-                    _ => Kind::Unknown,
-                }
-            }
-            _ => Kind::Unknown,
-        }
-    }
-
-    /// Methods of project classes that extend or implement the declared type.
-    pub(super) fn implementers(
-        &mut self,
-        unit: &Rc<Unit<'a>>,
-        ty: &str,
-        name: &str,
-    ) -> Result<(Vec<Rc<Def<'a>>>, bool)> {
-        let mut out: Vec<Rc<Def<'a>>> = vec![];
-        let mut pending = vec![(unit.path.clone(), ty.to_owned())];
-        let mut seen: HashSet<_> = pending.iter().cloned().collect();
-        let mut more = false;
-        while let Some((path, ty)) = pending.pop() {
-            if ty.is_empty() {
-                continue;
-            }
-            let rows = self.units.graph.rows("implementations", &ty, None, 33)?;
-            more |= rows.len() > 32;
-            for row in rows.iter().take(32) {
-                let Some(unit) = self.units.get(strv(row, "path"))? else {
-                    more = true;
-                    continue;
-                };
-                let at = unit
-                    .offset(
-                        row["line"].as_u64().unwrap_or(1) as usize,
-                        row["column"].as_u64().unwrap_or(1) as usize,
-                    )
-                    .unwrap_or(0);
-                let class = unit
-                    .sem
-                    .nodes()
-                    .iter()
-                    .filter_map(|n| match n.kind() {
-                        AstKind::Class(c)
-                            if c.span.start <= at && at < c.body.span.start =>
-                        {
-                            Some(c)
-                        }
-                        _ => None,
-                    })
-                    .last();
-                let Some(class) = class else { continue };
-                let mut parents = vec![];
-                if let Some(Expression::Identifier(id)) = &class.super_class {
-                    parents.push(id);
-                }
-                for item in &class.implements {
-                    if let TSTypeName::IdentifierReference(id) = &item.expression {
-                        parents.push(id);
-                    }
-                }
-                let mut matches = false;
-                for id in parents {
-                    let Some(symbol) = unit.symbol(id) else {
-                        continue;
-                    };
-                    if let Found::Symbol(u, id) = self.follow_symbol(&unit, symbol)? {
-                        matches |= u.path == path && u.sem.scoping().symbol_name(id) == ty;
-                    }
-                }
-                if !matches {
-                    continue;
-                }
-                let class = self.class_ref(&unit, class);
-                if seen.insert((unit.path.clone(), class.name.clone())) {
-                    pending.push((unit.path.clone(), class.name.clone()));
-                }
-                if let Some(Member::Method(def, MethodDefinitionKind::Method)) =
-                    own_member(&class, name, false, false)
-                {
-                    if def.call.body().is_some() {
-                        if out.len() < 6 {
-                            out.push(def);
-                        } else {
-                            more = true;
-                        }
-                    }
-                }
-            }
-        }
-        out.sort_by_key(|d| (d.unit.path.clone(), d.at));
-        Ok((out, more))
     }
 }
 

@@ -57,10 +57,7 @@ fn critical(unit: &Unit, def: &Def, steps: &[Step]) -> BTreeSet<usize> {
     let span = def.span;
     let mut out = BTreeSet::new();
     let (first, last) = extent(unit, span);
-    let head = def
-        .call
-        .body()
-        .map_or(first, |b| unit.line(b.span.start));
+    let head = def.call.body().map_or(first, |b| unit.line(b.span.start));
     out.extend(first..=head.min(first + 12));
     out.insert(last);
     for step in steps {
@@ -316,7 +313,14 @@ pub(super) fn choose<'a>(
         out.add(unit, lines, "target", &def.name, None, true);
     } else {
         let lines = critical(unit, def, &engine.steps);
-        out.add(unit, lines, "target", &def.name, Some(last - first + 1), true);
+        out.add(
+            unit,
+            lines,
+            "target",
+            &def.name,
+            Some(last - first + 1),
+            true,
+        );
     }
     imports(unit, out);
     types(unit, def.span, out);
@@ -484,7 +488,11 @@ pub(super) fn typings<'a>(
             _ => None,
         };
         let named = key.is_some_and(|k| {
-            unit.text[k.start as usize..k.end as usize].split(':').next().map(str::trim) == Some(name)
+            unit.text[k.start as usize..k.end as usize]
+                .split(':')
+                .next()
+                .map(str::trim)
+                == Some(name)
         });
         if named {
             out.declaration(&unit, n.kind().span(), "types", name);

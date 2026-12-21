@@ -15,7 +15,9 @@ pub fn render(v: &Value) -> String {
     if v["op"] == "compare" {
         return comparison(v);
     }
-    if v.get("coverage").is_some_and(|c| c.get("effects").is_some()) {
+    if v.get("coverage")
+        .is_some_and(|c| c.get("effects").is_some())
+    {
         return parsed(v);
     }
     plain(v)
@@ -33,7 +35,15 @@ fn heading(v: &Value, key: &str, title: &str) -> String {
     let s = &v[key];
     let shown = rows(v, key).len();
     if s["more"] == true || s["observed"].as_u64().is_some_and(|n| n > shown as u64) {
-        format!("{title} ({shown} of {}{} shown)", s["observed"], if s["more"] == true && s["observed"] == json!(shown) { "+" } else { "" })
+        format!(
+            "{title} ({shown} of {}{} shown)",
+            s["observed"],
+            if s["more"] == true && s["observed"] == json!(shown) {
+                "+"
+            } else {
+                ""
+            }
+        )
     } else {
         title.to_owned()
     }
@@ -170,7 +180,11 @@ fn source(v: &Value, out: &mut Vec<String>) {
             file["start"],
             file["end"],
             if whole { " whole file" } else { "" },
-            if parts.is_empty() { String::new() } else { format!(" {}", parts.join(", ")) }
+            if parts.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", parts.join(", "))
+            }
         ));
         // Line numbers alone show the gaps of an outline.
         let outline = v["declaration"] == "class";
@@ -272,7 +286,9 @@ fn uses(v: &Value, key: &str, out: &mut Vec<String>) {
     }
     let n = &section["same_name_unrelated"];
     if n.as_u64().is_some_and(|n| n > 0) {
-        out.push(format!("  {n} other uses of the name belong to other declarations"));
+        out.push(format!(
+            "  {n} other uses of the name belong to other declarations"
+        ));
     }
 }
 
@@ -332,18 +348,18 @@ fn inputs(v: &Value, out: &mut Vec<String>) {
             "unknown" => line.push_str(&format!(" may change · {}", strv(r, "reason"))),
             other => line.push_str(&format!(" {other}")),
         }
-        if r["declared"].is_object() {
-            if !shown(&r["declared"]) {
-                line.push_str(&format!(" · {}", at(&r["declared"])));
-                line.push_str(&format!(" `{}`", strv(r, "text")));
-            }
+        if r["declared"].is_object() && !shown(&r["declared"]) {
+            line.push_str(&format!(" · {}", at(&r["declared"])));
+            line.push_str(&format!(" `{}`", strv(r, "text")));
         }
         out.push(line);
     }
 }
 
 fn parsed(v: &Value) -> String {
-    let owner = v["owner"].as_str().map_or(String::new(), |o| format!("{o}."));
+    let owner = v["owner"]
+        .as_str()
+        .map_or(String::new(), |o| format!("{o}."));
     let mut out = vec![format!(
         "{owner}{} {} {}",
         strv(v, "name").escape_debug(),
@@ -378,10 +394,7 @@ fn parsed(v: &Value) -> String {
         if failures.len() > shown {
             text.push(format!("{} more", failures.len() - shown));
         }
-        out.push(format!(
-            "failure at step: {} already done",
-            text.join("; ")
-        ));
+        out.push(format!("failure at step: {} already done", text.join("; ")));
     }
     for r in v["state_across_await"].as_array().into_iter().flatten() {
         out.push(format!(
@@ -413,7 +426,9 @@ fn parsed(v: &Value) -> String {
         out.push(format!(
             "stable: {}{}",
             strv(s, "stable"),
-            s["reason"].as_str().map_or(String::new(), |r| format!(" · {r}"))
+            s["reason"]
+                .as_str()
+                .map_or(String::new(), |r| format!(" · {r}"))
         ));
     }
     for key in ["uses", "state", "reads", "writes"] {
@@ -548,8 +563,14 @@ fn parsed(v: &Value) -> String {
             }
         ));
     }
-    if v["possible_conflicts"].as_array().is_some_and(|a| !a.is_empty()) {
-        out.push(format!("possible contract conflicts {}", v["possible_conflicts"]));
+    if v["possible_conflicts"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty())
+    {
+        out.push(format!(
+            "possible contract conflicts {}",
+            v["possible_conflicts"]
+        ));
     }
     let unchecked: Vec<_> = v["coverage"]
         .as_object()
@@ -588,7 +609,11 @@ fn comparison(v: &Value) -> String {
     let mut out = vec![format!("{} {}", strv(v, "name"), strv(v, "status"))];
     let r = &v["rebinding"];
     if v["status"] != "compared" {
-        out.push(format!("rebinding {} · {}", strv(r, "status"), strv(r, "reason")));
+        out.push(format!(
+            "rebinding {} · {}",
+            strv(r, "status"),
+            strv(r, "reason")
+        ));
         for c in rows(v, "candidates") {
             out.push(format!("  {}", position(c)));
         }
@@ -606,7 +631,11 @@ fn comparison(v: &Value) -> String {
     }
     for (key, c) in changed.into_iter().flatten() {
         if key == "signature" {
-            out.push(format!("signature\n  - {}\n  + {}", strv(c, "before"), strv(c, "after")));
+            out.push(format!(
+                "signature\n  - {}\n  + {}",
+                strv(c, "before"),
+                strv(c, "after")
+            ));
             continue;
         }
         out.push(format!(
@@ -619,11 +648,12 @@ fn comparison(v: &Value) -> String {
             }
         }
     }
-    for (key, title) in [("changed_dependencies", "changed files behind the card")] {
-        let all = names(&v[key]);
-        if !all.is_empty() {
-            out.push(format!("{title}: {}", all.join(", ")));
-        }
+    let files = names(&v["changed_dependencies"]);
+    if !files.is_empty() {
+        out.push(format!(
+            "changed files behind the card: {}",
+            files.join(", ")
+        ));
     }
     let tests: Vec<_> = rows(v, "tests")
         .iter()

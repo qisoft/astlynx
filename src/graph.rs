@@ -573,10 +573,7 @@ impl Graph<'_> {
     }
 }
 /// Risks that the observed effect kinds suggest, compared with the contract.
-pub(crate) fn properties(
-    kinds: &BTreeSet<&str>,
-    contract: &Value,
-) -> (Value, Vec<&'static str>) {
+pub(crate) fn properties(kinds: &BTreeSet<&str>, contract: &Value) -> (Value, Vec<&'static str>) {
     let has = |names: &[&str]| names.iter().any(|n| kinds.contains(n));
     let writes = kinds.iter().any(|k| k.starts_with("mutation."));
     let outside = &[
@@ -604,8 +601,15 @@ pub(crate) fn properties(
         ),
         (
             "determinism",
-            has(&["time", "random", "network", "fs.read", "db.read", "storage.read"])
-                .then_some("depends on external state"),
+            has(&[
+                "time",
+                "random",
+                "network",
+                "fs.read",
+                "db.read",
+                "storage.read",
+            ])
+            .then_some("depends on external state"),
         ),
         (
             "idempotence",
@@ -623,9 +627,8 @@ pub(crate) fn properties(
         ),
     ] {
         let claim = &contract[property];
-        let conflict = !matches!(property, "transactions" | "invariants")
-            && claim == true
-            && reason.is_some();
+        let conflict =
+            !matches!(property, "transactions" | "invariants") && claim == true && reason.is_some();
         if conflict {
             conflicts.push(property)
         }

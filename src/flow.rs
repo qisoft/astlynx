@@ -17,10 +17,15 @@ use std::{
 mod builtin;
 mod calls;
 pub(crate) mod card;
+mod enter;
+mod expr;
+mod library;
+mod names;
 mod resolve;
 mod source;
 pub(crate) mod state;
 mod summary;
+mod types;
 mod unit;
 mod walk;
 pub(crate) use summary::label;
@@ -621,7 +626,11 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
 
     pub fn run(&mut self, def: &Rc<Def<'a>>) -> Result<()> {
         let this = def.class.as_ref().map(|c| {
-            Arg::object(Kind::Instance(c.clone(), true), "this".into(), Home::Receiver)
+            Arg::object(
+                Kind::Instance(c.clone(), true),
+                "this".into(),
+                Home::Receiver,
+            )
         });
         let frame = self.enter(def, None, this);
         self.stack.push((def.unit.path.clone(), def.at));
@@ -674,7 +683,11 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
 
     fn link(&self, unit: &Unit<'a>, span: Span) -> Link {
         let (line, column) = unit.pos(span.start);
-        let via: String = unit.slice(span).split_whitespace().collect::<Vec<_>>().join(" ");
+        let via: String = unit
+            .slice(span)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         Link {
             path: unit.path.clone(),
             line,

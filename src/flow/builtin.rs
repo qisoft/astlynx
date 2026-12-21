@@ -1,29 +1,120 @@
 //! What built-ins and well-known packages do. Data only, no resolution.
 
 pub(super) const ITERATORS: &[&str] = &[
-    "map", "forEach", "filter", "some", "every", "find", "findIndex", "findLast", "findLastIndex",
-    "flatMap", "reduce", "reduceRight",
+    "map",
+    "forEach",
+    "filter",
+    "some",
+    "every",
+    "find",
+    "findIndex",
+    "findLast",
+    "findLastIndex",
+    "flatMap",
+    "reduce",
+    "reduceRight",
 ];
 pub(super) const ARRAY_WRITES: &[&str] = &[
-    "push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin",
+    "push",
+    "pop",
+    "shift",
+    "unshift",
+    "splice",
+    "sort",
+    "reverse",
+    "fill",
+    "copyWithin",
 ];
 const ITEMS: &[&str] = &["at", "find", "findLast", "pop", "shift", "get", "next"];
 const ARRAYS: &[&str] = &[
-    "map", "filter", "slice", "concat", "flat", "flatMap", "split", "toSorted", "toReversed",
-    "toSpliced", "with", "splice", "matchAll", "entries", "keys", "values",
+    "map",
+    "filter",
+    "slice",
+    "concat",
+    "flat",
+    "flatMap",
+    "split",
+    "toSorted",
+    "toReversed",
+    "toSpliced",
+    "with",
+    "splice",
+    "matchAll",
+    "entries",
+    "keys",
+    "values",
 ];
 /// Names that only strings, arrays, numbers and dates commonly have. Assumed
 /// harmless on a receiver of unknown type and counted.
 const COMMON: &[&str] = &[
-    "at", "charAt", "charCodeAt", "codePointAt", "concat", "endsWith", "entries", "every",
-    "filter", "find", "findIndex", "findLast", "findLastIndex", "flat", "flatMap", "forEach",
-    "getDate", "getDay", "getFullYear", "getHours", "getMilliseconds", "getMinutes", "getMonth",
-    "getSeconds", "getTime", "getTimezoneOffset", "hasOwnProperty", "includes", "indexOf", "join",
-    "keys", "lastIndexOf", "localeCompare", "map", "match", "matchAll", "normalize", "padEnd",
-    "padStart", "reduce", "reduceRight", "repeat", "replace", "replaceAll", "search", "slice",
-    "some", "split", "startsWith", "substring", "substr", "test", "toExponential", "toFixed",
-    "toISOString", "toJSON", "toLocaleString", "toLowerCase", "toPrecision", "toReversed",
-    "toSorted", "toString", "toUpperCase", "trim", "trimEnd", "trimStart", "valueOf", "values",
+    "at",
+    "charAt",
+    "charCodeAt",
+    "codePointAt",
+    "concat",
+    "endsWith",
+    "entries",
+    "every",
+    "filter",
+    "find",
+    "findIndex",
+    "findLast",
+    "findLastIndex",
+    "flat",
+    "flatMap",
+    "forEach",
+    "getDate",
+    "getDay",
+    "getFullYear",
+    "getHours",
+    "getMilliseconds",
+    "getMinutes",
+    "getMonth",
+    "getSeconds",
+    "getTime",
+    "getTimezoneOffset",
+    "hasOwnProperty",
+    "includes",
+    "indexOf",
+    "join",
+    "keys",
+    "lastIndexOf",
+    "localeCompare",
+    "map",
+    "match",
+    "matchAll",
+    "normalize",
+    "padEnd",
+    "padStart",
+    "reduce",
+    "reduceRight",
+    "repeat",
+    "replace",
+    "replaceAll",
+    "search",
+    "slice",
+    "some",
+    "split",
+    "startsWith",
+    "substring",
+    "substr",
+    "test",
+    "toExponential",
+    "toFixed",
+    "toISOString",
+    "toJSON",
+    "toLocaleString",
+    "toLowerCase",
+    "toPrecision",
+    "toReversed",
+    "toSorted",
+    "toString",
+    "toUpperCase",
+    "trim",
+    "trimEnd",
+    "trimStart",
+    "valueOf",
+    "values",
 ];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -102,17 +193,17 @@ pub(super) fn global(path: &str, args: usize) -> Option<&'static str> {
             "Math" | "JSON" | "Object" | "Number" | "String" | "Array" | "Reflect" | "Promise"
             | "Boolean" | "Symbol" | "BigInt" | "Date" | "Intl" | "Buffer" | "URL" | "Error"
             | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" | "EvalError"
-            | "AggregateError" | "URIError" | "DOMException" | "RegExp" | "Map" | "Set" | "WeakMap" | "WeakSet"
-            | "WeakRef" | "Proxy" | "URLSearchParams" | "Headers" | "Request" | "Response"
-            | "FormData" | "Blob" | "File" | "AbortController" | "AbortSignal" | "TextEncoder"
-            | "TextDecoder" | "Event" | "CustomEvent" | "EventTarget" | "ReadableStream"
-            | "WritableStream" | "TransformStream" | "ArrayBuffer" | "SharedArrayBuffer"
-            | "DataView" | "Uint8Array" | "Uint8ClampedArray" | "Int8Array" | "Uint16Array"
-            | "Int16Array" | "Uint32Array" | "Int32Array" | "Float32Array" | "Float64Array"
-            | "BigInt64Array" | "BigUint64Array" | "Atomics" | "parseInt" | "parseFloat" | "isNaN"
-            | "isFinite" | "encodeURIComponent" | "decodeURIComponent" | "encodeURI" | "decodeURI"
-            | "escape" | "unescape" | "structuredClone" | "atob" | "btoa" | "crypto"
-            | "performance",
+            | "AggregateError" | "URIError" | "DOMException" | "RegExp" | "Map" | "Set" | "WeakMap"
+            | "WeakSet" | "WeakRef" | "Proxy" | "URLSearchParams" | "Headers" | "Request"
+            | "Response" | "FormData" | "Blob" | "File" | "AbortController" | "AbortSignal"
+            | "TextEncoder" | "TextDecoder" | "Event" | "CustomEvent" | "EventTarget"
+            | "ReadableStream" | "WritableStream" | "TransformStream" | "ArrayBuffer"
+            | "SharedArrayBuffer" | "DataView" | "Uint8Array" | "Uint8ClampedArray" | "Int8Array"
+            | "Uint16Array" | "Int16Array" | "Uint32Array" | "Int32Array" | "Float32Array"
+            | "Float64Array" | "BigInt64Array" | "BigUint64Array" | "Atomics" | "parseInt"
+            | "parseFloat" | "isNaN" | "isFinite" | "encodeURIComponent" | "decodeURIComponent"
+            | "encodeURI" | "decodeURI" | "escape" | "unescape" | "structuredClone" | "atob"
+            | "btoa" | "crypto" | "performance",
             _,
         ) => "",
         ("process", "cwd" | "memoryUsage" | "cpuUsage") => "",
@@ -123,8 +214,12 @@ pub(super) fn global(path: &str, args: usize) -> Option<&'static str> {
 /// Functions that run a callback later.
 pub(super) fn scheduler(path: &str) -> Option<bool> {
     Some(match path {
-        "setTimeout" | "setImmediate" | "queueMicrotask" | "requestAnimationFrame"
-        | "requestIdleCallback" | "process.nextTick" => false,
+        "setTimeout"
+        | "setImmediate"
+        | "queueMicrotask"
+        | "requestAnimationFrame"
+        | "requestIdleCallback"
+        | "process.nextTick" => false,
         "setInterval" => true,
         _ => return None,
     })
@@ -153,14 +248,45 @@ pub(super) fn package(module: &str, path: &str, sql: Option<&str>) -> Option<&'s
     Some(match module {
         "fs" | "fs-extra" | "graceful-fs" => {
             if has(&[
-                "read", "readdir", "stat", "lstat", "fstat", "exists", "access", "opendir",
-                "realpath", "createRead", "glob", "pathExists", "watch",
+                "read",
+                "readdir",
+                "stat",
+                "lstat",
+                "fstat",
+                "exists",
+                "access",
+                "opendir",
+                "realpath",
+                "createRead",
+                "glob",
+                "pathExists",
+                "watch",
             ]) {
                 "fs.read"
             } else if has(&[
-                "write", "append", "mkdir", "mkdtemp", "rm", "rmdir", "unlink", "rename", "copy",
-                "cp", "chmod", "chown", "truncate", "symlink", "link", "utimes", "createWrite",
-                "output", "ensure", "remove", "move", "empty", "open",
+                "write",
+                "append",
+                "mkdir",
+                "mkdtemp",
+                "rm",
+                "rmdir",
+                "unlink",
+                "rename",
+                "copy",
+                "cp",
+                "chmod",
+                "chown",
+                "truncate",
+                "symlink",
+                "link",
+                "utimes",
+                "createWrite",
+                "output",
+                "ensure",
+                "remove",
+                "move",
+                "empty",
+                "open",
             ]) {
                 "fs.write"
             } else {
@@ -222,26 +348,49 @@ pub(super) fn package(module: &str, path: &str, sql: Option<&str>) -> Option<&'s
             | "zadd" | "eval" => "db.write",
             _ => return None,
         },
-        "@prisma/client" | "mongodb" | "mongoose" | "typeorm" | "sequelize" | "knex" => match last {
-            "$transaction" | "transaction" | "withTransaction" | "startTransaction" => {
-                "transaction"
+        "@prisma/client" | "mongodb" | "mongoose" | "typeorm" | "sequelize" | "knex" => {
+            match last {
+                "$transaction" | "transaction" | "withTransaction" | "startTransaction" => {
+                    "transaction"
+                }
+                "$queryRaw" => "db.read",
+                "$executeRaw" => "db.write",
+                "count" => "db.read",
+                _ if has(&[
+                    "insert",
+                    "create",
+                    "update",
+                    "upsert",
+                    "delete",
+                    "destroy",
+                    "remove",
+                    "save",
+                    "replace",
+                    "bulkWrite",
+                    "findOneAndUpdate",
+                    "findOneAndDelete",
+                    "findOneAndReplace",
+                    "findByIdAndUpdate",
+                    "findByIdAndDelete",
+                    "increment",
+                ]) =>
+                {
+                    "db.write"
+                }
+                _ if has(&[
+                    "find",
+                    "aggregate",
+                    "countDocuments",
+                    "groupBy",
+                    "distinct",
+                    "exists",
+                ]) =>
+                {
+                    "db.read"
+                }
+                _ => return None,
             }
-            "$queryRaw" => "db.read",
-            "$executeRaw" => "db.write",
-            "count" => "db.read",
-            _ if has(&[
-                "insert", "create", "update", "upsert", "delete", "destroy", "remove", "save",
-                "replace", "bulkWrite", "findOneAndUpdate", "findOneAndDelete",
-                "findOneAndReplace", "findByIdAndUpdate", "findByIdAndDelete", "increment",
-            ]) =>
-            {
-                "db.write"
-            }
-            _ if has(&["find", "aggregate", "countDocuments", "groupBy", "distinct", "exists"]) => {
-                "db.read"
-            }
-            _ => return None,
-        },
+        }
         _ => return None,
     })
 }

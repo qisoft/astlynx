@@ -235,7 +235,10 @@ impl<'a> Engine<'a, '_, '_> {
             return Ok(uses);
         }
         let name = unit.sem.scoping().symbol_name(id).to_owned();
-        let rows = self.units.graph.rows("references", &name, None, WINDOW + 1)?;
+        let rows = self
+            .units
+            .graph
+            .rows("references", &name, None, WINDOW + 1)?;
         uses.more |= rows.len() > WINDOW;
         let mut done = HashSet::new();
         for row in rows.iter().take(WINDOW) {
@@ -250,9 +253,7 @@ impl<'a> Engine<'a, '_, '_> {
             let Some((at, node)) = position(&other, row) else {
                 continue;
             };
-            let target = |found: Option<Found<'a>>| {
-                matches!(found, Some(Found::Symbol(u, i)) if u.path == unit.path && i == id)
-            };
+            let target = |found: Option<Found<'a>>| matches!(found, Some(Found::Symbol(u, i)) if u.path == unit.path && i == id);
             match other.sem.nodes().kind(node) {
                 AstKind::ImportSpecifier(s) => {
                     let Some(local) = s.local.symbol_id.get() else {
@@ -317,10 +318,10 @@ impl<'a> Engine<'a, '_, '_> {
     /// Uses of a class member. The receiver decides whether a spelling counts.
     pub fn member_uses(&mut self, class: &Rc<ClassRef<'a>>, name: &str) -> Result<Uses> {
         let mut uses = Uses::default();
-        if name.starts_with('#') {
+        if let Some(private) = name.strip_prefix('#') {
             for node in class.unit.sem.nodes().iter() {
                 if let AstKind::PrivateFieldExpression(p) = node.kind() {
-                    if class.class.span.contains_inclusive(p.span) && p.field.name == name[1..] {
+                    if class.class.span.contains_inclusive(p.span) && p.field.name == private {
                         uses.rows
                             .push(self.use_at(&class.unit, node.id(), p.field.span.start));
                     }
@@ -328,11 +329,14 @@ impl<'a> Engine<'a, '_, '_> {
             }
             return Ok(uses);
         }
-        let mut rows = self
+        let mut rows =
+            self.units
+                .graph
+                .rows("references", name, Some((&class.unit.path, "")), WINDOW + 1)?;
+        let others = self
             .units
             .graph
-            .rows("references", name, Some((&class.unit.path, "")), WINDOW + 1)?;
-        let others = self.units.graph.rows("references", name, None, WINDOW + 1)?;
+            .rows("references", name, None, WINDOW + 1)?;
         uses.more = others.len() > WINDOW;
         rows.extend(others.into_iter().filter(|r| r["path"] != class.unit.path));
         rows.truncate(WINDOW);
@@ -437,10 +441,9 @@ impl<'a> Engine<'a, '_, '_> {
         let AstKind::VariableDeclarator(v) = parent else {
             return Ok(None);
         };
-        let Some(id) = v
-            .id
-            .get_binding_identifier()
-            .and_then(|id| id.symbol_id.get())
+        let Some(id) =
+            v.id.get_binding_identifier()
+                .and_then(|id| id.symbol_id.get())
         else {
             return Ok(None);
         };
@@ -486,12 +489,10 @@ impl<'a> Engine<'a, '_, '_> {
     pub fn item_uses(&mut self, item: &Item<'a>) -> Result<Uses> {
         match item {
             Item::Symbol(unit, id) => self.symbol_uses(unit, *id),
-            Item::Class(c) => {
-                match c.class.id.as_ref().and_then(|id| id.symbol_id.get()) {
-                    Some(id) => self.symbol_uses(&c.unit.clone(), id),
-                    None => Ok(Uses::default()),
-                }
-            }
+            Item::Class(c) => match c.class.id.as_ref().and_then(|id| id.symbol_id.get()) {
+                Some(id) => self.symbol_uses(&c.unit.clone(), id),
+                None => Ok(Uses::default()),
+            },
             Item::Field(class, name) => self.member_uses(class, name),
             Item::Callable(def) => {
                 if let Some(class) = &def.class {
@@ -570,7 +571,9 @@ impl<'a> Engine<'a, '_, '_> {
             .rows
             .iter()
             .chain(&uses.unresolved)
-            .filter(|u| escapes(u.access) || uses.unresolved.iter().any(|x| x.at() == u.at()) && u.writes())
+            .filter(|u| {
+                escapes(u.access) || uses.unresolved.iter().any(|x| x.at() == u.at()) && u.writes()
+            })
             .collect();
         if !writers.is_empty() {
             out["stable"] = json!("no");

@@ -5,7 +5,12 @@ use std::collections::BTreeMap;
 
 /// Effects that stay after a failure.
 const DURABLE: &[&str] = &[
-    "db.write", "network", "event", "fs.write", "storage.write", "process",
+    "db.write",
+    "network",
+    "event",
+    "fs.write",
+    "storage.write",
+    "process",
 ];
 
 pub(crate) fn durable(step: &Step) -> bool {
@@ -14,7 +19,8 @@ pub(crate) fn durable(step: &Step) -> bool {
 
 /// Local writes and bookkeeping do not reach the caller.
 pub(crate) fn visible(step: &Step) -> bool {
-    !step.quiet() && !(step.local() && step.kind.starts_with("mutation."))
+    let own = step.local() && step.kind.starts_with("mutation.");
+    !step.quiet() && !own
 }
 
 /// A mutation of something that outlives the call.
@@ -93,7 +99,10 @@ pub(crate) fn kinds(steps: &[Step]) -> Vec<Value> {
                 .or_else(|| rows.iter().find(|s| s.timing.is_none()))
                 .unwrap_or(&rows[0]);
             let many = rows.iter().any(|s| s.many);
-            let open = rows.iter().map(|s| (*s, s.guards.iter().collect())).collect();
+            let open = rows
+                .iter()
+                .map(|s| (*s, s.guards.iter().collect()))
+                .collect();
             let (low, high) = count(open, 0);
             let sure = rows.iter().filter(|s| s.sure).count();
             let mut out = json!({
@@ -124,12 +133,7 @@ pub(crate) fn kinds(steps: &[Step]) -> Vec<Value> {
 
 /// Functions between the inspected one and the site.
 pub(crate) fn via(step: &Step) -> Vec<String> {
-    let mut out: Vec<String> = step
-        .chain
-        .iter()
-        .skip(1)
-        .map(|l| l.owner.clone())
-        .collect();
+    let mut out: Vec<String> = step.chain.iter().skip(1).map(|l| l.owner.clone()).collect();
     out.retain(|n| !n.is_empty());
     out
 }
@@ -179,15 +183,20 @@ pub(crate) fn sequence(steps: &[Step]) -> Sequence {
             continue;
         }
         // An increment reads and writes at once.
-        let atomic = matches!(step.kind.as_str(), "mutation.increment" | "mutation.compound");
+        let atomic = matches!(
+            step.kind.as_str(),
+            "mutation.increment" | "mutation.compound"
+        );
         if shared(step) && !atomic && step.timing.is_none() && awaits.len() < 16 {
-            let latest = resource.and_then(|id| reads.get(&root(id))).and_then(|all| {
-                // The write itself starts by reading its receiver.
-                all.iter().rev().find(|(r, _)| {
-                    let (a, b) = (r.site(), step.site());
-                    (&a.path, a.line, a.column) != (&b.path, b.line, b.column)
-                })
-            });
+            let latest = resource
+                .and_then(|id| reads.get(&root(id)))
+                .and_then(|all| {
+                    // The write itself starts by reading its receiver.
+                    all.iter().rev().find(|(r, _)| {
+                        let (a, b) = (r.site(), step.site());
+                        (&a.path, a.line, a.column) != (&b.path, b.line, b.column)
+                    })
+                });
             if let Some((read, Some(wait))) = latest {
                 awaits.push(json!({"resource":resource,"read":read.site().json(),
                     "await":wait.site().json(),"write":step.site().json()}));
@@ -230,7 +239,11 @@ pub(super) fn nested(id: &str) -> bool {
 /// `this.items[].x` and `this.items` share storage.
 fn root(id: &str) -> String {
     let start = id.rfind("::").map_or(0, |i| i + 2);
-    let skip = if id[start..].starts_with("this.") { 5 } else { 0 };
+    let skip = if id[start..].starts_with("this.") {
+        5
+    } else {
+        0
+    };
     let from = start + skip;
     let end = id[from..].find(['.', '[']).map_or(id.len(), |i| from + i);
     id[..end].to_owned()
@@ -373,10 +386,7 @@ pub(crate) fn protection(steps: &[Step]) -> Value {
             }));
         }
     }
-    let boundaries: BTreeSet<_> = steps
-        .iter()
-        .filter_map(|s| s.transaction.clone())
-        .collect();
+    let boundaries: BTreeSet<_> = steps.iter().filter_map(|s| s.transaction.clone()).collect();
     json!({
         "status":"unknown",
         "idempotency_keys":keys,

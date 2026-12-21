@@ -182,7 +182,12 @@ impl<'a> Unit<'a> {
                         | AstKind::SwitchStatement(_)
                         | AstKind::LabeledStatement(_)
                         | AstKind::TryStatement(_) => return false,
-                        AstKind::Function(f) => return f.scope_id.get() == Some(home) || f.body.as_ref().is_some_and(|b| b.span.contains_inclusive(scope.symbol_span(id))),
+                        AstKind::Function(f) => {
+                            return f.scope_id.get() == Some(home)
+                                || f.body.as_ref().is_some_and(|b| {
+                                    b.span.contains_inclusive(scope.symbol_span(id))
+                                })
+                        }
                         AstKind::ArrowFunctionExpression(f) => {
                             return f.span.contains_inclusive(scope.symbol_span(id))
                         }
@@ -295,9 +300,9 @@ impl<'a, 'g, 'db> Units<'a, 'g, 'db> {
             self.limited = true;
             return Ok(None);
         };
-        let unit = match blob.map(|b| {
-            context::read(Path::new(self.graph.root), path, &b, &mut self.bytes)
-        }) {
+        let unit = match blob
+            .map(|b| context::read(Path::new(self.graph.root), path, &b, &mut self.bytes))
+        {
             Some(Ok(text)) => {
                 self.used += 1;
                 let text = slot.1.get_or_init(|| text);

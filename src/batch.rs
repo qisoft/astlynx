@@ -63,9 +63,17 @@ fn read(graph: &graph::Graph, value: &Value) -> Result<Value> {
     if value["op"] == "inspect" {
         inspect::validate(value)?;
         ensure!(
-            ["root", "handle", "item", "compare", "save_result", "watch", "verify_lsp"]
-                .iter()
-                .all(|k| value.get(k).is_none()),
+            [
+                "root",
+                "handle",
+                "item",
+                "compare",
+                "save_result",
+                "watch",
+                "verify_lsp"
+            ]
+            .iter()
+            .all(|k| value.get(k).is_none()),
             "a batched inspect accepts name, owner, file, line, column, intent, select and limit"
         );
         let limit = value["limit"].as_u64().unwrap_or(12) as usize;

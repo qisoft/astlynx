@@ -1,10 +1,27 @@
 //! Assembles the sections of an inspect card from one walk.
-use super::{resolve::Item, source::{choose, extent, outline, surroundings, typings, Excerpt, WHOLE_BODY}, state::Uses, *};
+use super::{
+    resolve::Item,
+    source::{choose, extent, outline, surroundings, typings, Excerpt, WHOLE_BODY},
+    state::Uses,
+    *,
+};
 use crate::inspect::section;
 
 const TRACED: &[&str] = &[
-    "source", "inputs", "sequence", "effects", "mutations", "throws", "unknowns", "paths",
-    "properties", "purity", "determinism", "idempotence", "transactions", "invariants",
+    "source",
+    "inputs",
+    "sequence",
+    "effects",
+    "mutations",
+    "throws",
+    "unknowns",
+    "paths",
+    "properties",
+    "purity",
+    "determinism",
+    "idempotence",
+    "transactions",
+    "invariants",
 ];
 
 fn declaration_text(unit: &Unit, line: usize) -> String {
@@ -144,11 +161,17 @@ pub(crate) fn card(
             }
             let selected: Vec<_> = rows
                 .iter()
-                .chain(&uses.unresolved.iter().map(|u| {
-                    let mut row = u.json();
-                    row["resolved"] = json!(false);
-                    row
-                }).collect::<Vec<_>>())
+                .chain(
+                    &uses
+                        .unresolved
+                        .iter()
+                        .map(|u| {
+                            let mut row = u.json();
+                            row["resolved"] = json!(false);
+                            row
+                        })
+                        .collect::<Vec<_>>(),
+                )
                 .filter(|r| match key {
                     "reads" => !matches!(strv(r, "access"), "write" | "delete" | "mutate"),
                     // An unclassified method of the object can change it.
@@ -161,7 +184,11 @@ pub(crate) fn card(
             v[key]["basis"] = json!("resolved bindings");
             v[key]["same_name_unresolved"] = json!(uses.unresolved.len());
             v[key]["same_name_unrelated"] = json!(uses.unrelated);
-            let escaped = uses.rows.iter().filter(|u| state::escapes(u.access)).count();
+            let escaped = uses
+                .rows
+                .iter()
+                .filter(|u| state::escapes(u.access))
+                .count();
             if key != "uses" && escaped > 0 {
                 v[key]["escapes"] = json!(escaped);
             }
@@ -301,7 +328,11 @@ fn trace<'a>(
         let text = format!(
             "reads {} that {}",
             names.join(", "),
-            if changes { "changes between calls" } else { "may change between calls" }
+            if changes {
+                "changes between calls"
+            } else {
+                "may change between calls"
+            }
         );
         let p = &mut properties["determinism"];
         p["risk"] = json!(match p["risk"].as_str() {
@@ -386,9 +417,10 @@ fn trace<'a>(
         section(v, key, rows, engine.limited, limit);
     }
     // One call a language server could settle.
-    if let Some(step) = steps.iter().find(|s| {
-        s.callee.is_some() && s.timing.is_none() && s.reason != "parameter callback"
-    }) {
+    if let Some(step) = steps
+        .iter()
+        .find(|s| s.callee.is_some() && s.timing.is_none() && s.reason != "parameter callback")
+    {
         let (detail, name) = step.callee.as_ref().unwrap();
         let mut edge = step.site().json();
         edge["detail"] = json!(detail);

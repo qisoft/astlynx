@@ -1,0 +1,449 @@
+//! What platform objects and installed packages do.
+use super::{builtin::Method, calls::Call, enter::promise_of, walk::Use, *};
+
+impl<'a> Engine<'a, '_, '_> {
+    pub(super) fn builtin(
+        &mut self,
+        call: &Call<'a>,
+        method: Method,
+        kind: &str,
+        cx: &Cx,
+    ) -> Result<Arg<'a>> {
+        let recv = call.recv.clone().unwrap_or_else(Arg::unknown);
+        let item = recv.part("[]");
+        let iterates = builtin::ITERATORS.contains(&call.name.as_str());
+        let mut returned = None;
+        for a in &call.args {
+            let Val::Func(c) = &a.val else { continue };
+            if iterates
+                || matches!(
+                    call.name.as_str(),
+                    "sort" | "toSorted" | "replace" | "replaceAll"
+                )
+            {
+                let args = if call.name.starts_with("reduce") {
+                    vec![Arg::unknown(), item.clone()]
+                } else {
+                    vec![item.clone(), Arg::unknown(), recv.clone()]
+                };
+                returned = Some(self.callback(call, c, &args, &cx.repeated(false), None)?);
+            }
+        }
+        if matches!(method, Method::Array | Method::Collection) {
+            let link = call.link.clone();
+            let evidence = if matches!(recv.val, Val::Object(_)) {
+                "proven"
+            } else {
+                "inferred"
+            };
+            let conditional = cx.clone();
+            if let Some(step) = self.emit(
+                &conditional,
+                kind,
+                evidence,
+                "built-in writes its receiver",
+                link,
+            ) {
+                step.scope = Some(recv.home);
+                step.data.insert(
+                    "target".into(),
+                    json!(call
+                        .text
+                        .rsplit_once('.')
+                        .map_or(call.text.as_str(), |x| x.0)),
+                );
+                if !recv.id.is_empty() {
+                    step.data.insert("resource".into(), json!(recv.id));
+                }
+                if !recv.exact {
+                    step.data.insert("alias".into(), json!(true));
+                }
+            }
+            if let Val::Object(Kind::Literal(shape)) = &recv.val {
+                shape.open.set(true);
+            }
+            let keeps = matches!(
+                call.name.as_str(),
+                "set" | "add" | "push" | "unshift" | "splice" | "fill"
+            );
+            if keeps && recv.home != Home::Local {
+                for a in &call.args {
+                    self.release(a, "stored_callback", cx, 0)?;
+                }
+            }
+        }
+        let mut fresh = call.fresh();
+        if let Some(value) = &returned {
+            fresh.extend(value.fresh.iter().cloned());
+        }
+        let mut out = match builtin::result(&call.name) {
+            builtin::Shape::Item => item,
+            builtin::Shape::Array => {
+                let at = call.link.at();
+                Arg::object(
+                    Kind::Array,
+                    format!("{at}:{}::{}", call.link.column, call.name),
+                    Home::Local,
+                )
+            }
+            builtin::Shape::Plain => {
+                if matches!(
+                    call.name.as_str(),
+                    "sort" | "reverse" | "fill" | "set" | "add"
+                ) {
+                    recv
+                } else if call.name.starts_with("reduce") {
+                    returned.unwrap_or_else(Arg::unknown)
+                } else {
+                    call.plain()
+                }
+            }
+        };
+        out.fresh.extend(fresh);
+        Ok(out)
+    }
+
+    pub(super) fn promise(&mut self, call: &Call<'a>, cx: &Cx) -> Result<Arg<'a>> {
+        let settled = match call.recv.as_ref().map(|r| &r.val) {
+            Some(Val::Object(Kind::Promise(inner))) => (**inner).clone(),
+            _ => Arg::unknown(),
+        };
+        let mut result = settled.clone();
+        for (i, a) in call.args.iter().enumerate() {
+            let rejected = call.name == "catch" || i == 1;
+            let mut inner = if rejected {
+                cx.guarded("the promise rejects")
+            } else {
+                cx.clone()
+            };
+            if call.usage != Use::Awaited {
+                inner.sure = false;
+            }
+            match &a.val {
+                Val::Func(c) => {
+                    let input = if rejected {
+                        Arg::unknown()
+                    } else {
+                        settled.clone()
+                    };
+                    let before = self.path.clone();
+                    let value = self.callback(call, c, &[input], &inner, Some("promise"))?;
+                    self.path = before;
+                    if call.name == "then" && i == 0 {
+                        result = value;
+                    }
+                }
+                Val::Any(_) | Val::Unknown => {
+                    if !matches!(a.val, Val::Unknown) || a.home == Home::Argument {
+                        let link = call.link.clone();
+                        self.emit(&inner, "dispatch", "unknown", "promise callback", link);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(promise_of(result))
+    }
+
+    pub(super) fn global(
+        &mut self,
+        call: &Call<'a>,
+        path: &str,
+        cx: &Cx,
+    ) -> Result<Option<Arg<'a>>> {
+        let path = ["globalThis.", "window.", "self.", "global."]
+            .iter()
+            .find_map(|p| path.strip_prefix(p))
+            .unwrap_or(path);
+        if path == "require" {
+            if let Some(Val::Str(spec)) = call.arg(0).map(|a| &a.val) {
+                let importer = call.unit.path.clone();
+                return Ok(match self.module_export(&importer, spec, "*", 0)? {
+                    Some(found) => Some(self.found(found)?),
+                    None => None,
+                });
+            }
+        }
+        if let Some(many) = builtin::scheduler(path) {
+            self.effect(call, cx, "timer", "inferred", "schedules a callback");
+            for a in &call.args {
+                match &a.val {
+                    Val::Func(_) | Val::Any(_) => {
+                        self.release_as(a, "deferred", many, cx, 0)?;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(first) = call.arg(0) {
+                if first.home == Home::Argument && !matches!(first.val, Val::Func(_)) {
+                    let later = cx.deferred("deferred", many);
+                    self.effect(call, &later, "dispatch", "unknown", "parameter callback");
+                }
+            }
+            return Ok(Some(call.plain()));
+        }
+        if call.new {
+            let kind = match path {
+                "Map" | "WeakMap" => Some((Kind::Map, "map")),
+                "Set" | "WeakSet" => Some((Kind::Set, "set")),
+                "Array" => Some((Kind::Array, "array")),
+                "Promise" => {
+                    if let Some(Val::Func(c)) = call.arg(0).map(|a| &a.val) {
+                        let settle = Arg::object(Kind::Builtin, "resolve".into(), Home::Local);
+                        let before = self.path.clone();
+                        self.callback(call, c, &[settle.clone(), settle], cx, None)?;
+                        self.path = before;
+                    } else {
+                        self.escape(call, cx)?;
+                    }
+                    return Ok(Some(promise_of(Arg {
+                        home: Home::Unknown,
+                        ..Arg::unknown()
+                    })));
+                }
+                _ => None,
+            };
+            if let Some((kind, label)) = kind {
+                let (line, column) = (call.link.line, call.link.column);
+                let mut out = Arg::object(
+                    kind,
+                    format!("{}:{line}:{column}::{label}", call.unit.path),
+                    Home::Local,
+                );
+                out.fresh = call.fresh();
+                return Ok(Some(out));
+            }
+        }
+        let own = self
+            .effects(&call.unit)
+            .and_then(|e| e.models.get(path))
+            .cloned();
+        let kind = match builtin::global(path, call.args.len()) {
+            Some(kind) => kind.to_owned(),
+            None => match own {
+                Some(kind) => kind,
+                None => return Ok(None),
+            },
+        };
+        match kind.as_str() {
+            "" => {
+                let mut out = call.plain();
+                match path {
+                    "Object.keys" | "Object.values" | "Object.entries" | "Array.from"
+                    | "Array.of" => {
+                        let label = format!("{}:{}::{path}", call.link.at(), call.link.column);
+                        out = Arg {
+                            fresh: out.fresh,
+                            ..Arg::object(Kind::Array, label, Home::Local)
+                        };
+                        if let Some(Val::Func(c)) = call.arg(1).map(|a| &a.val) {
+                            self.callback(call, c, &[], &cx.repeated(false), None)?;
+                        }
+                    }
+                    "Object.freeze" | "Object.seal" => {
+                        if let Some(a) = call.arg(0) {
+                            out = a.clone();
+                        }
+                    }
+                    "String" | "Number" | "Boolean" => {
+                        if let Some(a) = call.arg(0) {
+                            out.val = match (&a.val, path) {
+                                (Val::Str(s), "String") => Val::Str(s.clone()),
+                                (Val::Num(n), "Number") => Val::Num(*n),
+                                (_, "Boolean") => {
+                                    a.truth().map_or(Val::Object(Kind::Builtin), Val::Bool)
+                                }
+                                _ => out.val,
+                            };
+                        }
+                    }
+                    _ if path.starts_with("Promise.") => {
+                        let inner = Arg {
+                            fresh: call.fresh(),
+                            ..Arg::unknown()
+                        };
+                        out = promise_of(inner);
+                    }
+                    "JSON.parse" | "structuredClone" => {
+                        out.val = Val::Unknown;
+                    }
+                    _ => {}
+                }
+                Ok(Some(out))
+            }
+            "assign" => {
+                let target = call.arg(0).cloned().unwrap_or_else(Arg::unknown);
+                if let Val::Object(Kind::Literal(shape)) = &target.val {
+                    shape.open.set(true);
+                }
+                let link = call.link.clone();
+                if let Some(step) = self.emit(
+                    cx,
+                    "mutation.assign",
+                    "proven",
+                    "writes its first argument",
+                    link,
+                ) {
+                    step.scope = Some(target.home);
+                    step.data.insert("target".into(), json!(target.id));
+                    if !target.id.is_empty() {
+                        step.data.insert("resource".into(), json!(target.id));
+                    }
+                }
+                Ok(Some(target))
+            }
+            "network" => {
+                self.effect(call, cx, "network", "inferred", "call spelling model");
+                self.escape(call, cx)?;
+                let mut reply = call.opaque();
+                reply.val = Val::Object(Kind::Builtin);
+                Ok(Some(promise_of(reply)))
+            }
+            "log" | "timer" | "process" => {
+                self.effect(call, cx, &kind, "inferred", "built-in");
+                Ok(Some(call.plain()))
+            }
+            kind => self
+                .effectful(call, kind, "call spelling model", cx)
+                .map(Some),
+        }
+    }
+
+    pub(super) fn external(
+        &mut self,
+        call: &Call<'a>,
+        module: &str,
+        path: &str,
+        cx: &Cx,
+    ) -> Result<Arg<'a>> {
+        let sql = match call.arg(0).map(|a| &a.val) {
+            Some(Val::Str(s)) => Some(s.as_str()),
+            _ => None,
+        };
+        let result = |call: &Call<'a>| Arg {
+            fresh: call.opaque().fresh,
+            ..Arg::object(
+                Kind::External(module.into(), format!("{path}()")),
+                format!("{module}:{path}()"),
+                Home::Unknown,
+            )
+        };
+        // Installed packs know more than the built-in table.
+        if let Some(kinds) = self.pack(call, module)? {
+            for kind in kinds {
+                self.effect(call, cx, &kind, "inferred", "installed library model");
+            }
+            self.escape(call, cx)?;
+            return Ok(result(call));
+        }
+        if let Some(kind) = builtin::package(module, path, sql) {
+            let mut out = result(call);
+            if kind.is_empty() {
+                out.fresh = call.fresh();
+            } else {
+                let value = self.effectful(call, kind, "import-aware package model", cx)?;
+                if matches!(kind, "random" | "transaction") {
+                    return Ok(value);
+                }
+            }
+            return Ok(out);
+        }
+        if call.new {
+            // Constructing a client is not a call to the service behind it.
+            self.effect(call, cx, "dispatch", "unknown", "external constructor");
+            self.escape(call, cx)?;
+            let mut out = result(call);
+            out.val = Val::Object(Kind::External(module.into(), path.into()));
+            return Ok(out);
+        }
+        if path.contains("()")
+            || path.matches('.').count() > 1
+            || call.recv.is_some() && path.contains('.')
+        {
+            return self
+                .unresolved(call, "method of an external object", cx)
+                .map(|_| result(call));
+        }
+        let key = (call.unit.path.clone(), module.to_owned(), path.to_owned());
+        let events = match self.library.get(&key) {
+            Some(events) => events.clone(),
+            None => {
+                let mut events = vec![];
+                // One traversal per export. Later calls reuse its evidence.
+                self.libraries
+                    .follow(&call.unit.path, module, path, vec![], &mut events);
+                self.limited |= self.libraries.truncated;
+                let events = Rc::new(events);
+                self.library.insert(key, events.clone());
+                events
+            }
+        };
+        for event in events.iter() {
+            let evidence = match strv(event, "evidence") {
+                "declared" => "declared",
+                "proven" => "proven",
+                "unknown" => "unknown",
+                _ => "inferred",
+            };
+            let mut link = call.link.clone();
+            let chain = event["chain"].as_array().map_or(&[][..], Vec::as_slice);
+            let mut inner = vec![];
+            for l in chain {
+                inner.push(Link {
+                    path: strv(l, "path").into(),
+                    line: l["line"].as_u64().unwrap_or(0) as usize,
+                    column: l["column"].as_u64().unwrap_or(0) as usize,
+                    via: compact(strv(l, "via"), 100),
+                    owner: strv(l, "from").into(),
+                    bindings: None,
+                    target: None,
+                });
+            }
+            link.target = Some(json!({"module":module,"name":path}));
+            if let Some(step) = self.emit(
+                &Cx {
+                    sure: false,
+                    ..cx.clone()
+                },
+                strv(event, "kind"),
+                evidence,
+                strv(event, "reason"),
+                link,
+            ) {
+                step.chain.extend(inner);
+                step.data.insert("module".into(), json!(module));
+            }
+        }
+        self.escape(call, cx)?;
+        Ok(result(call))
+    }
+
+    fn pack(&mut self, call: &Call<'a>, module: &str) -> Result<Option<Vec<String>>> {
+        let graph = self.units.graph;
+        let Some(registry) = languages::for_path(graph.modules, &call.unit.path)
+            .map(|l| &l.models)
+            .filter(|r| r.active())
+        else {
+            return Ok(None);
+        };
+        let _ = module;
+        let rows = graph.rows("library_model", "", Some((&call.unit.path, "")), 1024)?;
+        let site = json!({"path":call.unit.path,"line":call.link.line,"column":call.link.column,
+            "detail":call.text});
+        let mut events = vec![];
+        Ok(registry
+            .apply(&rows, &site, graph, &[], &mut events)?
+            .then(|| events.iter().map(|e| strv(e, "kind").to_owned()).collect()))
+    }
+}
+
+impl Method {
+    pub(super) fn from(name: &str) -> Self {
+        // Dates and typed arrays have setters. Everything else only reads.
+        if name.starts_with("set") {
+            Self::Collection
+        } else {
+            Self::Read
+        }
+    }
+}

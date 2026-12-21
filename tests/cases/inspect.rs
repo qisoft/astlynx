@@ -180,7 +180,10 @@ fn conditional_effects_factory_uncertainty_and_reachable_sites() {
         .any(|e| e["kind"] == "time"
             && e["direct"] == false
             && e["certain"] == true
-            && e["arguments"][0].as_str().unwrap().contains("now=undefined")));
+            && e["arguments"][0]
+                .as_str()
+                .unwrap()
+                .contains("now=undefined")));
     assert_eq!(
         card(&s, "expired", "effects")["effects"]["items"][0]["condition"],
         "now === undefined"

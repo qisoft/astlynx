@@ -52,7 +52,10 @@ fn both_call_paths_of_a_repeated_callee_survive_in_any_order() {
             "{v}"
         );
         let event = kind(&v, "event");
-        assert_eq!((&event["at_least"], &event["at_most"]), (&json!(1), &json!(2)));
+        assert_eq!(
+            (&event["at_least"], &event["at_most"]),
+            (&json!(1), &json!(2))
+        );
         // The plain effect query keeps both paths too.
         let s = Sandbox::new();
         s.write("a.ts", &source);
@@ -70,7 +73,10 @@ fn both_call_paths_of_a_repeated_callee_survive_in_any_order() {
         &["--intent", "retry"],
     );
     let event = kind(&v, "event");
-    assert_eq!((&event["at_least"], &event["at_most"]), (&json!(1), &json!(1)));
+    assert_eq!(
+        (&event["at_least"], &event["at_most"]),
+        (&json!(1), &json!(1))
+    );
 }
 
 #[test]
@@ -133,7 +139,10 @@ fn same_name_methods_are_separate_and_handles_keep_the_position() {
         let flags = [&flags[..], &["--save-result", "--select", "effects"]].concat();
         let v = inspect(&s, "save", &flags);
         assert_eq!(v["status"], "resolved", "{v}");
-        assert!(!kind(&v, effect).is_null() && kind(&v, other).is_null(), "{v}");
+        assert!(
+            !kind(&v, effect).is_null() && kind(&v, other).is_null(),
+            "{v}"
+        );
         let next = mcp(
             &s,
             json!({"op":"inspect","handle":v["handle"],"intent":"retry"}),
@@ -148,7 +157,10 @@ fn same_name_methods_are_separate_and_handles_keep_the_position() {
 #[test]
 fn a_handler_passed_as_a_value_is_a_use() {
     let s = Sandbox::new();
-    s.write("a.ts", "export function onPay(id: string){ db.insert(id) }\n");
+    s.write(
+        "a.ts",
+        "export function onPay(id: string){ db.insert(id) }\n",
+    );
     s.write(
         "b.ts",
         "import { onPay as handler } from './a'\nexport const routes = { pay: handler }\nexport const list = [handler]\n",
@@ -248,7 +260,10 @@ fn arguments_decide_which_callee_branch_runs() {
     assert_eq!(kind(&call("false"), "db.write")["at_least"], 1);
     let open = call("flag");
     let write = kind(&open, "db.write");
-    assert_eq!((&write["at_least"], &write["at_most"]), (&json!(0), &json!(1)));
+    assert_eq!(
+        (&write["at_least"], &write["at_most"]),
+        (&json!(0), &json!(1))
+    );
 
     let push = "function add(list: number[]){ list.push(1) }\n";
     let resources = |body: &str| -> Vec<String> {
@@ -300,7 +315,10 @@ fn failure_after_a_write_differs_from_failure_before_it() {
         "let n = 0\nexport async function run(){ const old = n; await fetch('/x'); n = old + 1 }",
         &["--intent", "parallelize"],
     );
-    assert!(!v["state_across_await"].as_array().unwrap().is_empty(), "{v}");
+    assert!(
+        !v["state_across_await"].as_array().unwrap().is_empty(),
+        "{v}"
+    );
 }
 
 #[test]
@@ -331,7 +349,10 @@ export function run(sink: Sink){ sink.put(1) }",
         &["--intent", "retry"],
     );
     let text = v["implementations"].to_string();
-    assert!(text.contains("\"line\":2") && text.contains("\"line\":3"), "{v}");
+    assert!(
+        text.contains("\"line\":2") && text.contains("\"line\":3"),
+        "{v}"
+    );
     assert_eq!(kind(&v, "fs.write")["at_least"], 0, "{v}");
     assert_eq!(v["incomplete"], true);
 }
@@ -371,7 +392,10 @@ while True:
         json!([{"language":"typescript","command":"python3","args":["-c",SERVER]}]).to_string(),
     )
     .unwrap();
-    s.write("impl.ts", "export const impl = {   put(){ db.insert(1) } }\n");
+    s.write(
+        "impl.ts",
+        "export const impl = {   put(){ db.insert(1) } }\n",
+    );
     s.write(
         "a.ts",
         "declare const box: any\nexport function run(){ box.put() }\n",
@@ -384,7 +408,11 @@ while True:
         json!({"op":"inspect","name":"run","intent":"retry","verify_lsp":true,"provider":"python3"}),
         false,
     );
-    assert_eq!(v["verification"]["definition"]["path"], "impl.ts", "{}", v["verification"]);
+    assert_eq!(
+        v["verification"]["definition"]["path"], "impl.ts",
+        "{}",
+        v["verification"]
+    );
     assert_eq!(kind(&v, "db.write")["at_least"], 1, "{v}");
     let v = mcp(
         &s,
@@ -398,7 +426,10 @@ while True:
 #[test]
 fn inspect_batches_are_bounded() {
     let s = Sandbox::new();
-    s.write("a.ts", "export function one(){ db.insert(1) }\nexport function two(){ return 2 }\n");
+    s.write(
+        "a.ts",
+        "export function one(){ db.insert(1) }\nexport function two(){ return 2 }\n",
+    );
     let queries: Vec<_> = ["one", "two"]
         .iter()
         .map(|n| json!({"op":"inspect","name":n}))
@@ -441,7 +472,9 @@ fn a_saved_card_is_compared_with_the_edited_source() {
     );
     let v = compare();
     assert_eq!(v["rebinding"]["moved"], true);
-    assert!(v["changed"]["effects"]["added"].to_string().contains("db.write"));
+    assert!(v["changed"]["effects"]["added"]
+        .to_string()
+        .contains("db.write"));
     assert!(v["tests"].to_string().contains("a.test.ts"), "{v}");
     // The old card must not serve as a target any more.
     mcp(&s, json!({"op":"inspect","handle":id}), true);

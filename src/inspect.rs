@@ -81,7 +81,11 @@ const PRESETS: &[(&str, &str, &str)] = &[
         "source,uses,impact,tests",
         "signature,callers,references,impact",
     ),
-    ("debug", "source,paths,properties", "signature,paths,properties"),
+    (
+        "debug",
+        "source,paths,properties",
+        "signature,paths,properties",
+    ),
     ("state", "source,state", "signature,state"),
 ];
 pub(crate) const MAX_BATCH: usize = 8;
@@ -125,7 +129,9 @@ fn selection(q: &Value, parsed: bool) -> Result<BTreeSet<&str>> {
             .iter()
             .find(|p| Some(p.0) == intent)
             .context("unknown inspect intent")?;
-        Ok(if parsed { preset.1 } else { preset.2 }.split(',').collect())
+        Ok(if parsed { preset.1 } else { preset.2 }
+            .split(',')
+            .collect())
     }
 }
 
@@ -673,7 +679,10 @@ impl graph::Graph<'_> {
                 .filter(|r| match key {
                     "reads" => matches!(strv(r, "access"), "read" | "read_write" | "unknown"),
                     "writes" => {
-                        matches!(strv(r, "access"), "write" | "read_write" | "delete" | "unknown")
+                        matches!(
+                            strv(r, "access"),
+                            "write" | "read_write" | "delete" | "unknown"
+                        )
                     }
                     _ => true,
                 })
@@ -692,9 +701,7 @@ fn access_kind(mut node: tree_sitter::Node) -> &'static str {
         match p.kind() {
             "member_expression" if is("property") => node = p,
             "assignment_expression" if is("left") => return "write",
-            "unary_expression"
-                if p.child(0).is_some_and(|op| op.kind() == "delete") =>
-            {
+            "unary_expression" if p.child(0).is_some_and(|op| op.kind() == "delete") => {
                 return "delete"
             }
             "augmented_assignment_expression" if is("left") => return "read_write",
@@ -710,4 +717,3 @@ fn access_kind(mut node: tree_sitter::Node) -> &'static str {
     }
     "unknown"
 }
-
