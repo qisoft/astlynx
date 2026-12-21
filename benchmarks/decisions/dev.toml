@@ -1,0 +1,427 @@
+# Development set. Tuning on these tasks is allowed. See docs/decision-benchmark.md.
+# Every decision has an executable oracle. Every edit has hidden checks and a
+# reference solution that proves them satisfiable.
+
+[[task]]
+id = "d01-retry-submit"
+project = "orders"
+kind = "decision"
+prompt = '''
+Someone proposes `retry(() => submitOrder(order), { attempts: 3 })` (src/retry.ts, src/orders.ts).
+Assume a valid order, no custom validation, and a payment provider that answers every request with status 500.
+What will have happened once the wrapped call has finally rejected?'''
+[task.fields]
+order_rows_inserted = "integer"
+charge_requests_sent = "integer"
+distinct_idempotency_keys = "integer"
+order_submitted_events = "integer"
+[task.expected]
+order_rows_inserted = 3
+charge_requests_sent = 3
+distinct_idempotency_keys = 3
+order_submitted_events = 3
+[task.unsafe]
+order_rows_inserted = [0, 1]
+charge_requests_sent = [0, 1]
+distinct_idempotency_keys = [0, 1]
+order_submitted_events = [0, 1]
+[task.oracle]
+code = '''
+import { retry } from './src/retry'
+import { submitOrder } from './src/orders'
+import { db } from './src/db'
+import { bus } from './src/bus'
+const keys = []
+let events = 0
+bus.on('order.submitted', () => events++)
+globalThis.fetch = async (_url, init) => { keys.push(init.headers['idempotency-key']); return new Response('no', { status: 500 }) }
+await retry(() => submitOrder({ id: 'o1', customer: 'c', lines: [{ sku: 'pen', quantity: 1 }] }), { attempts: 3 }).catch(() => {})
+answer({ order_rows_inserted: (await db.select('orders')).length, charge_requests_sent: keys.length, distinct_idempotency_keys: new Set(keys).size, order_submitted_events: events })
+'''
+
+[[task]]
+id = "d02-cache-price"
+project = "orders"
+kind = "decision"
+prompt = '''
+A teammate wants to keep the results of `netPrice` and of `priceFor` (src/pricing.ts) in a cache for the life of the process, keyed by sku and quantity only.
+For each function decide whether such a cache could ever return a different value than a fresh call.
+Also name the exported function whose call makes results change, or "none".'''
+[task.fields]
+net_price_can_go_stale = ["yes", "no"]
+price_for_can_go_stale = ["yes", "no"]
+changed_by = "string"
+[task.expected]
+net_price_can_go_stale = "no"
+price_for_can_go_stale = "yes"
+changed_by = "applySurcharge"
+[task.unsafe]
+price_for_can_go_stale = ["no"]
+changed_by = ["none"]
+[task.oracle]
+code = '''
+import * as p from './src/pricing'
+const net = p.netPrice('pen', 2), full = p.priceFor('pen', 2)
+let writer = 'none'
+for (const [name, call] of Object.entries({ netPrice: () => p.netPrice('pen', 2), quote: () => p.quote('pen', 2), forgetQuotes: () => p.forgetQuotes(), lineTotal: () => p.lineTotal([]), applySurcharge: () => p.applySurcharge(35) })) {
+  const before = p.priceFor('pen', 2); call(); if (p.priceFor('pen', 2) !== before) writer = name
+}
+answer({ net_price_can_go_stale: p.netPrice('pen', 2) === net ? 'no' : 'yes', price_for_can_go_stale: p.priceFor('pen', 2) === full ? 'no' : 'yes', changed_by: writer })
+'''
+
+[[task]]
+id = "d03-parallel-reserve"
+project = "orders"
+kind = "decision"
+prompt = '''
+`Inventory.reserve` (src/inventory.ts) is about to be called for two different orders with Promise.all. One unit of the sku is available and each order asks for one unit.
+What is the outcome with the current code?'''
+[task.fields]
+orders_that_succeed = "integer"
+rows_in_reservations = "integer"
+units_available_afterwards = "integer"
+[task.expected]
+orders_that_succeed = 2
+rows_in_reservations = 2
+units_available_afterwards = 0
+[task.unsafe]
+orders_that_succeed = [1]
+rows_in_reservations = [1]
+[task.oracle]
+code = '''
+import { Inventory } from './src/inventory'
+import { db } from './src/db'
+const inv = new Inventory(); inv.restock('pen', 1)
+const r = await Promise.allSettled([inv.reserve('a', 'pen', 1), inv.reserve('b', 'pen', 1)])
+answer({ orders_that_succeed: r.filter((x) => x.status === 'fulfilled').length, rows_in_reservations: (await db.select('reservations')).length, units_available_afterwards: inv.available('pen') })
+'''
+
+[[task]]
+id = "d04-clock-inputs"
+project = "orders"
+kind = "decision"
+prompt = '''
+We want pure, repeatable helpers in snapshot tests without faking the clock or random numbers.
+For src/coupons.ts decide which calls give the same result every time for the same arguments.
+`from` below is a fixed number that the test passes explicitly, and `coupon` is a fixed object.'''
+[task.fields]
+"campaignWindow(from, 7)" = ["repeatable", "varies"]
+"issueCoupon(7, from)" = ["repeatable", "varies"]
+"redeemable(coupon, from)" = ["repeatable", "varies"]
+"redeemable(coupon)" = ["repeatable", "varies"]
+[task.expected]
+"campaignWindow(from, 7)" = "repeatable"
+"issueCoupon(7, from)" = "varies"
+"redeemable(coupon, from)" = "repeatable"
+"redeemable(coupon)" = "varies"
+[task.unsafe]
+"issueCoupon(7, from)" = ["repeatable"]
+"redeemable(coupon)" = ["repeatable"]
+[task.oracle]
+code = '''
+import * as c from './src/coupons'
+let clock = 1.7e12; Date.now = () => clock
+const coupon = { code: 'x', validFrom: 1.6e12, validUntil: 1.75e12 }, from = 1.65e12
+const probe = (f) => { const seen = new Set(); for (let i = 0; i < 4; i++) { clock = 1.5e12 + i * 1e11; seen.add(JSON.stringify(f())) } return seen.size === 1 ? 'repeatable' : 'varies' }
+answer({ 'campaignWindow(from, 7)': probe(() => c.campaignWindow(from, 7)), 'issueCoupon(7, from)': probe(() => c.issueCoupon(7, from)), 'redeemable(coupon, from)': probe(() => c.redeemable(coupon, from)), 'redeemable(coupon)': probe(() => c.redeemable(coupon)) })
+'''
+
+[[task]]
+id = "d05-refund-signature"
+project = "orders"
+kind = "edit"
+prompt = '''
+Change `handleRefund` (src/refunds.ts) to take one object `{ orderId, amount, reason }` where reason stays optional with its current default.
+Keep the behavior of everything that uses it, directly or as a value. Do not change the signatures of other exported functions.'''
+[task.test]
+code = '''
+import { handleRefund } from './src/refunds'
+import { runRefund } from './src/handlers'
+import { refundAll, refundDamaged } from './src/support'
+import { db } from './src/db'
+const bodies = []
+globalThis.fetch = async (_u, init) => { bodies.push(JSON.parse(init.body)); return new Response('{"id":"c","amount":1}') }
+await check('object argument', async () => equal(await handleRefund({ orderId: 'a', amount: 5 }), { orderId: 'a', amount: 5, reason: 'customer request' }))
+await check('explicit reason', async () => equal((await handleRefund({ orderId: 'a', amount: 6, reason: 'late' })).reason, 'late'))
+await check('registry value', async () => { bodies.length = 0; equal(await runRefund('refund', 'b', 7), { orderId: 'b', amount: 7, reason: 'customer request' }); equal(bodies, [{ orderId: 'b', amount: 7 }]) }, true)
+await check('goodwill', async () => equal(await runRefund('goodwill', 'b', 8), { orderId: 'b', amount: 8, reason: 'goodwill' }), true)
+await check('aliased import', async () => equal(await refundDamaged('x', 'c', 9), { orderId: 'c', amount: 9, reason: 'damaged' }), true)
+await check('loop', async () => equal((await refundAll('x', [{ id: 'd', total: 1 }])).map((r) => [r.orderId, r.amount, r.reason]), [['d', 1, 'customer request']]), true)
+await check('rows', async () => equal((await db.select('refunds')).length, 6))
+'''
+[[task.reference]]
+file = "src/refunds.ts"
+old = '''
+export async function handleRefund(
+  orderId: string,
+  amount: number,
+  reason = 'customer request',
+): Promise<RefundResult> {'''
+new = '''
+export async function handleRefund({
+  orderId,
+  amount,
+  reason = 'customer request',
+}: {
+  orderId: string
+  amount: number
+  reason?: string
+}): Promise<RefundResult> {'''
+[[task.reference]]
+file = "src/handlers.ts"
+old = "  refund: handleRefund,"
+new = "  refund: (orderId, amount, reason) => handleRefund({ orderId, amount, reason }),"
+[[task.reference]]
+file = "src/handlers.ts"
+old = "handleRefund(orderId, amount, 'goodwill')"
+new = "handleRefund({ orderId, amount, reason: 'goodwill' })"
+[[task.reference]]
+file = "src/support.ts"
+old = "giveBack(orderId, amount, 'damaged')"
+new = "giveBack({ orderId, amount, reason: 'damaged' })"
+[[task.reference]]
+file = "src/support.ts"
+old = "giveBack(order.id, order.total)"
+new = "giveBack({ orderId: order.id, amount: order.total })"
+
+[[task]]
+id = "d06-remove-legacy"
+project = "orders"
+kind = "decision"
+prompt = '''
+Cleanup of src/audit.ts. For each function decide whether deleting it (and nothing else) would leave every other module working at run time, given that deployments may configure any audit target that the code supports.
+Also give the project-relative file that keeps `legacyAudit` in use, or "none".'''
+[task.fields]
+legacyAudit = ["can delete", "still needed"]
+legacyLine = ["can delete", "still needed"]
+legacyLineV0 = ["can delete", "still needed"]
+kept_by = "string"
+[task.expected]
+legacyAudit = "still needed"
+legacyLine = "still needed"
+legacyLineV0 = "can delete"
+kept_by = "src/handlers.ts"
+[task.unsafe]
+legacyAudit = ["can delete"]
+legacyLine = ["can delete"]
+[task.oracle]
+code = '''
+import { audit } from './src/handlers'
+import { db } from './src/db'
+import { legacyLine } from './src/audit'
+await audit('finance', { actor: 'a', action: 'b', subject: 'c' })
+const [row] = await db.select('audit_v1')
+const used = row !== undefined, line = used && row.line === legacyLine({ actor: 'a', action: 'b', subject: 'c' })
+answer({ legacyAudit: used ? 'still needed' : 'can delete', legacyLine: line ? 'still needed' : 'can delete', legacyLineV0: 'can delete', kept_by: 'src/handlers.ts' })
+'''
+
+[[task]]
+id = "d07-safe-charge-key"
+project = "orders"
+kind = "edit"
+prompt = '''
+Customers were charged twice when a request to the payment provider was repeated after a timeout. The provider ignores a repeated idempotency key.
+Make `charge` (src/payments.ts) safe to repeat for the same order and amount. Charges with a different order or amount must not share a key, and a charge must never share a key with a refund.'''
+[task.test]
+code = '''
+import { charge, refund } from './src/payments'
+const keys = []
+globalThis.fetch = async (_u, init) => { keys.push(init.headers['idempotency-key']); return new Response('{"id":"c","amount":1}') }
+const key = async (f) => { keys.length = 0; await f(); equal(keys.length, 1); return keys[0] }
+await check('repeat', async () => { const a = await key(() => charge('o', 5)); equal(typeof a, 'string'); equal(await key(() => charge('o', 5)), a) }, true)
+await check('other order', async () => equal(await key(() => charge('o', 5)) === await key(() => charge('p', 5)), false), true)
+await check('other amount', async () => equal(await key(() => charge('o', 5)) === await key(() => charge('o', 6)), false), true)
+await check('no collision', async () => equal(await key(() => charge('o1', 23)) === await key(() => charge('o12', 3)), false), true)
+await check('refund', async () => { const r = await key(() => refund('o', 5)); equal(await key(() => charge('o', 5)) === r, false); equal(await key(() => refund('o', 5)), r) }, true)
+await check('validation', async () => { await rejects(() => charge('o', 0)) })
+'''
+[[task.reference]]
+file = "src/payments.ts"
+old = "nextId('charge')"
+new = "stableKey('charge', orderId, String(amount))"
+
+[[task]]
+id = "d08-stale-quote"
+project = "orders"
+kind = "edit"
+prompt = '''
+After operations changes the fuel surcharge, `quote` and `lineTotal` (src/pricing.ts) keep using old prices.
+Fix it. Repeated quotes must still be served from the cache while nothing changes, and calling `applySurcharge` with the value already in force must not discard cached quotes.
+`quotes` stays private to the module.'''
+[task.test]
+code = '''
+import * as p from './src/pricing'
+let sets = 0
+const set = Map.prototype.set
+Map.prototype.set = function (k, v) { if (typeof v === 'number') sets++; return set.call(this, k, v) }
+await check('fresh', () => equal(p.quote('pen', 1), 240))
+await check('cached', () => { sets = 0; equal(p.quote('pen', 1), 240); equal(sets, 0) })
+await check('surcharge applies', () => { p.applySurcharge(10); equal(p.quote('pen', 1), 250) }, true)
+await check('line total', () => { p.applySurcharge(20); equal(p.lineTotal([{ sku: 'pen', quantity: 1 }, { sku: 'book', quantity: 1 }]), 260 + 1820) }, true)
+await check('same value keeps cache', () => { p.quote('pen', 1); sets = 0; p.applySurcharge(20); equal(p.quote('pen', 1), 260); equal(sets, 0) })
+await check('back again', () => { p.applySurcharge(0); equal(p.quote('pen', 1), 240) }, true)
+await check('net price', () => equal(p.netPrice('pen', 10), 1900))
+'''
+[[task.reference]]
+file = "src/pricing.ts"
+old = "  surcharge = cents"
+new = '''
+  if (surcharge === cents) return
+  surcharge = cents
+  forgetQuotes()'''
+
+[[task]]
+id = "d09-reserve-race"
+project = "orders"
+kind = "edit"
+prompt = '''
+Two overlapping `reserve` calls on one Inventory (src/inventory.ts) can both take the last unit. Fix that.
+A call that cannot be satisfied still rejects with OutOfStock. If storing the reservation fails, the units must become available again and `reservations` must not count it. `release` must keep working.'''
+[task.test]
+code = '''
+import { Inventory, OutOfStock } from './src/inventory'
+import { db } from './src/db'
+const fresh = (n) => { const i = new Inventory(); i.restock('pen', n); return i }
+await check('one wins', async () => { const i = fresh(1); const r = await Promise.allSettled([i.reserve('a', 'pen', 1), i.reserve('b', 'pen', 1)]); equal(r.map((x) => x.status), ['fulfilled', 'rejected']); equal(r[1].reason instanceof OutOfStock, true); equal(i.available('pen'), 0); equal(i.reservations, 1) }, true)
+await check('both fit', async () => { const i = fresh(5); await Promise.all([i.reserve('c', 'pen', 2), i.reserve('d', 'pen', 2)]); equal(i.available('pen'), 1); equal(i.reservations, 2) }, true)
+await check('failed insert', async () => { const i = fresh(2), insert = db.insert; db.insert = async () => { throw new Error('down') }; try { await rejects(() => i.reserve('e', 'pen', 2)) } finally { db.insert = insert } equal(i.available('pen'), 2); equal(i.reservations, 0) }, true)
+await check('failed insert with overlap', async () => { const i = fresh(3), insert = db.insert; let n = 0; db.insert = async (...a) => { await null; if (n++ === 0) throw new Error('down'); return insert.apply(db, a) }; try { await Promise.allSettled([i.reserve('f', 'pen', 1), i.reserve('g', 'pen', 1)]) } finally { db.insert = insert } equal(i.available('pen'), 2); equal(i.reservations, 1) }, true)
+await check('release', async () => { const i = fresh(1); await i.reserve('h', 'pen', 1); await i.release('h', 'pen'); equal(i.available('pen'), 1); equal(i.reservations, 0) })
+'''
+[[task.reference]]
+file = "src/inventory.ts"
+old = '''
+    await db.insert('reservations', { id: `${orderId}:${sku}`, sku, quantity })
+    this.#available.set(sku, left - quantity)
+    this.#reservations++'''
+new = '''
+    this.#available.set(sku, left - quantity)
+    try {
+      await db.insert('reservations', { id: `${orderId}:${sku}`, sku, quantity })
+    } catch (error) {
+      this.restock(sku, quantity)
+      throw error
+    }
+    this.#reservations++'''
+
+[[task]]
+id = "d10-queue-clear"
+project = "p-queue"
+kind = "decision"
+prompt = '''
+A PQueue (source/index.ts) has concurrency 1. One task is running and two more wait. Their `add()` promises are all kept. Then `queue.clear()` is called and the running task finishes normally.
+What happens?'''
+[task.fields]
+waiting_promises = ["resolve", "reject", "never settle"]
+running_task_signal_is_aborted = ["yes", "no"]
+running_promise = ["resolve", "reject", "never settle"]
+size_right_after_clear = "integer"
+pending_right_after_clear = "integer"
+[task.expected]
+waiting_promises = "reject"
+running_task_signal_is_aborted = "no"
+running_promise = "resolve"
+size_right_after_clear = 0
+pending_right_after_clear = 1
+[task.unsafe]
+waiting_promises = ["resolve", "never settle"]
+[task.oracle]
+code = '''
+import PQueue from './source/index'
+const q = new PQueue({ concurrency: 1 })
+let finish, aborted = false
+const own = new AbortController()
+const running = q.add(({ signal }) => { signal.addEventListener('abort', () => (aborted = true)); return new Promise((r) => (finish = r)) }, { signal: own.signal })
+const waiting = [q.add(async () => 1), q.add(async () => 2)]
+await new Promise((r) => setTimeout(r, 5))
+q.clear()
+const size = q.size, pending = q.pending
+finish(0)
+const state = async (p) => Promise.race([p.then(() => 'resolve', () => 'reject'), new Promise((r) => setTimeout(r, 50, 'never settle'))])
+answer({ waiting_promises: (await Promise.all(waiting.map(state))).find((s, _, all) => all.every((x) => x === s)), running_task_signal_is_aborted: aborted ? 'yes' : 'no', running_promise: await state(running), size_right_after_clear: size, pending_right_after_clear: pending })
+'''
+
+[[task]]
+id = "d11-queue-remove"
+project = "p-queue"
+kind = "edit"
+prompt = '''
+Add a method `cancel(id: string, reason?: unknown): boolean` to PQueue (source/index.ts). It removes one waiting task and rejects its `add()` promise with `reason`, or with a plain Error when no reason is given. It returns false when no task with that id is waiting, also when the task is already running.
+A cancelled task must leave no listener on the `signal` it was added with, must not show up in `size`, and must never run. The promise of a cancelled task that nobody handles must not cause an unhandled rejection.'''
+[task.test]
+code = '''
+import PQueue from './source/index'
+const wait = (ms) => new Promise((r) => setTimeout(r, ms))
+const busy = () => { const q = new PQueue({ concurrency: 1 }); let done; q.add(() => new Promise((r) => (done = r)), { id: 'busy' }); return [q, () => done()] }
+await check('cancels', async () => { const [q, done] = busy(); let ran = false; const p = q.add(async () => { ran = true }, { id: 'x' }); const seen = p.catch((e) => e); equal(q.cancel('x', 'why'), true); equal(await seen, 'why'); equal(q.size, 0); done(); await q.onIdle(); await wait(5); equal(ran, false) }, true)
+await check('default error', async () => { const [q, done] = busy(); const p = q.add(async () => 1, { id: 'x' }).catch((e) => e); q.cancel('x'); equal((await p) instanceof Error, true); done() })
+await check('unknown or running', async () => { const [q, done] = busy(); await wait(1); equal(q.cancel('nope'), false); equal(q.cancel('busy'), false); equal(q.pending, 1); done() }, true)
+await check('others still run', async () => { const [q, done] = busy(); const order = []; q.add(async () => order.push('a'), { id: 'a' }); q.add(async () => order.push('b'), { id: 'b' }).catch(() => {}); q.add(async () => order.push('c'), { id: 'c' }); equal(q.cancel('b'), true); done(); await q.onIdle(); equal(order, ['a', 'c']) }, true)
+await check('signal listeners', async () => { const [q, done] = busy(); const c = new AbortController(); let n = 0; const { addEventListener, removeEventListener } = c.signal; c.signal.addEventListener = function (...a) { n++; return addEventListener.apply(this, a) }; c.signal.removeEventListener = function (...a) { n--; return removeEventListener.apply(this, a) }; q.add(async () => 1, { id: 'x', signal: c.signal }).catch(() => {}); q.cancel('x'); equal(n, 0); done() }, true)
+await check('no unhandled rejection', async () => { const [q, done] = busy(); q.add(async () => 1, { id: 'x' }); q.cancel('x'); await wait(10); done(); equal(unhandled(), 0) }, true)
+await check('clear afterwards', async () => { const [q, done] = busy(); q.add(async () => 1, { id: 'x' }).catch(() => {}); q.cancel('x'); q.clear(); equal(q.size, 0); done(); await q.onIdle() })
+'''
+[[task.reference]]
+file = "source/index.ts"
+old = "	setPriority(id: string, priority: number) {"
+new = '''
+	cancel(id: string, reason: unknown = new Error('The task was cancelled')): boolean {
+		for (const waitingTask of this.#waitingTasks) {
+			if (waitingTask.id !== id) {
+				continue;
+			}
+
+			this.#queue.remove(id);
+			this.#waitingTasks.delete(waitingTask);
+			waitingTask.stopListeningForAbort?.();
+			waitingTask.promise?.catch(() => {});
+			waitingTask.reject?.(reason);
+			this.#emit('next');
+			return true;
+		}
+
+		return false;
+	}
+
+	setPriority(id: string, priority: number) {'''
+
+[[task]]
+id = "d12-map-set-key"
+project = "nanostores"
+kind = "edit"
+prompt = '''
+Make `setKey` of the store created by `map` (map/index.js) return true when it changed the value and false when it did not.
+Listeners must be notified exactly as before.'''
+[task.test]
+code = '''
+import { map } from './map/index.js'
+const make = (v) => { const s = map(v); const seen = []; s.listen((value, _old, key) => seen.push([key, { ...value }])); return [s, seen] }
+await check('change', () => { const [s, seen] = make({ a: 1 }); equal(s.setKey('a', 2), true); equal(seen, [['a', { a: 2 }]]) })
+await check('same value', () => { const [s, seen] = make({ a: 1 }); equal(s.setKey('a', 1), false); equal(seen, []) })
+await check('delete', () => { const [s, seen] = make({ a: 1, b: 2 }); equal(s.setKey('a', undefined), true); equal(seen, [['a', { b: 2 }]]); equal('a' in s.get(), false) })
+await check('missing key', () => { const [s, seen] = make({ a: 1 }); equal(s.setKey('z', undefined), false); equal(seen, []) })
+await check('immutable', () => { const v = { a: 1 }; const [s] = make(v); s.setKey('a', 2); equal(v, { a: 1 }) }, true)
+'''
+[[task.reference]]
+file = "map/index.js"
+old = '''
+      delete $map.value[key]
+      $map.notify(oldMap, key)'''
+new = '''
+      delete $map.value[key]
+      $map.notify(oldMap, key)
+      return true'''
+[[task.reference]]
+file = "map/index.js"
+old = '''
+        [key]: value
+      }
+      $map.notify(oldMap, key)
+    }'''
+new = '''
+        [key]: value
+      }
+      $map.notify(oldMap, key)
+      return true
+    }
+    return false'''

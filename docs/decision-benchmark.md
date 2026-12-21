@@ -1,0 +1,82 @@
+# Decision benchmark
+
+This benchmark measures complete agent sessions on engineering decisions and edits with a verifiable outcome. It decides whether an inspect change is worth releasing. Protocol 1 was fixed before the engine changed. Criteria must not be relaxed after looking at results.
+
+## Tasks
+
+| Set | Tasks | Code | Use |
+| --- | ---: | --- | --- |
+| [dev.toml](../benchmarks/decisions/dev.toml) | 12 | a fixture project, p-queue, nanostores | tuning is allowed |
+| [heldout.toml](../benchmarks/decisions/heldout.toml) | 16 | Hono, TanStack Query, VS Code | only for the confirmation run |
+
+Tasks cover retry, caching, shared state across await, clocks, signature changes, removal and behavior changes. Public repositories are pinned by SHA in [decision_tasks.py](../scripts/decision_tasks.py). VS Code is limited to src/vs/base and src/vs/platform, 3,571 TypeScript files.
+
+Every decision has an oracle that runs the project code. Every edit has hidden checks, a reference solution, and a proof that the checks fail on the original code. The author of the engine also wrote the tasks and has read the held-out code. The held-out set is therefore protected from tuning, but it is not an independent sample of engineering work.
+
+```sh
+python3 scripts/decision_tasks.py --corpora "$CORPORA" --tools "$TOOLS"
+```
+
+`$CORPORA` holds one checkout per project. `$TOOLS` is an npm prefix with esbuild, typescript 5.9.3 and typescript-language-server 6.1.0. Checks run bundled in a separate process with an empty environment. On macOS the process has no network and no access to the home folder.
+
+## Arms
+
+| Arm | Navigation next to rg and file reads |
+| --- | --- |
+| rg | none |
+| rg-lsp | agent-lsp with typescript-language-server |
+| published | released 0.10.3 without inspect |
+| base | frozen inspect build, tree ea0c289a, SHA-256 00eb3a24… |
+| new | candidate build |
+| new-default, new-intent, new-select, new-full | candidate with one forced way to call inspect |
+| base-unguided, new-unguided | no advice to start with inspect |
+
+All arms share the task text, 14 replies, up to four actions per reply, ripgrep, numbered file reads, the edit action, model, effort and starting bytes. In base and new the model chooses inspect, its intent, fields and follow-up reads itself. Prompts name the same advice in both arms, which mirrors a project instruction to start with the index. A preflight showed that models otherwise read the named file and never call inspect. The unguided arms measure that case separately. A prompt may differ between base and new only by naming arguments that the base binary rejects, without advice or claims.
+
+The model never sees expected answers, unsafe values, hidden checks or which arm it is in. The adapter owns every tool call. Native tools, MCP servers, project instructions and memories are disabled. Each attempt has a fresh provider session and a restored working copy. Indexing and language server start happen before the clock starts and are reported as warm-up.
+
+## Outcomes
+
+- pass. Every field is right, or every hidden check holds.
+- unsafe. A wrong value that the task marks as dangerous, such as claiming that a repeated write happens once, or an edit that fails a check marked as safety.
+- wrong. Any other wrong answer or failing check, including code that does not build.
+- abstain. An explicit unknown without a wrong field, or no edit.
+- turn_limit. No submission within the limit.
+- infrastructure. A provider or tool process failed. The attempt is repeated at most twice. Its known tokens are reported separately.
+
+Tokens are the provider's own counters. The total is all input including cache reads plus all output, summed over every attempt including failures, divided by passes. Source lines count every line shown by reads, search hits and cards. Repeated lines were already shown in the same session.
+
+## Order and statistics
+
+A block is one task, provider and trial. Its arms run back to back on one worker in random order. Blocks are shuffled within each trial. The seed is 20261221. Models are gpt-6.3-astra and claude-sonnet-5-5 at low effort. The journal is resumable and rejects a changed task, driver, binary, model or seed.
+
+The effect of a provider is the ratio of cost per success in new and base minus one. The combined effect is the unweighted mean of both providers. Absolute counters are never pooled. The 95% interval is a percentile bootstrap with 10,000 draws that resamples whole tasks with all their attempts. Pairs in which both arms passed are a secondary result.
+
+## Release gate
+
+The primary comparison is new against base with three trials per task on all 28 tasks. Every line must hold, both on all tasks and on the held-out tasks alone.
+
+1. Combined total tokens per success fall by at least 20%.
+2. The upper end of the 95% interval is below zero.
+3. The change without cache reads is below zero.
+4. Source lines per success fall.
+5. For each provider passes are not fewer and unsafe outcomes are not more than in base.
+
+In addition
+
+6. New costs at most 10% more total tokens per success than rg on the same tasks.
+7. The semantic pair checks, Rust tests and existing benchmarks pass, and navigation on pinned Angular and VS Code shows no material regression in latency, memory or index size.
+8. CI is green and review findings are closed.
+
+A missing cell counts as a failure. After a failed confirmation the held-out set becomes development data. A new confirmation then needs new held-out tasks that are fixed before the next build is measured.
+
+## Run
+
+```sh
+python3 scripts/decision_benchmark.py --live --journal run.jsonl --sets dev heldout \
+  --arms rg base new --trials 3 --base "$BASE" --new target/release/astlynx \
+  --corpora "$CORPORA" --tools "$TOOLS"
+python3 scripts/decision_report.py run.jsonl --gate --tasks
+```
+
+Live runs consume subscription usage and send the listed public or synthetic code to the selected providers. No API key is used.

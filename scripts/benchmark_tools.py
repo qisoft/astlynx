@@ -26,7 +26,8 @@ REGIMES = {
 class AgentLsp:
     """One local stdio MCP session per attempt, lazy on cold starts."""
 
-    def __init__(self, root, env):
+    def __init__(self, root, env, entry="entry.ts", timeout=30):
+        self.timeout = timeout
         if not shutil.which("typescript-language-server", path=env["PATH"]):
             raise RuntimeError("typescript-language-server missing from PATH")
         self.root, self.env = root, env
@@ -52,7 +53,7 @@ class AgentLsp:
             )
             self.rpc("notifications/initialized", {}, notify=True)
             self.call("start_lsp", root_dir=str(root), language_id="typescript")
-            self.call("open_document", file_path=str(root / "entry.ts"), language_id="typescript")
+            self.call("open_document", file_path=str(root / entry), language_id="typescript")
         except BaseException:
             self.close(startup_failed=True)
             raise
@@ -66,7 +67,7 @@ class AgentLsp:
         self.process.stdin.flush()
         if notify:
             return
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + self.timeout
         while True:
             while b"\n" not in self.buffer:
                 remaining = deadline - time.monotonic()
