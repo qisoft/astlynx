@@ -70,6 +70,12 @@ In addition
 
 A missing cell counts as a failure. After a failed confirmation the held-out set becomes development data. A new confirmation then needs new held-out tasks that are fixed before the next build is measured.
 
+## Semantic pairs
+
+[pairs.toml](../benchmarks/decisions/pairs.toml) holds small programs that differ in one decisive fact, such as a repeated send, a default clock or a failure after a write. [decision_pairs.py](../scripts/decision_pairs.py) runs each program in Node 24 to confirm its label, then compares the claims of the card. A missing warning counts as silent and a contradicting claim as wrong. CI requires zero of both.
+
+After the baseline and before any confirmation run, execution showed that one label of the pair “flag passed to a callee” was wrong. It was corrected to one certain send. A pair about values that change on the way was added. Tasks, prompts and the gate did not change.
+
 ## Run
 
 ```sh

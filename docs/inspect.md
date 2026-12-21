@@ -1,6 +1,6 @@
 # Inspect a symbol
 
-Use a single read to ask what a function can do, what depends on it or where a field can change. Every section in a card uses the same index transaction. Inspect does not run a language server or execute project code.
+Use a single read to ask what a function can do, what depends on it or where a field can change. Every section in a card uses the same index transaction. Inspect does not execute project code, and runs a language server only with `--verify-lsp`.
 
 ```sh
 root="$(git rev-parse --show-toplevel)"
@@ -18,48 +18,75 @@ MCP accepts the same operation. The CLI defaults to text, MCP to JSON. Both acce
 
 ## Choosing a view
 
-Choose one intent or a nonempty selection of distinct fields. Unrequested graph sections are skipped. A signature-only lookup does not traverse dependencies. Effect-based sections share one traversal even if several properties are requested. For a known field, omitting both options selects state automatically.
+Choose one intent or a nonempty selection of distinct fields. Unrequested sections are skipped, and `coverage` or the line `not checked` names what was skipped. A signature-only lookup says nothing about effects. Effect-based sections share one traversal. For a known field, omitting both options selects state automatically.
 
-| Intent | Selected fields |
-|---|---|
-| understand (default) | signature, callees, callers, effects, properties |
-| retry | signature, effects, idempotence, transactions |
-| cache | signature, effects, purity, determinism |
-| parallelize | signature, effects, transactions |
-| refactor | signature, callers, callees, impact, invariants |
-| test | signature, callees, effects, determinism |
-| remove | signature, callers, references, impact |
-| debug | signature, paths, properties |
-| state | signature, state |
+| Intent | JavaScript and TypeScript | Other languages |
+|---|---|---|
+| understand (default) | source, sequence, inputs, uses | signature, callees, callers, effects, properties |
+| retry | source, sequence, idempotence, transactions | signature, effects, idempotence, transactions |
+| cache | source, inputs, purity, determinism | signature, effects, purity, determinism |
+| parallelize | source, sequence, inputs, transactions | signature, effects, transactions |
+| refactor | source, uses, impact, tests, invariants | signature, callers, callees, impact, invariants |
+| test | source, sequence, inputs, determinism | signature, callees, effects, determinism |
+| remove | source, uses, impact, tests | signature, callers, references, impact |
+| debug | source, paths, properties | signature, paths, properties |
+| state | source, state | signature, state |
 
-Each intent collects evidence for a decision. A cache or retry card cannot establish safety. For example, a clock read in a default parameter may be irrelevant when the caller provides that argument. A transaction call may cover only some writes.
+Each intent collects evidence for a decision. A cache or retry card cannot establish safety.
 
-- **Identity** includes the name and location on every resolved card. Use `location` alone for the smallest lookup. `signature` is the indexed declaration excerpt, which may be a partial first line. `type` shows an explicit indexed annotation or null.
-- **Navigation** includes direct `callers` and `callees`, distinct direct `dependencies` grouped by target and spelling, two-level `impact`, and project-wide spelling `references`. File scope selects the declaration. Spelling queries may include homonyms and omit aliases. Use the dedicated impact command for deeper traversal.
-- **Behavior** includes reachable `effects`, `throws` for error sites, `mutations`, `unknowns` and representative `paths`. Each effect summary keeps the terminal location and the first known guard and callback timing along its path. Ask for paths to see intermediate calls. A syntactically proven operation can still be unreachable.
-- **Properties** include `purity`, `determinism`, `idempotence`, `transactions` and `invariants`. Request all with `properties`. Unknown means no supported conclusion. Effect-based queries include conflict and unknown counts even when the evidence rows are omitted.
-- **State** includes `reads`, `writes` and `state` for both. Use the bare field name and optional file. JS and TS candidates distinguish direct writes and read-modify-write expressions like increments. Each read-modify-write appears in both projections. Unknown accesses remain visible in both. Positions come from spelling references across the project. Object identity, destructive method calls, destructuring, aliases and escapes require separate verification. State uses hash-checked source from up to 64 files and 8 MiB. Other languages retain locations with unknown access.
+- **Identity** includes the name, owner and location on every resolved card. Use `location` alone for the smallest lookup. `signature` is the indexed declaration excerpt, which may be a partial first line. `type` shows an explicit indexed annotation or null.
+- **Source** shows exact numbered lines within about 9 KB. A short body is complete. A long one keeps its head, branches, exits, awaits, assignments and the lines behind each effect. Then come imports, types of the same file, the module state it reads and the code it calls, nearest first. With `callers`, `references`, `impact` or `tests` selected, the functions around each use replace the callees. A large class is shown as member heads. Omitted parts are named.
+- **Sequence** lists effects in evaluation order with their condition, repetition, timing, resource and call chain. It adds what may already have happened when a step fails, state that is read before and written after an await, and hints of idempotency keys and transactions. Missing protection is reported as unknown.
+- **Inputs** are module, receiver, captured and environment values that the function reads, with their writers and escapes. `no writer found` is weaker than constant.
+- **Uses** resolves bindings, including aliases, re-exports, values in object literals and arrays, and member access on a known receiver. Unresolved spellings are kept apart from unrelated declarations of the same name.
+- **Navigation** includes direct `callers` and `callees`, distinct direct `dependencies`, two-level `impact`, project-wide spelling `references` and candidate `tests`. Use the dedicated impact command for deeper traversal.
+- **Behavior** includes `effects`, `throws`, `mutations`, `unknowns` and representative `paths`.
+- **Properties** include `purity`, `determinism`, `idempotence`, `transactions` and `invariants`. Request all with `properties`. Unknown means no supported conclusion.
+- **State** includes `reads`, `writes` and `state` for both. Methods like Map.set, `delete` and unclassified receiver calls count as possible writes. In other languages state comes from spelling candidates in up to 64 files.
+
+Every effect-based card starts with one line per effect kind. It covers all steps, whatever the display limit is. `0..1` means that some path skips the effect and `1..2` that it runs at least once and at most twice per normal return. `~` marks a model or name match and `?` an unresolved call.
+
+## Selecting a declaration
+
+```sh
+astlynx inspect "$root" Cart.save
+astlynx inspect "$root" save --owner Cart
+astlynx inspect "$root" save --from src/cart.ts --line 42 --column 3
+```
+
+The owner is the class or object literal that holds the member. Positions are one-based and belong to `--from`. Ambiguous results list each candidate with owner and location. An interface that merges with a class of the same file is listed as another declaration of it.
 
 ## Limits and follow-ups
 
-A card resolves one declaration. Ambiguous results include locations. Retry with `--from`. Unresolved and ambiguous cards always report incomplete analysis. Use `--limit 1..500` for the number of examples per section (default 6). Observed counts apply to bounded lookups, including up to 500 navigation results. Inspect `more`, `output_limited`, `truncated`, `incomplete` and skip notices before interpreting absence. The text view summarizes skipped files by count. Use JSON for paths. Use `--watch` only if delayed change detection is acceptable.
+Unresolved and ambiguous cards always report incomplete analysis. Use `--limit 1..500` for the number of examples per section (default 12). Inspect `more`, `output_limited`, `truncated`, `incomplete` and skip notices before interpreting absence. Use JSON for all fields. Use `--watch` only if delayed change detection is acceptable.
 
 Save a declaration and request just the missing evidence on the next turn.
 
 ```sh
-astlynx inspect "$root" checkout --select signature,properties --save-result
+astlynx inspect "$root" checkout --save-result
 astlynx inspect "$root" --handle R0123456789abcdef --select paths --limit 3
+astlynx inspect "$root" --compare R0123456789abcdef
 ```
 
-Replace the example handle with the returned value. Existing [handle rules](handles.md) check the root and generation. A handle pins the declaration, not external package contents. Each follow-up computes the requested sections anew. Field-only declarations cannot be saved. Handles exclude watch mode.
+Replace the example handle with the returned value. Existing [handle rules](handles.md) check the root and generation. The exact position stays with the handle. Field-only declarations cannot be saved. Handles exclude watch mode.
+
+`--compare` is for the turn after an edit. It finds the declaration again by file, owner and name, repeats the analysis and returns only changed facts, changed files behind the card and candidate tests. If the name is gone or occurs twice, the result is unbound and lists candidates. Pass a name, file and line to choose one. Comparing never writes and does not renew the handle. Edits keep their own [preview and approval](edits.md).
+
+A [batch](cli.md#batch-queries) accepts up to eight inspect queries.
+
+`--verify-lsp` asks the language server about one unresolved call that blocks the analysis, then repeats the walk with its answer. The rest of the card stays inferred. An unavailable server or a changed source is reported in `verification`.
 
 ## JS and TS evidence
 
-A simple parameter callback with no statically injected identifier is a dispatch boundary. It cannot inherit the behavior of another method solely because their names coincide. Mutation targets distinguish local rebinding, arguments, receivers, captures, module bindings and possible aliases. Bare local counter updates remain visible but do not by themselves raise a purity or repeatability risk. Typed array mutators are inferred from parameter annotations. A later call through a local alias of a modeled function can retain a guard from its assignment. A spelling or annotation can be misleading.
+Inspect parses the declaration and the project code it reaches with Oxc and walks it without executing it. Constants, omitted defaults and the identity of arrays and objects follow arguments through calls. `time(0)` therefore does not read the clock of `time(now = Date.now())`, and two calls on one array share a resource. Exclusive branches are not added up. When a value is unclear, both branches and every known implementation stay visible.
 
-The engine records a nearby branch or default-argument condition and distinguishes inline callbacks passed as arguments from returned closures. Callback timing depends on the consumer. A factory invoked during variable initialization can return a callable implementation. Its effect model matches in returned code are candidates, and the factory remains an unknown boundary. These lexical rules do not model general data flow, execution order or path feasibility.
+Effects of libraries depend on the import, not on the method name. An aliased axios client is a network call and a local object with a `post` method is not. A callback runs now, later or an unknown number of times depending on its receiver. Unknown receivers stay unresolved calls.
+
+The walk is bounded by files, bytes, steps and call depth. Reaching a bound marks the card incomplete. Reflection, prototypes changed at run time, computed names, proxies, code outside the index and the behavior of remote systems are out of reach.
 
 ## Evaluate complete decisions
+
+The [decision benchmark](decision-benchmark.md) measures whole agent sessions on edits and decisions with executable checks. The older probe below only checks that cards contain expected evidence.
 
 ```sh
 cargo build --release --locked

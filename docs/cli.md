@@ -40,7 +40,7 @@ The trace links handle on line 3 to submit on line 2 and persist on line 1. The 
 | `impact ROOT --changed`, `effects ROOT --changed`, `tests ROOT --changed` | Select callers, symbol deltas or candidate tests. All accept `--base REF` |
 | `path ROOT SOURCE TARGET [--from FILE]` | One inferred path to a project definition |
 | `path ROOT SOURCE --to-effect KIND [--from FILE]` | One chain to matching effect evidence |
-| `inspect ROOT NAME [--intent TASK] [--from FILE]` | [Symbol card](inspect.md) with task presets, explicit `--select` fields and saved declaration follow-ups |
+| `inspect ROOT NAME [--intent TASK] [--from FILE]` | [Symbol card](inspect.md) with task presets, explicit `--select` fields, `--owner` or `--line` for one of several declarations, and `--compare` with a saved card after an edit |
 | `explain ROOT SYMBOL [--from FILE]` | Definition, resolved direct project callees, effects and property risks |
 | `diagnostics ROOT` | Syntax diagnostics and separate partial-extraction locations |
 | `dependency ROOT MODULE NAME [--from FILE] [--require]` | Trace an installed JS/TS export and its calls without scanning the project |
@@ -105,7 +105,7 @@ One refresh and one SQLite transaction cover the whole batch. Compare the top-le
 
 - Supply 1–32 queries, at most 128 KiB of array JSON. Successful result values share an 8 MiB serialized budget. Entries exceeding the remaining budget return an error.
 - Use only `op`, `name`, `file` and `limit` in entries. Row limits range from 1 to 500. Effect traces keep their own [traversal bounds](architecture.md#evidence).
-- Supported operations are symbols, definitions, references, types, implementations, imports, diagnostics, callers, callees, impact, effects and the five property queries. Nested batches, root overrides, provider calls, maintenance and edits return entry errors. Parser reads may populate internal index and trace caches.
+- Supported operations are inspect (up to eight per batch), symbols, definitions, references, types, implementations, imports, diagnostics, callers, callees, impact, effects and the five property queries. Nested batches, root overrides, provider calls, maintenance and edits return entry errors. Parser reads may populate internal index and trace caches.
 - Top-level `timings_us.refresh` includes discovery, indexing and generation work. Its `scan` component measures file enumeration and metadata checks. Per-entry `row_sql` measures fact-row statements including row decoding. `resolution` covers the remaining query work, including validation, other SQL and package resolution. Timings exclude transport.
 
 ## Faster repeated reads
