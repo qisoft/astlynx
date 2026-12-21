@@ -292,9 +292,13 @@ impl<'g, 'db> Edges<'g, 'db> {
     pub(crate) fn outgoing(&mut self, defs: &[Value]) -> Result<Vec<Value>> {
         let mut rows = vec![];
         for d in defs {
-            for kind in ["imported", "calls"] {
+            for kind in ["imported", "calls", "parameter_call"] {
                 for mut site in self.scan(kind, "", Some((strv(d, "path"), &key(d))))? {
-                    self.resolve(&mut site, kind == "imported")?;
+                    if kind == "parameter_call" {
+                        site["match"] = json!("callback")
+                    } else {
+                        self.resolve(&mut site, kind == "imported")?;
+                    }
                     rows.push(site);
                 }
             }

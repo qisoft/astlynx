@@ -15,6 +15,7 @@ mod cross_check;
 mod graph;
 pub mod handles;
 mod index;
+pub mod inspect;
 pub mod languages;
 mod lsp;
 mod memory;
@@ -108,6 +109,7 @@ impl Ledger {
         } else {
             None
         };
+        inspect::validate(q)?;
         handles::validate(q)?;
         if let Some(reuse) = q.get("reuse_lsp") {
             ensure!(reuse.is_boolean(), "reuse_lsp must be boolean");
@@ -136,7 +138,7 @@ impl Ledger {
         let context = context::parse(q)?;
         let watched = q["watch"] == true;
         ensure!(
-            !watched || op == "batch" || batch::READS.contains(&op),
+            !watched || op == "inspect" || op == "batch" || batch::READS.contains(&op),
             "watch requires a parser read"
         );
         let r = root.to_str().context("invalid path")?;
@@ -180,6 +182,22 @@ impl Ledger {
         }
         let route_reason = if matches!(op, "route" | "find") {
             match route::plan(&root, &modules, q)? {
+                route::Plan::Lexical(answer)
+                    if answer["scan_incomplete"] == true
+                        && answer["items"] == json!([])
+                        && self.home.join("ledger-v1.sqlite").is_file() =>
+                {
+                    let c = index::open(&self.home)?;
+                    let indexed: bool = c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM roots WHERE root=?)",
+                        [r],
+                        |row| row.get(0),
+                    )?;
+                    if !indexed {
+                        return Ok(answer);
+                    }
+                    Some("partial text scan without hits, using existing index")
+                }
                 route::Plan::Lexical(answer) => return Ok(answer),
                 route::Plan::Graph(reason) => Some(reason),
             }
@@ -320,7 +338,10 @@ impl Ledger {
                 } else if op == "dependency" {
                     graph.dependency(q)?
                 } else {
-                    let limit = q["limit"].as_u64().unwrap_or(40).clamp(1, 500) as usize;
+                    let limit = q["limit"]
+                        .as_u64()
+                        .unwrap_or(if op == "inspect" { 6 } else { 40 })
+                        .clamp(1, 500) as usize;
                     let mut page = if op == "expand" {
                         let (_, mut item) = saved.context("result handle required")?;
                         item["rank"] = json!(q["item"].as_u64().unwrap_or(1));
@@ -346,8 +367,11 @@ impl Ledger {
         } else {
             tx.commit()?;
         }
-        if q["save_result"] == true {
+        if q["save_result"] == true && (op != "inspect" || result["status"] == "resolved") {
             self.handles.save(&c, r, &status, &mut result)?;
+            if op == "inspect" {
+                result.as_object_mut().unwrap().remove("items");
+            }
         }
         if watched && op != "batch" {
             result["refresh"] = status["refresh"].clone();
@@ -355,7 +379,7 @@ impl Ledger {
         }
         if status["skipped"] != json!([]) {
             result["skipped"] = status["skipped"].clone();
-            if matches!(op, "path" | "explain" | "find") {
+            if matches!(op, "path" | "explain" | "find" | "inspect" | "route") {
                 result["incomplete"] = json!(true);
             }
         }

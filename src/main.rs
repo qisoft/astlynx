@@ -23,7 +23,7 @@ mod rename_response;
 mod request;
 mod token_budget;
 
-const OPS:&str="batch expand languages index status verify clean compact doctor symbols definitions references types implementations imports callers callees impact diagnostics diff review tests path explain effects purity determinism idempotence transactions invariants dependency lsp edit rename decline apply route find";
+const OPS:&str="batch expand languages index status verify clean compact doctor symbols definitions references types implementations imports callers callees impact diagnostics diff review tests path explain inspect effects purity determinism idempotence transactions invariants dependency lsp edit rename decline apply route find";
 fn home() -> Result<PathBuf> {
     let p =
         if let Some(path) = env::var_os("ASTLYNX_HOME").or_else(|| env::var_os("SEMLEDGER_HOME")) {
@@ -202,11 +202,16 @@ fn call(home: &Path, q: Value) -> Result<Value> {
 }
 fn mcp_output(home: &Path, mut q: Value) -> Result<String> {
     let view = output::View::parse(&mut q, false)?;
+    let inspect_text =
+        q["op"] == "inspect" && matches!(q["format"].as_str(), Some("text" | "agent"));
     let trace_text = matches!(q["op"].as_str(), Some("path" | "explain")) && q["format"] == "text";
     let route_text = q["op"] == "route" && q["format"] == "text";
     let rename_text =
         matches!(q["op"].as_str(), Some("rename" | "apply" | "edit")) && q["format"] == "text";
     let v = call(home, q)?;
+    if inspect_text {
+        return Ok(astlynx::inspect::render(&v));
+    }
     if rename_text {
         return Ok(astlynx::render_rename(&v));
     }
@@ -264,7 +269,7 @@ fn mcp(home: &Path) -> Result<()> {
             "tools/list" => {
                 let mut tools = json!({"tools":[{
                     "name":"astlynx",
-                    "description":"Local code queries. Always supply absolute root. Batch runs read-only parser queries on one generation. Watch opts into potentially stale parser reads for up to five seconds. Compact rewrites the shared database for all roots. Optional file selects a definition for definitions, effects and property queries. Use name for symbol queries. For Git changes use diff or review, or set changed=true on impact, effects or tests. Optional base defaults to HEAD. Path takes source name and either target or to_effect. Path and explain accept file for source scope and format text for readable output. Dependency: module, exported name, optional importer file and require flag. LSP: file, method, 1-based line and UTF-16 column. To rename any number of sites, call op rename with name and new_name (optional declaration file, no coordinates needed). Review all edits, residuals and warnings. Only after approval call op apply with the same root and token. It writes and checks every changed file automatically. Outcome verified confirms plan bytes only. Positional previews also accept file/line/column instead of name.",
+                    "description":"Local code queries. Always supply absolute root. Use inspect for symbol behavior, with an optional intent or select array. Use format agent for a compact card. Batch runs read-only parser queries on one generation. Watch opts into potentially stale parser reads for up to five seconds. Compact rewrites the shared database for all roots. Optional file selects a definition for definitions, effects and property queries. Use name for symbol queries. For Git changes use diff or review, or set changed=true on impact, effects or tests. Optional base defaults to HEAD. Path takes source name and either target or to_effect. Path and explain accept file for source scope and format text for readable output. Dependency: module, exported name, optional importer file and require flag. LSP: file, method, 1-based line and UTF-16 column. To rename any number of sites, call op rename with name and new_name (optional declaration file, no coordinates needed). Review all edits, residuals and warnings. Only after approval call op apply with the same root and token. It writes and checks every changed file automatically. Outcome verified confirms plan bytes only. Positional previews also accept file/line/column instead of name.",
                     "inputSchema":{"type":"object","required":["root","op"],"properties":{
                         "root":{"type":"string"},
                         "op":{"type":"string","enum":OPS.split_whitespace().collect::<Vec<_>>()},
@@ -306,6 +311,7 @@ fn mcp(home: &Path) -> Result<()> {
                 fields["file"]["description"]=json!("Select the declaration file for callers, callees, impact and find, or the source or importer for other queries.");
                 astlynx::context::extend_schema(fields);
                 astlynx::handles::extend_schema(fields);
+                astlynx::inspect::schema(fields);
                 tools
             }
             "tools/call" if req["params"]["name"] == "astlynx" => {
@@ -343,6 +349,7 @@ fn main() -> Result<()> {
         println!("astlynx edit ROOT JSON_ARRAY|- [--preview] [--json] (preview only, each site requires file, line, UTF-16 column, old, new)");
         println!("astlynx find ROOT NAME --task locate|references|impact|rename [--from FILE] [--budget N] [--max-tokens N]");
         println!("astlynx route ROOT NAME --task locate|references|impact|rename [--verify-lsp]");
+        println!("astlynx inspect ROOT NAME [--from FILE] [--intent TASK | --select FIELD,...] [--save-result] [--limit N]");
         println!("{}", output::HELP);
         println!(
             "astlynx callers|references|impact|effects ROOT NAME [--context auto|0..{}] [--budget N]",
@@ -392,6 +399,15 @@ fn main() -> Result<()> {
             "--task" if matches!(op.as_str(), "route" | "find") => {
                 ensure!(q.get("task").is_none(), "expected one --task");
                 q["task"] = json!(args.next().context("task required")?);
+            }
+            "--select" if op == "inspect" => {
+                ensure!(q.get("select").is_none(), "duplicate --select");
+                let fields = args.next().context("fields required")?;
+                q["select"] = json!(fields.split(',').map(str::trim).collect::<Vec<_>>());
+            }
+            "--intent" if op == "inspect" => {
+                ensure!(q.get("intent").is_none(), "duplicate --intent");
+                q["intent"] = json!(args.next().context("intent required")?);
             }
             "--save-result" => q["save_result"] = json!(true),
             "--handle" => {
@@ -495,9 +511,9 @@ fn main() -> Result<()> {
                 q["item"] = json!(item.parse::<u64>()?);
             }
         }
-        "impact" if q.get("handle").is_some() => ensure!(
+        "impact" | "inspect" if q.get("handle").is_some() => ensure!(
             values.is_empty(),
-            "expected impact ROOT --handle HANDLE [--item N]"
+            "expected {op} ROOT --handle HANDLE [--item N]"
         ),
         "rename" if q.get("handle").is_some() => {
             ensure!(
@@ -506,7 +522,7 @@ fn main() -> Result<()> {
             );
             q["new_name"] = json!(values[0]);
         }
-        "route" | "find" => {
+        "route" | "find" | "inspect" => {
             ensure!(values.len() == 1, "expected {op} ROOT NAME --task TASK");
             q["name"] = json!(values[0]);
         }
@@ -596,6 +612,10 @@ fn main() -> Result<()> {
     if !as_json {
         if rename_text {
             println!("{}", astlynx::render_rename(&v));
+            return Ok(());
+        }
+        if op == "inspect" {
+            println!("{}", astlynx::inspect::render(&v));
             return Ok(());
         }
         if op == "route" {
@@ -733,6 +753,11 @@ fn render_trace(v: &Value) -> String {
     }
     fn step(s: &Value) -> String {
         let mut line = format!("{} {}", location(s), field(s, "via"));
+        for key in ["scope", "condition", "timing"] {
+            if let Some(value) = s.get(key) {
+                line.push_str(&format!(" {key}={value}"))
+            }
+        }
         if let Some(d) = s.get("definition") {
             line.push_str(&format!(" -> {} {}", field(d, "name"), location(d)));
         }

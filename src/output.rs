@@ -139,6 +139,9 @@ impl View {
     pub fn parse(q: &mut Value, text: bool) -> Result<Option<Self>> {
         let op = q["op"].as_str().unwrap_or("");
         let agent = q["format"] == "agent";
+        if op == "inspect" {
+            return Ok(None);
+        }
         let rename = agent && matches!(op, "rename" | "apply");
         if rename {
             ensure!(

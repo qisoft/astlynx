@@ -81,7 +81,13 @@ impl Unit {
         for f in facts {
             if !matches!(
                 f.kind,
-                "calls" | "effect" | "model" | "coverage" | "diagnostics"
+                "calls"
+                    | "effect"
+                    | "model"
+                    | "coverage"
+                    | "diagnostics"
+                    | "parameter_call"
+                    | "boundary"
             ) {
                 continue;
             }
@@ -92,7 +98,9 @@ impl Unit {
                 def.sites.push(Site {
                     line: f.line,
                     column: f.col,
-                    kind: if f.kind == "calls" {
+                    kind: if matches!(f.kind, "parameter_call" | "boundary") {
+                        "dispatch".into()
+                    } else if f.kind == "calls" {
                         String::new()
                     } else {
                         f.name

@@ -40,6 +40,7 @@ The trace links handle on line 3 to submit on line 2 and persist on line 1. The 
 | `impact ROOT --changed`, `effects ROOT --changed`, `tests ROOT --changed` | Select callers, symbol deltas or candidate tests. All accept `--base REF` |
 | `path ROOT SOURCE TARGET [--from FILE]` | One inferred path to a project definition |
 | `path ROOT SOURCE --to-effect KIND [--from FILE]` | One chain to matching effect evidence |
+| `inspect ROOT NAME [--intent TASK] [--from FILE]` | [Symbol card](inspect.md) with task presets, explicit `--select` fields and saved declaration follow-ups |
 | `explain ROOT SYMBOL [--from FILE]` | Definition, resolved direct project callees, effects and property risks |
 | `diagnostics ROOT` | Syntax diagnostics and separate partial-extraction locations |
 | `dependency ROOT MODULE NAME [--from FILE] [--require]` | Trace an installed JS/TS export and its calls without scanning the project |

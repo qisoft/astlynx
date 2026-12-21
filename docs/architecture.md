@@ -50,7 +50,7 @@ Inspect `memory.tree_mib` and `memory.source` in JSON from `doctor`, `index`, `s
 
 ## Syntax recovery
 
-Tree-sitter provides facts. For TypeScript and TSX files with an error or missing node, Oxc independently parses the source. When Oxc accepts the file, diagnostics return the recovery positions in partial_extraction with a separate coverage_truncated flag. The affected subtree can still lack facts. When both parsers report problems, the syntax candidates retain Tree-sitter locations. Depth-limit sites always indicate partial extraction. Parser fact version 5 invalidates older cached traces on the next scan.
+Tree-sitter provides facts. For TypeScript and TSX files with an error or missing node, Oxc independently parses the source. When Oxc accepts the file, diagnostics return the recovery positions in partial_extraction with a separate coverage_truncated flag. The affected subtree can still lack facts. When both parsers report problems, the syntax candidates retain Tree-sitter locations. Depth-limit sites always indicate partial extraction. Parser fact version 6 invalidates older cached traces on the next scan and adds [JS and TS behavior annotations](inspect.md#js-and-ts-evidence).
 
 ## Evidence
 

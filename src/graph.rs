@@ -172,6 +172,7 @@ impl Graph<'_> {
                         | "callees"
                         | "path"
                         | "explain"
+                        | "inspect"
                         | "effects"
                         | "purity"
                         | "determinism"
@@ -209,6 +210,7 @@ impl Graph<'_> {
             "callers" | "impact" | "callees" => {
                 return edges::Edges::new(self).query(q, file.as_deref(), limit);
             }
+            "inspect" => return self.inspect(q, file, limit),
             "path" | "explain" => return self.trace(q, file, limit),
             "effects" | "purity" | "determinism" | "idempotence" | "transactions"
             | "invariants" => return self.effects(name, None, file, false, None),
@@ -321,7 +323,18 @@ impl Graph<'_> {
             } else {
                 vec![]
             };
+            let mut annotations = std::collections::HashMap::new();
+            if self.family(strv(d, "path")) == Some("ecmascript") {
+                let facts = self.rows("behavior", "", scope, 257)?;
+                truncated |= facts.len() > 256;
+                for meta in facts {
+                    let pos = (meta["line"].as_u64(), meta["column"].as_u64());
+                    annotations.insert(pos, serde_json::from_str::<Value>(strv(&meta, "detail"))?);
+                }
+            }
             for kind in [
+                "boundary",
+                "parameter_call",
                 "effect",
                 "model",
                 "diagnostics",
@@ -343,6 +356,24 @@ impl Graph<'_> {
                     let expr = strv(&site, "detail");
                     let mut path = chain.clone();
                     path.push(json!({"from":symbol,"via":expr,"path":site["path"],"line":site["line"],"column":site["column"]}));
+                    if let Some(meta) =
+                        annotations.get(&(site["line"].as_u64(), site["column"].as_u64()))
+                    {
+                        let step = path.last_mut().unwrap();
+                        for key in ["scope", "target", "timing", "condition"] {
+                            if let Some(v) = meta.get(key) {
+                                step[key] = v.clone();
+                            }
+                        }
+                        if meta["array_mutator"] == true && kind == "calls" {
+                            events.push(json!({"kind":"mutation.array","chain":path,"evidence":"inferred","reason":"array parameter mutator"}));
+                            continue;
+                        }
+                    }
+                    if matches!(kind, "parameter_call" | "boundary") {
+                        events.push(json!({"kind":if kind=="parameter_call"{"dispatch"}else{"factory"},"chain":path,"evidence":"unknown","reason":if kind=="parameter_call"{"parameter callback"}else{"factory result not resolved"}}));
+                        continue;
+                    }
                     if !matches!(kind, "calls" | "imported") {
                         events.push(json!({"kind":target,"chain":path,"evidence":match kind{"effect"=>"proven","model"=>"inferred",_=>"unknown"},"reason":"syntax at site only; execution and visibility unproven"}));
                         continue;
@@ -455,7 +486,16 @@ impl Graph<'_> {
                 count <= 1
             });
         }
-        let has = |names: &[&str]| events.iter().any(|e| names.contains(&strv(e, "kind")));
+        let has = |names: &[&str]| {
+            events.iter().any(|e| {
+                let local = e["chain"]
+                    .as_array()
+                    .and_then(|c| c.last())
+                    .is_some_and(|s| s["scope"] == "local");
+                names.contains(&strv(e, "kind"))
+                    && !(local && strv(e, "kind").starts_with("mutation."))
+            })
+        };
         let contract = if request.is_some() {
             &Value::Null
         } else {
@@ -473,6 +513,7 @@ impl Graph<'_> {
                     "event",
                     "mutation.increment",
                     "mutation.assign",
+                    "mutation.array",
                     "mutation.compound",
                     "db.read",
                     "fs.read",
@@ -480,7 +521,7 @@ impl Graph<'_> {
                     "random",
                     "error",
                 ]) {
-                    Some("possible observable effect or local mutation")
+                    Some("possible observable effect or mutation")
                 } else {
                     None
                 },

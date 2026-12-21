@@ -5,7 +5,7 @@ fn site(file: &str, line: usize, column: usize) -> Value {
     json!({"file":file,"line":line,"column":column,"old":"old","new":"longer"})
 }
 
-fn mcp(s: &Sandbox, args: Value, failed: bool) -> Value {
+pub(super) fn mcp(s: &Sandbox, args: Value, failed: bool) -> Value {
     let mut child = s
         .cmd()
         .arg("mcp")

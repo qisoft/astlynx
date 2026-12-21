@@ -1,3 +1,4 @@
+mod behavior;
 mod receiver;
 use crate::languages::{Language as Dialect, Syntax};
 use anyhow::Result;
@@ -212,9 +213,11 @@ pub(crate) fn extract(root: Node, s: &str, m: &Dialect, scope: &str) -> Result<V
     let mut visitor = Visitor {
         source: s,
         syntax: &m.package.syntax,
+        effects: &m.package.effects,
         meta: &m.package.meta,
         captures,
         classes: receiver::Classes::default(),
+        bindings: Default::default(),
         out: &mut out,
         owners: analyzer.map(|_| &mut owners),
     };
@@ -228,9 +231,11 @@ pub(crate) fn extract(root: Node, s: &str, m: &Dialect, scope: &str) -> Result<V
 struct Visitor<'a> {
     source: &'a str,
     syntax: &'a Syntax,
+    effects: &'a crate::languages::Effects,
     meta: &'a crate::languages::Manifest,
     captures: Captures,
     classes: receiver::Classes,
+    bindings: behavior::Bindings,
     out: &'a mut Vec<Fact>,
     owners: Option<&'a mut Vec<(std::ops::Range<usize>, String)>>,
 }
@@ -249,6 +254,11 @@ impl Visitor<'_> {
                 f.owner = scope.to_owned();
                 self.out.push(f);
             }
+        }
+        let js = self.meta.family == "ecmascript";
+        if js && depth <= 256 {
+            self.bindings.record(n, s);
+            self.bindings.describe(n, s, scope, self.effects, self.out);
         }
         let mut add = |kind, name: &str, node: Node, detail: &str| {
             self.out.push(fact(kind, name, node, detail, scope))
@@ -297,7 +307,12 @@ impl Visitor<'_> {
                 .or_else(|| field("macro"))
                 .or_else(|| field("type"));
             let expr = f.map_or("?", |v| raw(v, s));
-            add("calls", last(expr), f.unwrap_or(n), expr);
+            let kind = if js && self.bindings.callback(n, expr) {
+                "parameter_call"
+            } else {
+                "calls"
+            };
+            add(kind, last(expr), f.unwrap_or(n), expr);
             if self.meta.family == "ecmascript" && expr.starts_with("this") {
                 if let Some(target) = self.classes.target(n, s) {
                     add("this_target", last(expr), f.unwrap_or(n), target);

@@ -255,7 +255,7 @@ pub fn refresh(
             continue;
         }
         let stamp = format!(
-            "5:{}:{}:{}:{}:{}:{}:{}",
+            "6:{}:{}:{}:{}:{}:{}:{}",
             module.key,
             meta.ino(),
             meta.len(),
@@ -345,7 +345,7 @@ pub fn refresh(
     skipped.sort();
     let paths = Arc::new(inputs.resolve(root, &mut context)?);
     let config = hash(&serde_json::to_vec(&(
-        6,
+        7,
         &baseline_key,
         context,
         &skipped,
@@ -444,7 +444,7 @@ pub fn refresh(
 }
 
 pub(crate) fn blob_id(module: &languages::Language, bytes: &[u8]) -> String {
-    format!("5:{}:{}", module.key, hash(bytes))
+    format!("6:{}:{}", module.key, hash(bytes))
 }
 
 pub(crate) fn store_blob(
@@ -464,6 +464,9 @@ pub(crate) fn store_blob(
                 | "calls"
                 | "effect"
                 | "model"
+                | "behavior"
+                | "boundary"
+                | "parameter_call"
                 | "library_model"
                 | "diagnostics"
                 | "imports"

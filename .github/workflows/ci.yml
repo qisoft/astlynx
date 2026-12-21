@@ -31,6 +31,11 @@ jobs:
       - run: cargo build --locked --release
       - run: python3 scripts/plugins.py
       - run: npm install --prefix "$RUNNER_TEMP/servers" typescript@5.9.3 typescript-language-server@6.1.0 pyright@1.1.414
+      - name: Check symbol comprehension without model calls
+        run: |
+          command -v rg || sudo apt-get install -y ripgrep
+          python3 -m unittest discover -s scripts -p 'test_comprehension.py'
+          python3 scripts/comprehension.py
       - name: Test public rename with scripted decisions and real tools
         run: |
           command -v rg || sudo apt-get install -y ripgrep

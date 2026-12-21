@@ -21,8 +21,8 @@ astlynx impact ABS_ROOT --handle HANDLE [--item N]
 astlynx rename ABS_ROOT --handle HANDLE [--item N] NEW_NAME (preview only)";
 
 pub fn extend_schema(fields: &mut Value) {
-    fields["save_result"] = json!({"type":"boolean","description":"Save a symbols or definitions page in the daemon for up to 10 minutes. Returns handle on nonempty pages."});
-    fields["handle"] = json!({"type":"string","pattern":"^R[0-9a-f]{16}$","description":"Use a saved declaration with expand, impact or rename preview in the same absolute root. Omit name, file, line and column."});
+    fields["save_result"] = json!({"type":"boolean","description":"Save an inspect, symbols or definitions page in the daemon for up to 10 minutes. Returns handle on nonempty pages."});
+    fields["handle"] = json!({"type":"string","pattern":"^R[0-9a-f]{16}$","description":"Use a saved declaration with expand, inspect, impact or rename preview in the same absolute root. Omit name, file, line and column."});
     fields["item"] = json!({"type":"integer","minimum":1,"maximum":500,"description":"1-based saved declaration. Required for multiple or truncated results."});
 }
 
@@ -32,8 +32,8 @@ pub fn validate(q: &Value) -> Result<()> {
         ensure!(save.is_boolean(), "save_result must be boolean");
         if save == true {
             ensure!(
-                matches!(op, "symbols" | "definitions"),
-                "save_result requires symbols or definitions"
+                matches!(op, "symbols" | "definitions" | "inspect"),
+                "save_result requires symbols, definitions or inspect"
             );
             ensure!(q["watch"] != true, "cannot save a watched result");
         }
@@ -46,8 +46,8 @@ pub fn validate(q: &Value) -> Result<()> {
         return Ok(());
     }
     ensure!(
-        matches!(op, "expand" | "impact" | "rename"),
-        "handle requires expand, impact or rename preview"
+        matches!(op, "expand" | "impact" | "rename" | "inspect"),
+        "handle requires expand, inspect, impact or rename preview"
     );
     ensure!(
         q["watch"] != true
@@ -180,7 +180,7 @@ pub(crate) fn resolve(c: &Connection, root: &str, q: &Value, row: &Value) -> Res
     let mut resolved = q.clone();
     resolved["file"] = json!(path);
     resolved["name"] = json!(name);
-    if q["op"] == "impact" {
+    if q["op"] == "impact" || q["op"] == "inspect" {
         // Graph impact is scoped by path and name, not declaration position.
         let count: usize = c.query_row(
             "SELECT count(*) FROM files f JOIN blobs b ON b.id=f.blob JOIN facts t ON t.blob=b.seq
@@ -190,7 +190,8 @@ pub(crate) fn resolve(c: &Connection, root: &str, q: &Value, row: &Value) -> Res
         )?;
         ensure!(
             count == 1,
-            "ambiguous impact: multiple declarations in selected file"
+            "ambiguous {}: multiple declarations in selected file",
+            strv(q, "op")
         );
     } else if q["op"] == "rename" {
         let blob: String = c.query_row(

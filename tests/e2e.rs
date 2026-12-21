@@ -19,6 +19,8 @@ mod edit;
 mod find;
 #[path = "cases/graph.rs"]
 mod graph;
+#[path = "cases/inspect.rs"]
+mod inspect;
 #[path = "cases/route.rs"]
 mod route;
 

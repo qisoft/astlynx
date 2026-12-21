@@ -83,6 +83,8 @@ root="$(git rev-parse --show-toplevel)"
 
 | Question | Command |
 | --- | --- |
+| What could happen on retry? | [`astlynx inspect "$root" checkout --intent retry`](docs/inspect.md) |
+| What does it depend on and what can it change? | `astlynx inspect "$root" checkout --select dependencies,mutations` |
 | Where is this defined? | `astlynx definitions "$root" checkout` |
 | Who calls it directly? | `astlynx callers "$root" checkout` |
 | What does it call? | `astlynx callees "$root" checkout` |

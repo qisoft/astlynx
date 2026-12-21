@@ -27,7 +27,7 @@ For MCP, call the `astlynx` tool with an absolute root. The default response is 
 
 **Rename is analysis only.** It accepts no replacement, produces no edits or approval token, and never invokes an LSP rename. Verify the intended definition, aliases, strings and dynamic uses before making a change.
 
-The lexical probe accepts a case-sensitive name of 1–180 alphanumeric characters, underscores or dollar signs. These same characters define word boundaries. The probe reads UTF-8 files with installed parser extensions, respects local ignore rules and standard Astlynx directory exclusions, and skips symlinks. It runs without opening the graph database. Ignored tracked files can appear in the graph even when absent from the probe.
+The lexical probe accepts a case-sensitive name of 1–180 alphanumeric characters, underscores or dollar signs. These same characters define word boundaries. The probe reads UTF-8 files with installed parser extensions, respects local ignore rules and standard Astlynx directory exclusions, and skips symlinks. The probe itself runs without opening the graph database. If the scan is incomplete and finds zero hits, an already indexed root falls back to a graph refresh. A root without an index keeps the partial lexical result. Ignored tracked files can appear in the graph even when absent from the probe.
 
 More than eight matches, multiple likely declarations, or repeated hits without a clear declaration trigger a normal graph refresh. Declaration hints use keywords and method-like signatures. They can miss collisions or match comments. The thresholds are heuristics. For example, a single declaration plus one call can stay lexical, while two declarations of the same name can switch to the graph even with `--limit 1`.
 
