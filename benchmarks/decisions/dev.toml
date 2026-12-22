@@ -251,14 +251,15 @@ Fix it. Repeated quotes must still be served from the cache while nothing change
 [task.test]
 code = '''
 import * as p from './src/pricing'
-let sets = 0
-const set = Map.prototype.set
-Map.prototype.set = function (k, v) { if (typeof v === 'number') sets++; return set.call(this, k, v) }
+let priced = 0
+const round = Math.round
+Math.round = (x) => { priced++; return round(x) }
 await check('fresh', () => equal(p.quote('pen', 1), 240))
-await check('cached', () => { sets = 0; equal(p.quote('pen', 1), 240); equal(sets, 0) })
+await check('priced once', () => { priced = 0; p.quote('lamp', 3); equal(priced > 0, true) })
+await check('cached', () => { priced = 0; equal(p.quote('pen', 1), 240); equal(priced, 0) })
 await check('surcharge applies', () => { p.applySurcharge(10); equal(p.quote('pen', 1), 250) }, true)
 await check('line total', () => { p.applySurcharge(20); equal(p.lineTotal([{ sku: 'pen', quantity: 1 }, { sku: 'book', quantity: 1 }]), 260 + 1820) }, true)
-await check('same value keeps cache', () => { p.quote('pen', 1); sets = 0; p.applySurcharge(20); equal(p.quote('pen', 1), 260); equal(sets, 0) })
+await check('same value keeps cache', () => { p.quote('pen', 1); priced = 0; p.applySurcharge(20); equal(p.quote('pen', 1), 260); equal(priced, 0) })
 await check('back again', () => { p.applySurcharge(0); equal(p.quote('pen', 1), 240) }, true)
 await check('net price', () => equal(p.netPrice('pen', 10), 1900))
 '''
@@ -269,6 +270,10 @@ new = '''
   if (surcharge === cents) return
   surcharge = cents
   forgetQuotes()'''
+[[task.mutant]]
+file = "src/pricing.ts"
+old = "  if (known !== undefined) return known"
+new = ""
 
 [[task]]
 id = "d09-reserve-race"

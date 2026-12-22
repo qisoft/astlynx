@@ -9,29 +9,56 @@ import random
 from collections import defaultdict
 from pathlib import Path
 
+import decision_tasks
+
 GATE = {
     "relative_total": -0.20,   # combined point estimate for all tokens per success
     "interval": 0.95,
     "rg_regression": 0.10,     # new may not cost this much more than rg
-    "minimum_tasks": 20,
     "minimum_trials": 3,
 }
+PROVIDERS = ("codex", "claude")
+GATE_ARMS = ("base", "new", "rg")
 METRICS = ("total", "uncached", "source_lines", "turns", "tool_calls", "elapsed_ms")
 
 
+class Mismatch(ValueError):
+    """The journals cannot be read as one experiment."""
+
+
+def merge(whole, part, path):
+    """Extend one header by another. Tables may cover different names but must agree on shared ones."""
+    for key, value in part.items():
+        if key in ("arms", "trials", "seed"):
+            continue
+        known = whole.setdefault(key, value)
+        if isinstance(known, dict) and isinstance(value, dict):
+            if clash := [k for k in known.keys() & value.keys() if known[k] != value[k]]:
+                raise Mismatch(f"{path}: {key} differ for {', '.join(sorted(clash))}")
+            whole[key] = {**known, **value}
+        elif known != value:
+            raise Mismatch(f"{path}: another {key}")
+
+
 def read(paths):
-    rows, config = {}, []
-    lost = []
+    rows, lost, config = {}, {}, {}
     for path in paths:
+        head = None
         for line in Path(path).read_text().splitlines():
             row = json.loads(line)
             if row["type"] == "config":
-                config.append(row["config"])
-            elif row["status"] == "infrastructure":
-                lost.append(row)
-            else:
-                rows[row["key"]] = row
-    return list(rows.values()), lost, config
+                head = row["config"]
+                merge(config, head, path)
+                continue
+            if head is None:
+                raise Mismatch(f"{path}: an attempt without a header")
+            if row["arm"] not in head["arms"] or row["model"] != head["models"][row["provider"]]:
+                raise Mismatch(f"{path}: {row['key']} does not belong to its header")
+            if row["status"] == "infrastructure":
+                lost[json.dumps(row, sort_keys=True)] = row
+            elif rows.setdefault(row["key"], row) != row:
+                raise Mismatch(f"{path}: {row['key']} has two results")
+    return list(rows.values()), list(lost.values()), config
 
 
 def value(row, metric):
@@ -56,14 +83,22 @@ def per_success(attempts, metric):
     return total / passed if passed else float("inf")
 
 
+def change(new, base):
+    """Relative change. Without a usable base there is no evidence of a saving."""
+    if new == base != float("inf"):
+        return 0.0
+    if base in (0, float("inf")):
+        return float("inf")
+    return new / base - 1
+
+
 def effect(data, sample, metric, new, base):
     """Equal weight per provider: mean of (new per success / base per success - 1)."""
     ratios = []
     for arms in data.values():
         a = [r for t in sample for r in arms[new][t]]
         b = [r for t in sample for r in arms[base][t]]
-        low = per_success(b, metric)
-        ratios.append(per_success(a, metric) / low - 1 if low not in (0, float("inf")) else float("nan"))
+        ratios.append(change(per_success(a, metric), per_success(b, metric)))
     return sum(ratios) / len(ratios)
 
 
@@ -88,7 +123,7 @@ def interval(data, names, metric, new, base, repeats=10000, seed=7):
                 cost = sum(cells[provider, arm, t][0] for t in sample)
                 won = sum(cells[provider, arm, t][1] for t in sample)
                 total[arm] = cost / won if won else float("inf")
-            ratios.append(total[new] / total[base] - 1 if total[base] != float("inf") else float("inf"))
+            ratios.append(change(total[new], total[base]))
         draws.append(sum(ratios) / len(ratios))
     draws.sort()
     tail = (1 - GATE["interval"]) / 2
@@ -147,35 +182,47 @@ def compare(data, new, base):
         if both:
             out[provider]["paired_successes"] = len(both)
             out[provider]["paired_total"] = (
-                sum(wins[new][k]["total_tokens"] for k in both) / sum(wins[base][k]["total_tokens"] for k in both) - 1)
+                change(*(sum(wins[arm][k]["total_tokens"] for k in both) for arm in (new, base))))
     return out
 
 
-def gate(data, rows):
-    """Every condition from docs/decision-benchmark.md that a journal can decide."""
-    held = group([r for r in rows if r["set"] == "heldout"])
-    checks = {}
-    main = compare(data, "new", "base")
-    tasks = main["tasks"]
-    enough = tasks >= GATE["minimum_tasks"] and all(
-        len(arms[a][t]) >= GATE["minimum_trials"] for arms in data.values() for a in ("new", "base") for t in arms["base"])
-    checks["complete paired data for at least 20 tasks and 3 trials"] = enough and len(data) == 2
-    if not enough:
-        return checks, main, {}
-    for label, result in (("all tasks", main), ("held-out tasks", compare(held, "new", "base"))):
+def gaps(data, expected):
+    """Cells without exactly the trials that the whole run has."""
+    trials = {r["trial"] for arms in data.values() for by in arms.values() for rows in by.values() for r in rows}
+    trials |= set(range(1, GATE["minimum_trials"] + 1))
+    return [
+        f"{task}/{provider}/{arm}"
+        for provider in PROVIDERS for arm in GATE_ARMS for task in sorted(expected)
+        if sorted(r["trial"] for r in data[provider][arm][task]) != sorted(trials)
+    ]
+
+
+def gate(rows, expected):
+    """Every condition from docs/decision-benchmark.md that a journal can decide.
+
+    `expected` maps every task of the protocol to its set. Nothing is compared
+    until each of them has all trials for both providers and all gate arms.
+    """
+    data = group([r for r in rows if r["task"] in expected and r["arm"] in GATE_ARMS])
+    missing = gaps(data, expected)
+    checks = {"every task has all trials for both providers in base, new and rg": not missing}
+    if missing:
+        return checks, missing
+    held = group([r for rs in data.values() for by in rs.values() for cell in by.values() for r in cell
+                  if expected[r["task"]] == "heldout"])
+    for label, part in (("all tasks", data), ("held-out tasks", held)):
+        result = compare(part, "new", "base")
         checks[f"{label}: total tokens per success fall by 20% or more"] = result["total"]["change"] <= GATE["relative_total"]
         checks[f"{label}: 95% interval of the change is below zero"] = result["total"]["high"] < 0
         checks[f"{label}: the saving remains without cache reads"] = result["uncached"]["change"] < 0
         checks[f"{label}: source lines per success fall"] = result["source_lines"]["change"] < 0
-        for provider in ("codex", "claude"):
+        for provider in PROVIDERS:
             one = result[provider]
             checks[f"{label}: {provider} accuracy is not lower"] = one["pass_new"] >= one["pass_base"]
             checks[f"{label}: {provider} unsafe answers do not increase"] = one["unsafe_new"] <= one["unsafe_base"]
-    if all("rg" in arms for arms in data.values()):
-        checks["not materially more expensive than rg"] = compare(data, "new", "rg")["total"]["change"] <= GATE["rg_regression"]
-    else:
-        checks["not materially more expensive than rg"] = False
-    return checks, main, compare(held, "new", "base")
+        rg = compare(part, "new", "rg")["total"]["change"]
+        checks[f"{label}: not materially more expensive than rg"] = rg <= GATE["rg_regression"]
+    return checks, missing
 
 
 def percent(x):
@@ -190,7 +237,10 @@ def main():
     parser.add_argument("--gate", action="store_true")
     parser.add_argument("--tasks", action="store_true")
     args = parser.parse_args()
-    rows, lost, _ = read(args.journals)
+    try:
+        rows, lost, config = read(args.journals)
+    except Mismatch as error:
+        raise SystemExit(f"journals do not belong together: {error}") from error
     data = group(rows)
     print("\n".join(table(data)))
     print(f"\nInfrastructure failures outside the counts: {len(lost)}, "
@@ -213,8 +263,12 @@ def main():
                          for arm, by in sorted(arms.items()) if by.get(task)]
                 print(f"{provider} {task}: " + " | ".join(cells))
     if args.gate:
-        checks, _, _ = gate(data, rows)
+        protocol = decision_tasks.load()
+        checks, missing = gate(rows, {t["id"]: t["set"] for t in protocol})
+        checks["the journal was made with the current tasks"] = config["tasks"] == decision_tasks.digests(protocol)
         print()
+        if missing:
+            print(f"{len(missing)} incomplete cells, such as {', '.join(missing[:5])}")
         for name, ok in checks.items():
             print(f"{'PASS' if ok else 'FAIL'} {name}")
         print("GO" if all(checks.values()) else "NO-GO")

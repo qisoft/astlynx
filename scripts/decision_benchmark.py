@@ -212,6 +212,7 @@ class Tools:
         self.project, self.task, self.arm, self.row = project, task, arm, row
         self.lsp = None
         self.shown = {}
+        self.pending = []
 
     def run(self, args, *, codes=(0,), arm=None, timeout=300):
         done = subprocess.run(
@@ -240,21 +241,32 @@ class Tools:
             )
         return self.lsp
 
-    def track(self, path, lines, kind):
-        """Count shown source lines once per response, and again when they repeat."""
-        seen = self.shown.setdefault(path, set())
-        fresh = set(lines) - seen
-        self.row["source_lines"] += len(lines)
-        self.row[f"{kind}_lines"] += len(lines)
-        self.row["repeated_lines"] += len(lines) - len(fresh)
-        seen |= fresh
+    def deliver(self, action):
+        """Run an action, cut its output and count the source lines that the model receives."""
+        self.pending = []
+        result, kept = self.invoke(action), None
+        data = result.encode()
+        if len(data) > OUTPUT_BYTES:
+            result = data[:OUTPUT_BYTES].decode(errors="ignore")
+            kept = result.count("\n") + 1
+            result += "\n... output cut"
+        for row, path, line, kind in self.pending:
+            if kept is not None and row >= kept:
+                continue
+            seen = self.shown.setdefault(path, set())
+            self.row["source_lines"] += 1
+            self.row[f"{kind}_lines"] += 1
+            self.row["repeated_lines"] += line in seen
+            seen.add(line)
+        return result
 
     def read(self, path, first=1, last=None):
         if type(first) is not int or first < 1 or (last is not None and (type(last) is not int or last < first)):
             raise ToolError("expected 1-based line numbers")
         lines = self.project.file(path).read_text(errors="replace").splitlines()
         stop = min(len(lines), first + READ_LINES - 1, last or len(lines))
-        self.track(str(path), range(first, stop + 1), "read")
+        shown = str(self.project.file(path).relative_to(self.project.root))
+        self.pending = [(i, shown, line, "read") for i, line in enumerate(range(first, stop + 1))]
         self.row["reads"] += 1
         text = "\n".join(f"{i}:{lines[i - 1]}" for i in range(first, stop + 1))
         if stop < (last or len(lines)) and stop < len(lines):
@@ -269,10 +281,9 @@ class Tools:
             args += ["-g", glob]
         rows = self.run([*args, "-e", pattern, "."], codes=(0, 1)).splitlines()
         self.row["searches"] += 1
-        for row in rows[:SEARCH_LINES]:
-            hit = re.match(r"(?:\./)?(.+?):(\d+):", row)
-            if hit:
-                self.track(hit[1], [int(hit[2])], "search")
+        for i, row in enumerate(rows[:SEARCH_LINES]):
+            if hit := re.match(r"(?:\./)?(.+?):(\d+):", row):
+                self.pending.append((i, hit[1], int(hit[2]), "search"))
         text = "\n".join(r.removeprefix("./") for r in rows[:SEARCH_LINES])
         if len(rows) > SEARCH_LINES:
             text += f"\n... {len(rows) - SEARCH_LINES} more lines. Narrow the pattern or glob."
@@ -320,11 +331,11 @@ class Tools:
     def embedded(self, text):
         """Cards mark exact source with a file header followed by `LINE| code`."""
         path = None
-        for line in text.splitlines():
+        for i, line in enumerate(text.split("\n")):
             if head := re.match(r"source (\S+?):\d+", line):
                 path = head[1]
             elif path and (hit := re.match(r"\s*(\d+)\| ?", line)):
-                self.track(path, [int(hit[1])], "embedded")
+                self.pending.append((i, path, int(hit[1]), "embedded"))
 
     def semantic(self, op, *args):
         self.row["lsp_queries"] += 1
@@ -420,10 +431,7 @@ def converse(tools, task, arm, row, decide):
         parts = []
         for action in actions:
             row["tool_calls"] += 1
-            result = tools.invoke(action)
-            data = result.encode()
-            if len(data) > OUTPUT_BYTES:
-                result = data[:OUTPUT_BYTES].decode(errors="ignore") + "\n... output cut"
+            result = tools.deliver(action)
             row["tool_bytes"] += len(result.encode())
             row["actions"].append([action[0], *[a for a in action[1:] if action[0] != "replace"]][:4])
             parts.append(result if len(actions) == 1 else f"[{action[0]} {action[1] if len(action) > 1 else ''}]\n{result}")
@@ -493,7 +501,8 @@ def fingerprint(options, selected):
     here = Path(__file__).parent
     return {
         "protocol": PROTOCOL,
-        "tasks": hashlib.sha256(json.dumps(selected, sort_keys=True).encode()).hexdigest(),
+        "tasks": tasks.digests(selected),
+        "projects": {name: tasks.identity(name) for name in sorted({t["project"] for t in selected})},
         "driver": tasks.digest([here / f"{n}.py" for n in (
             "decision_benchmark", "decision_tasks", "benchmark_session", "benchmark_tools", "benchmark_providers")]),
         "binaries": {k: hashlib.sha256(Path(v).read_bytes()).hexdigest() for k, v in options.binaries.items()},
@@ -613,6 +622,8 @@ def main():
     selected = [t for t in tasks.load(options.sets) if not options.task or t["id"] in options.task]
     if not selected:
         raise SystemExit("no tasks selected")
+    if any(t["kind"] == "edit" for t in selected) and not tasks.sandboxed():
+        raise SystemExit("edits by a model only run in a sandbox, which this machine does not offer")
     raise SystemExit(0 if run(options, selected) else 1)
 
 

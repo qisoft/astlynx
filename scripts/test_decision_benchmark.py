@@ -1,9 +1,11 @@
 import json
+import subprocess
 import tempfile
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import decision_benchmark as bench
 import decision_report as report
@@ -41,10 +43,55 @@ class Tasks(unittest.TestCase):
         self.assertEqual(grade({"a": "unknown", "n": 1}), "unsafe")
         self.assertEqual(grade({"a": "yes"}), "wrong")
         self.assertEqual(grade([]), "wrong")
+        self.assertEqual(grade({"n": 2}), "wrong")
         check = lambda ok, safety: {"name": "x", "ok": ok, "safety": safety}
         self.assertEqual(tasks.grade_edit({"checks": [check(True, True)]})[0], "pass")
         self.assertEqual(tasks.grade_edit({"checks": [check(False, True)]})[0], "unsafe")
         self.assertEqual(tasks.grade_edit({"build": "x"})[0], "wrong")
+
+    def test_one_spelling_for_submitted_expected_and_unsafe_values(self):
+        task = {"expected": {"f": "sendMail()", "n": 2}, "unsafe": {"f": ["Send Report"], "n": [1]}}
+        grade = lambda **answer: tasks.grade_decision(task, {"f": "sendmail", "n": 2, **answer})[0]
+        self.assertEqual(grade(), "pass")
+        self.assertEqual(grade(f=" SENDMAIL() "), "pass")
+        self.assertEqual(grade(f=" send  report "), "unsafe")
+        self.assertEqual(grade(n=" 1 "), "unsafe")
+        self.assertEqual(grade(n="+2"), "pass")
+        self.assertEqual(grade(f=" Unknown"), "abstain")
+        self.assertEqual(grade(f=None), "wrong")
+
+    def test_model_code_needs_a_sandbox(self):
+        with mock.patch.object(tasks, "sandboxed", return_value=False):
+            with self.assertRaises(RuntimeError):
+                tasks.sandbox(["node"], "/tmp")
+            self.assertEqual(tasks.sandbox(["node"], "/tmp", trusted=True), ["node"])
+
+    def test_working_copies_hold_the_pinned_tree_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "corpora/demo"
+            (repo / "src").mkdir(parents=True)
+            git = lambda *args: subprocess.run(
+                ["git", "-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false",
+                 "-C", str(repo), *args],
+                check=True, capture_output=True, text=True).stdout.strip()
+            git("init", "-q")
+            (repo / "src/a.ts").write_text("one\n")
+            (repo / "other.ts").write_text("two\n")
+            git("add", ".")
+            git("commit", "-qm", "x")
+            sha = git("rev-parse", "HEAD")
+            (repo / "src/a.ts").write_text("changed\n")
+            (repo / "src/answer.ts").write_text("untracked\n")
+            status = git("status", "--porcelain")
+            for keep, files in (([], ["other.ts", "src/a.ts"]), (["src"], ["src/a.ts"])):
+                out = Path(tmp) / f"out{len(files)}"
+                info = {"sha": sha, **({"keep": keep} if keep else {})}
+                with mock.patch.dict(tasks.PROJECTS, demo=info):
+                    tasks.materialize("demo", Path(tmp) / "corpora", out)
+                found = sorted(str(p.relative_to(out)) for p in out.rglob("*") if p.is_file())
+                self.assertEqual(found, files)
+                self.assertEqual((out / "src/a.ts").read_text(), "one\n")
+            self.assertEqual(git("status", "--porcelain"), status)
 
 
 class Driver(unittest.TestCase):
@@ -109,6 +156,19 @@ class Driver(unittest.TestCase):
         self.assertEqual((row["source_lines"], row["repeated_lines"]), (6, 2))
         self.assertIn("no such project file", self.seen[2])
 
+    def test_lines_behind_the_cut_are_not_counted(self):
+        task = next(t for t in tasks.load(["dev"]) if t["id"] == "d02-cache-price")
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            project = bench.Project(tmp, "orders", None, options())
+            row = bench.new_row(options(), task, "rg", "codex", 1)
+            tools = bench.Tools(project, task, "rg", row)
+            with mock.patch.object(bench, "OUTPUT_BYTES", 100):
+                shown = tools.deliver(["read", "src/pricing.ts"])
+            self.assertTrue(shown.endswith("output cut"))
+            self.assertEqual(row["source_lines"], shown.count("\n"))
+            tools.deliver(["read", "./src/pricing.ts", 1, 10])
+            self.assertEqual(row["repeated_lines"], shown.count("\n"))
+
     def test_decision_attempts_cannot_write(self):
         task = next(t for t in tasks.load(["dev"]) if t["id"] == "d02-cache-price")
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
@@ -124,7 +184,7 @@ class Report(unittest.TestCase):
         out = []
         for provider in ("codex", "claude"):
             for i in range(tasks_count):
-                for trial in range(3):
+                for trial in (1, 2, 3):
                     for arm in ("base", "new", "rg"):
                         tokens = new_tokens if arm == "new" else 1000
                         out.append(dict(
@@ -133,21 +193,72 @@ class Report(unittest.TestCase):
                             cache_read_tokens=100, source_lines=tokens // 10, turns=3, tool_calls=2, elapsed_ms=5))
         return out
 
-    def decide(self, rows):
-        checks, _, _ = report.gate(report.group(rows), rows)
-        return checks
+    def decide(self, rows, tasks_count=24):
+        return report.gate(rows, {f"t{i}": "heldout" if i % 2 else "dev" for i in range(tasks_count)})[0]
 
     def test_gate(self):
         self.assertTrue(all(self.decide(self.rows(700)).values()))
         self.assertFalse(all(self.decide(self.rows(850)).values()))
-        self.assertFalse(all(self.decide(self.rows(700, tasks_count=12)).values()))
         unsafe = self.decide(self.rows(700, "unsafe"))
         self.assertFalse(unsafe["all tasks: codex unsafe answers do not increase"])
         self.assertFalse(unsafe["all tasks: codex accuracy is not lower"])
-        partial = [r for r in self.rows(700) if (r["arm"], r["task"], r["trial"]) != ("new", "t3", 2)]
-        self.assertFalse(all(self.decide(partial).values()))
-        without_rg = [r for r in self.rows(700) if r["arm"] != "rg"]
-        self.assertFalse(all(self.decide(without_rg).values()))
+
+    def test_gate_needs_every_cell(self):
+        rows = self.rows(700)
+        self.assertFalse(all(self.decide(self.rows(700, tasks_count=20)).values()))
+        for drop in (
+            lambda r: (r["arm"], r["task"], r["trial"]) == ("new", "t3", 2),
+            lambda r: (r["arm"], r["provider"], r["task"]) == ("rg", "claude", "t5"),
+            lambda r: r["arm"] == "rg", lambda r: r["provider"] == "claude", lambda r: r["trial"] == 3,
+        ):
+            checks = self.decide([r for r in rows if not drop(r)])
+            self.assertEqual(list(checks.values()), [False])
+
+    def test_gate_compares_held_out_tasks_with_rg(self):
+        rows = self.rows(700)
+        for r in rows:
+            if r["arm"] == "rg" and r["set"] == "heldout":
+                r["total_tokens"] = 500
+        checks = self.decide(rows)
+        self.assertTrue(checks["all tasks: not materially more expensive than rg"])
+        self.assertFalse(checks["held-out tasks: not materially more expensive than rg"])
+
+    def test_a_useless_baseline_shows_no_saving(self):
+        rows = self.rows(700)
+        for r in rows:
+            if r["arm"] == "base":
+                r["source_lines"] = 0
+        self.assertFalse(self.decide(rows)["all tasks: source lines per success fall"])
+        for r in rows:
+            if r["arm"] == "base":
+                r["status"] = "wrong"
+        self.assertFalse(self.decide(rows)["all tasks: total tokens per success fall by 20% or more"])
+        self.assertEqual(report.change(0, 0), 0)
+
+    def test_journals_must_belong_together(self):
+        head = {"driver": "d", "models": {"codex": "m"}, "arms": ["new"], "tasks": {"a": "1"}, "binaries": {"new": "x"}}
+        row = {"type": "attempt", "key": "a/codex/new/1", "provider": "codex", "model": "m", "arm": "new",
+               "status": "pass", "total_tokens": 1}
+        with tempfile.TemporaryDirectory() as tmp:
+            def journal(name, rows, **change):
+                path = Path(tmp) / name
+                path.write_text("".join(json.dumps(r) + "\n" for r in rows and [
+                    {"type": "config", "config": {**head, **change}}, *rows]))
+                return path
+            one = journal("one", [row])
+            other = journal("other", [{**row, "key": "b/codex/new/1"}], tasks={"b": "2"})
+            self.assertEqual(len(report.read([one, one, other])[0]), 2)
+            for bad in (
+                journal("binary", [row], binaries={"new": "y"}), journal("driver", [row], driver="e"),
+                journal("task", [row], tasks={"a": "2"}), journal("twice", [{**row, "total_tokens": 2}]),
+                journal("arm", [{**row, "arm": "base"}]),
+            ):
+                with self.assertRaises(report.Mismatch):
+                    report.read([one, bad])
+            bare = Path(tmp) / "bare"
+            bare.write_text(json.dumps(row) + "\n")
+            with self.assertRaises(report.Mismatch):
+                report.read([bare])
 
     def test_failures_stay_in_the_numerator(self):
         rows = [dict(status="pass", total_tokens=10, cache_read_tokens=0), dict(status="wrong", total_tokens=30, cache_read_tokens=0)]

@@ -17,7 +17,7 @@ Every decision has an oracle that runs the project code. Every edit has hidden c
 python3 scripts/decision_tasks.py --corpora "$CORPORA" --tools "$TOOLS"
 ```
 
-`$CORPORA` holds one checkout per project. `$TOOLS` is an npm prefix with esbuild, typescript 5.9.3 and typescript-language-server 6.1.0. Checks run bundled in a separate process with an empty environment. On macOS the process has no network and no access to the home folder.
+`$CORPORA` holds one checkout per project. `$TOOLS` is an npm prefix with esbuild, typescript 5.9.3 and typescript-language-server 6.1.0. Checks run bundled in a separate process with an empty environment. On macOS the process has no network and no access to the home folder. Code that a model edited runs only there. Other systems can validate the tasks, but refuse a live run with edits. Working copies hold the pinned tree, never local changes of the checkout.
 
 ## Arms
 
@@ -44,7 +44,7 @@ The model never sees expected answers, unsafe values, hidden checks or which arm
 - turn_limit. No submission within the limit.
 - infrastructure. A provider or tool process failed. The attempt is repeated at most twice. Its known tokens are reported separately.
 
-Tokens are the provider's own counters. The total is all input including cache reads plus all output, summed over every attempt including failures, divided by passes. Source lines count every line shown by reads, search hits and cards. Repeated lines were already shown in the same session.
+Tokens are the provider's own counters. The total is all input including cache reads plus all output, summed over every attempt including failures, divided by passes. Source lines count every line that a reply delivers from reads, search hits and cards, so lines behind the 48 KiB cut do not count. Repeated lines were already shown in the same session.
 
 ## Order and statistics
 
@@ -64,17 +64,27 @@ The primary comparison is new against base with three trials per task on all 28 
 
 In addition
 
-6. New costs at most 10% more total tokens per success than rg on the same tasks.
+6. New costs at most 10% more total tokens per success than rg, on all tasks and on the held-out tasks alone.
 7. The semantic pair checks, Rust tests and existing benchmarks pass, and navigation on pinned Angular and VS Code shows no material regression in latency, memory or index size.
 8. CI is green and review findings are closed.
 
-A missing cell counts as a failure. After a failed confirmation the held-out set becomes development data. A new confirmation then needs new held-out tasks that are fixed before the next build is measured.
+The gate needs every task of both sets with the same three or more trials for both providers in rg, base and new. A missing cell counts as a failure. A baseline without passes or with zero cost shows no saving. Journals combine only if driver, models, tasks, projects and binaries agree. After a failed confirmation the held-out set becomes development data. A new confirmation then needs new held-out tasks that are fixed before the next build is measured.
+
+## Amendments
+
+All of these were made after the development baseline and before any confirmation run. They make the protocol stricter or fix an instrument. Prompts, the arms and the thresholds did not change. The confirmation runs every arm again with the amended driver.
+
+- One label of the semantic pair “flag passed to a callee” was wrong, as execution showed. It was corrected to one certain send. A pair about values that change on the way was added.
+- d08 accepted a fix that never caches. Its checks now observe that a repeated quote is not priced again, and the validation proves that the uncached variant fails.
+- Submitted, expected and unsafe values now share one normalisation. A dangerous answer in another spelling had counted as merely wrong.
+- The comparison with rg now also has to hold on the held-out tasks alone.
+- The gate requires the complete set of cells, compatible journals and a usable baseline.
+- Source lines are counted after the output limit.
+- Edited code needs a sandbox, and working copies come from the pinned tree.
 
 ## Semantic pairs
 
 [pairs.toml](../benchmarks/decisions/pairs.toml) holds small programs that differ in one decisive fact, such as a repeated send, a default clock or a failure after a write. [decision_pairs.py](../scripts/decision_pairs.py) runs each program in Node 24 to confirm its label, then compares the claims of the card. A missing warning counts as silent and a contradicting claim as wrong. CI requires zero of both.
-
-After the baseline and before any confirmation run, execution showed that one label of the pair “flag passed to a callee” was wrong. It was corrected to one certain send. A pair about values that change on the way was added. Tasks, prompts and the gate did not change.
 
 ## Run
 
