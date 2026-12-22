@@ -13,14 +13,19 @@ impl<'a> Engine<'a, '_, '_> {
         let item = recv.part("[]");
         let iterates = builtin::ITERATORS.contains(&call.name.as_str());
         let mut returned = None;
-        for a in &call.args {
-            let Val::Func(c) = &a.val else { continue };
-            if iterates
-                || matches!(
-                    call.name.as_str(),
-                    "sort" | "toSorted" | "replace" | "replaceAll"
-                )
-            {
+        let compares = matches!(
+            call.name.as_str(),
+            "sort" | "toSorted" | "replace" | "replaceAll"
+        );
+        let before = self.path.clone();
+        for (i, a) in call.args.iter().enumerate() {
+            let Val::Func(c) = &a.val else {
+                if i == 0 && iterates || compares && matches!(a.val, Val::Any(_)) {
+                    self.unknown_callback(call, a, &cx.repeated(false))?;
+                }
+                continue;
+            };
+            if iterates || compares {
                 let args = if call.name.starts_with("reduce") {
                     vec![Arg::unknown(), item.clone()]
                 } else {
@@ -29,6 +34,8 @@ impl<'a> Engine<'a, '_, '_> {
                 returned = Some(self.callback(call, c, &args, &cx.repeated(false), None)?);
             }
         }
+        // The list may be empty, so a throw in the callback ends nothing here.
+        self.path = before;
         if matches!(method, Method::Array | Method::Collection) {
             let link = call.link.clone();
             let evidence = if matches!(recv.val, Val::Object(_)) {
@@ -103,21 +110,73 @@ impl<'a> Engine<'a, '_, '_> {
         Ok(out)
     }
 
+    /// A built-in runs a function that is not fully known.
+    fn unknown_callback(&mut self, call: &Call<'a>, a: &Arg<'a>, cx: &Cx) -> Result<()> {
+        let inner = Call {
+            unit: call.unit.clone(),
+            recv: None,
+            name: a.id.clone(),
+            text: if a.id.is_empty() {
+                "the callback".into()
+            } else {
+                a.id.clone()
+            },
+            raw: a.id.clone(),
+            args: vec![Arg::new(Val::Rest)],
+            link: call.link.clone(),
+            new: false,
+            usage: Use::Value,
+        };
+        match &a.val {
+            Val::Any(all) => {
+                self.alternatives(&inner, &all.clone(), cx, false)?;
+            }
+            _ if a.home == Home::Global => {
+                if self.global(&inner, &a.id, cx)?.is_none() {
+                    self.unresolved(&inner, "callback of a built-in", cx)?;
+                }
+            }
+            _ => {
+                self.unresolved(&inner, "parameter callback", cx)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn promise(&mut self, call: &Call<'a>, cx: &Cx) -> Result<Arg<'a>> {
         let settled = match call.recv.as_ref().map(|r| &r.val) {
             Some(Val::Object(Kind::Promise(inner))) => (**inner).clone(),
             _ => Arg::unknown(),
         };
         let mut result = settled.clone();
+        // One promise either fulfills or rejects.
+        let activation = self.activation();
         for (i, a) in call.args.iter().enumerate() {
             let rejected = call.name == "catch" || i == 1;
-            let mut inner = if rejected {
-                cx.guarded("the promise rejects")
-            } else {
+            let always = call.name == "finally";
+            let mut inner = if always {
                 cx.clone()
+            } else {
+                let text = if rejected {
+                    "the promise rejects"
+                } else {
+                    "the promise fulfills"
+                };
+                cx.under(Guard {
+                    text: text.into(),
+                    at: Some((activation, 0)),
+                    branch: usize::from(rejected),
+                    of: 2,
+                })
             };
-            if call.usage != Use::Awaited {
+            let awaited = matches!(call.usage, Use::Awaited);
+            if awaited && call.name == "then" && call.args.len() == 1 {
+                // The await throws if the promise rejects.
+                inner = cx.clone();
+            }
+            if !awaited {
                 inner.sure = false;
+                inner.once = false;
             }
             match &a.val {
                 Val::Func(c) => {
@@ -192,6 +251,7 @@ impl<'a> Engine<'a, '_, '_> {
                         let settle = Arg::object(Kind::Builtin, "resolve".into(), Home::Local);
                         let before = self.path.clone();
                         self.callback(call, c, &[settle.clone(), settle], cx, None)?;
+                        // A throw in the executor rejects the promise.
                         self.path = before;
                     } else {
                         self.escape(call, cx)?;
@@ -236,8 +296,18 @@ impl<'a> Engine<'a, '_, '_> {
                             fresh: out.fresh,
                             ..Arg::object(Kind::Array, label, Home::Local)
                         };
-                        if let Some(Val::Func(c)) = call.arg(1).map(|a| &a.val) {
-                            self.callback(call, c, &[], &cx.repeated(false), None)?;
+                        if path == "Array.from" {
+                            let before = self.path.clone();
+                            match call.arg(1).map(|a| (a, &a.val)) {
+                                Some((_, Val::Func(c))) => {
+                                    self.callback(call, c, &[], &cx.repeated(false), None)?;
+                                }
+                                Some((a, _)) => {
+                                    self.unknown_callback(call, a, &cx.repeated(false))?
+                                }
+                                None => {}
+                            }
+                            self.path = before;
                         }
                     }
                     "Object.freeze" | "Object.seal" => {
@@ -274,7 +344,7 @@ impl<'a> Engine<'a, '_, '_> {
             "assign" => {
                 let target = call.arg(0).cloned().unwrap_or_else(Arg::unknown);
                 if let Val::Object(Kind::Literal(shape)) = &target.val {
-                    shape.open.set(true);
+                    shape.blur();
                 }
                 let link = call.link.clone();
                 if let Some(step) = self.emit(

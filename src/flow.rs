@@ -35,6 +35,12 @@ const MAX_DEPTH: usize = 8;
 const MAX_FRAMES: usize = 256;
 const MAX_STEPS: usize = 512;
 const MAX_GUARDS: usize = 6;
+/// Nested expressions and statements over all active calls.
+const MAX_NEST: usize = 160;
+/// Expressions evaluated for one card, repeated evaluations included.
+const MAX_WORK: usize = 200_000;
+/// Longest text that constant folding keeps.
+const MAX_TEXT: usize = 4_096;
 
 /// Where an object lives relative to the inspected call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -121,10 +127,24 @@ pub(crate) struct Closure<'a> {
     /// Bindings of the activation that created it.
     scope: Option<Rc<Frame<'a>>>,
     this: Option<Arg<'a>>,
-    called: Cell<bool>,
+    /// Leading arguments fixed by bind.
+    bound: Vec<Arg<'a>>,
+}
+impl<'a> Closure<'a> {
+    fn new(def: Rc<Def<'a>>, scope: Option<Rc<Frame<'a>>>, this: Option<Arg<'a>>) -> Self {
+        Self {
+            def,
+            scope,
+            this,
+            bound: vec![],
+        }
+    }
+    fn given(&self, args: &[Arg<'a>]) -> Vec<Arg<'a>> {
+        self.bound.iter().chain(args).cloned().collect()
+    }
 }
 
-struct Frame<'a> {
+pub(crate) struct Frame<'a> {
     /// Number of the activation. Zero outside of the walked code.
     id: usize,
     unit: Rc<Unit<'a>>,
@@ -134,8 +154,14 @@ struct Frame<'a> {
     returns: RefCell<Vec<Arg<'a>>>,
     active: Cell<bool>,
     module: bool,
+    /// Grows with every change of a binding.
+    version: Cell<u32>,
 }
 impl<'a> Frame<'a> {
+    fn set(&self, id: SymbolId, value: Arg<'a>) {
+        self.version.set(self.version.get() + 1);
+        self.binds.borrow_mut().insert(id, value);
+    }
     fn find(self: &Rc<Self>, id: SymbolId) -> Option<(Rc<Frame<'a>>, Arg<'a>)> {
         let mut at = Some(self.clone());
         while let Some(frame) = at {
@@ -152,8 +178,24 @@ impl<'a> Frame<'a> {
 #[derive(Default)]
 pub(crate) struct Shape<'a> {
     props: RefCell<HashMap<String, Arg<'a>>>,
+    getters: RefCell<HashMap<String, Rc<Closure<'a>>>>,
+    setters: RefCell<HashMap<String, Rc<Closure<'a>>>>,
     /// Other properties may exist.
     open: Cell<bool>,
+}
+impl<'a> Shape<'a> {
+    fn put(&self, name: &str, value: Arg<'a>) {
+        self.getters.borrow_mut().remove(name);
+        self.setters.borrow_mut().remove(name);
+        self.props.borrow_mut().insert(name.to_owned(), value);
+    }
+    /// Other code or an unknown key may have changed every property.
+    fn blur(&self) {
+        self.open.set(true);
+        for value in self.props.borrow_mut().values_mut() {
+            *value = value.clone().join(Arg::unknown());
+        }
+    }
 }
 
 /// Functions that one value may hold.
@@ -193,11 +235,16 @@ pub(crate) enum Val<'a> {
     Num(f64),
     Str(String),
     Func(Rc<Closure<'a>>),
+    /// Any number of further arguments.
+    Rest,
     /// One of several functions. Which one is decided at run time.
     Any(Rc<Choice<'a>>),
     Class(Rc<ClassRef<'a>>),
     Object(Kind<'a>),
 }
+
+/// Marks a source that may or may not differ between calls.
+pub(crate) const MAYBE: &str = "unknown stability of ";
 
 #[derive(Clone)]
 pub(crate) struct Arg<'a> {
@@ -260,10 +307,51 @@ impl<'a> Arg<'a> {
     fn missing(&self) -> Option<bool> {
         match &self.val {
             Val::Undefined => Some(true),
-            Val::Unknown | Val::Any(_) => None,
+            Val::Unknown | Val::Any(_) | Val::Rest => None,
             Val::Object(_) if self.home != Home::Local || !self.exact => None,
             _ => Some(false),
         }
+    }
+    /// Null or undefined, as optional chains and ?? test it.
+    fn nullish(&self) -> Option<bool> {
+        match &self.val {
+            Val::Null => Some(true),
+            _ => self.missing(),
+        }
+    }
+    fn constant(&self) -> bool {
+        matches!(
+            self.val,
+            Val::Undefined
+                | Val::Null
+                | Val::Bool(_)
+                | Val::Num(_)
+                | Val::Str(_)
+                | Val::Func(_)
+                | Val::Class(_)
+        )
+    }
+    /// No branch, alias or unknown part in the value itself.
+    fn exact_text(&self) -> bool {
+        self.exact || matches!(self.val, Val::Object(Kind::Builtin))
+    }
+    /// What a value built from this one depends on. Sources that are merely
+    /// not known to be stable carry the mark MAYBE.
+    fn sources(&self) -> BTreeSet<String> {
+        let mut out = self.fresh.clone();
+        let open = matches!(
+            self.home,
+            Home::Captured | Home::Receiver | Home::Module | Home::Global | Home::Unknown
+        );
+        if open && !self.constant() && out.is_empty() {
+            let name = if self.id.is_empty() {
+                "a value"
+            } else {
+                &self.id
+            };
+            out.insert(format!("{MAYBE}{name}"));
+        }
+        out
     }
     fn describe(&self) -> Option<String> {
         Some(match &self.val {
@@ -504,7 +592,10 @@ impl Cx {
 enum Exit {
     Return,
     Throw,
+    /// Leaves the nearest loop or switch.
     Break,
+    /// Leaves the round of a loop, or more than the nearest construct.
+    Skip,
 }
 
 /// Reachability of the next statement in the current activation.
@@ -513,6 +604,7 @@ struct Path {
     dead: Option<Exit>,
     returned: bool,
     broken: bool,
+    skipped: bool,
     /// Something before may have failed inside a try block with a handler.
     shaky: bool,
     after: Vec<Guard>,
@@ -544,6 +636,8 @@ struct Outcome<'a> {
     inputs: Vec<Input<'a>>,
     value: Arg<'a>,
     diverges: bool,
+    /// Activation numbers used by the steps.
+    ids: std::ops::Range<usize>,
     /// The memo key compares addresses. Keep what they point to.
     #[allow(dead_code)]
     keep: (Rc<Frame<'a>>, Vec<Arg<'a>>),
@@ -560,6 +654,8 @@ pub(crate) struct Engine<'a, 'g, 'db> {
     /// Competing implementations of one call.
     pub candidates: Vec<Value>,
     pub limited: bool,
+    /// An overridden call site reached a callable.
+    pub overridden: bool,
     pub assumed: usize,
     libraries: packages::Libraries<'g>,
     library: HashMap<(String, String, String), Rc<Vec<Value>>>,
@@ -570,7 +666,16 @@ pub(crate) struct Engine<'a, 'g, 'db> {
     stack: Vec<(String, u32)>,
     owner: Vec<String>,
     frames: usize,
+    activations: usize,
+    nest: usize,
+    work: usize,
     silent: usize,
+    /// Receivers of optional calls, which run before the check.
+    gates: Vec<(usize, Span, Cx)>,
+    /// Classes whose instances are being initialized.
+    building: Vec<(String, u32)>,
+    /// Exports that are being resolved.
+    exporting: HashSet<(String, String)>,
     memo: Memo<'a>,
     globals: HashMap<(String, SymbolId), Arg<'a>>,
     /// Every activation. Closures and their frames refer to each other.
@@ -596,6 +701,7 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
             pruned: vec![],
             candidates: vec![],
             limited: false,
+            overridden: false,
             assumed: 0,
             libraries: packages::Libraries::new(
                 graph.modules,
@@ -612,7 +718,13 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
             stack: vec![],
             owner: vec![],
             frames: 0,
+            activations: 0,
+            nest: 0,
+            work: 0,
             silent: 0,
+            gates: vec![],
+            building: vec![],
+            exporting: HashSet::new(),
             memo: Memo::new(),
             globals: HashMap::new(),
             live: vec![],
@@ -624,7 +736,7 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
         self.overrides.insert(from, to);
     }
 
-    pub fn run(&mut self, def: &Rc<Def<'a>>) -> Result<()> {
+    pub fn run(&mut self, def: &Rc<Def<'a>>, scope: Option<Rc<Frame<'a>>>) -> Result<()> {
         let this = def.class.as_ref().map(|c| {
             Arg::object(
                 Kind::Instance(c.clone(), true),
@@ -632,7 +744,7 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
                 Home::Receiver,
             )
         });
-        let frame = self.enter(def, None, this);
+        let frame = self.enter(def, scope, this);
         self.stack.push((def.unit.path.clone(), def.at));
         self.owner.push(def.name.clone());
         self.visited.push(def.clone());
@@ -668,7 +780,7 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
             this
         };
         let frame = Rc::new(Frame {
-            id: self.live.len() + 1,
+            id: self.activation(),
             unit: def.unit.clone(),
             parent: scope,
             binds: Default::default(),
@@ -676,9 +788,16 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
             returns: Default::default(),
             active: Cell::new(true),
             module: false,
+            version: Cell::new(0),
         });
         self.live.push(frame.clone());
         frame
+    }
+
+    /// A number that no earlier decision used.
+    fn activation(&mut self) -> usize {
+        self.activations += 1;
+        self.activations
     }
 
     fn link(&self, unit: &Unit<'a>, span: Span) -> Link {
@@ -739,7 +858,11 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
     }
 
     fn sure(&self, cx: &Cx) -> bool {
-        cx.sure && !self.path.returned && !self.path.broken && !self.path.shaky
+        cx.sure
+            && !self.path.returned
+            && !self.path.broken
+            && !self.path.skipped
+            && !self.path.shaky
     }
 
     /// Evaluate without recording. For lazily needed module constants.

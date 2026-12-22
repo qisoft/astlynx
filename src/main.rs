@@ -23,6 +23,8 @@ mod rename_response;
 mod request;
 mod token_budget;
 
+/// Stack of a request thread. Only touched pages cost memory.
+const STACK: usize = 64 << 20;
 const OPS:&str="batch expand languages index status verify clean compact doctor symbols definitions references types implementations imports callers callees impact diagnostics diff review tests path explain inspect effects purity determinism idempotence transactions invariants dependency lsp edit rename decline apply route find";
 fn home() -> Result<PathBuf> {
     let p =
@@ -107,7 +109,9 @@ fn serve(dir: PathBuf) -> Result<()> {
         let ledger = ledger.clone();
         let count = active.clone();
         count.fetch_add(1, Ordering::AcqRel);
-        thread::spawn(move || {
+        // Deeply nested sources need more than the default stack.
+        let worker = thread::Builder::new().stack_size(STACK);
+        worker.spawn(move || {
             let result = match ledger.query(&q) {
                 Ok(v) => json!({"ok":v}),
                 Err(e) => json!({"error":format!("{e:#}")}),
@@ -115,7 +119,7 @@ fn serve(dir: PathBuf) -> Result<()> {
             let _ = writeln!(stream, "{result}");
             drop(ledger);
             count.fetch_sub(1, Ordering::Release);
-        });
+        })?;
     }
     Ok(())
 }

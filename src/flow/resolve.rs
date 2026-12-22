@@ -20,6 +20,8 @@ pub(super) enum Member<'a> {
 /// What a declaration position refers to.
 pub(crate) enum Item<'a> {
     Callable(Rc<Def<'a>>),
+    /// A variable that holds a function made by other code.
+    Made(Rc<Unit<'a>>, SymbolId, Rc<Closure<'a>>),
     Class(Rc<ClassRef<'a>>),
     Field(Rc<ClassRef<'a>>, String),
     Symbol(Rc<Unit<'a>>, SymbolId),
@@ -206,16 +208,8 @@ impl<'a> Engine<'a, '_, '_> {
                         Some(Expression::CallExpression(_))
                     ) {
                         let value = self.symbol(&unit, symbol)?;
-                        if let Val::Func(c) = &value.val {
-                            let d = &c.def;
-                            return Ok(Some(Item::Callable(Rc::new(Def {
-                                unit: d.unit.clone(),
-                                name: id.name.to_string(),
-                                at: d.at,
-                                span: v.span,
-                                call: d.call.clone(),
-                                class: None,
-                            }))));
+                        if let Val::Func(c) = value.val {
+                            return Ok(Some(Item::Made(unit.clone(), symbol, c)));
                         }
                     }
                     return Ok(Some(Item::Symbol(unit.clone(), symbol)));
@@ -257,7 +251,7 @@ impl<'a> Engine<'a, '_, '_> {
         module: bool,
         this: Option<Arg<'a>>,
     ) -> Rc<Frame<'a>> {
-        Rc::new(Frame {
+        let frame = Rc::new(Frame {
             id: 0,
             unit: unit.clone(),
             parent: None,
@@ -266,7 +260,10 @@ impl<'a> Engine<'a, '_, '_> {
             returns: Default::default(),
             active: Cell::new(false),
             module,
-        })
+            version: Cell::new(0),
+        });
+        self.live.push(frame.clone());
+        frame
     }
 
     /// Value of a binding that no active frame holds.
@@ -303,19 +300,15 @@ impl<'a> Engine<'a, '_, '_> {
                     }
                 }
                 let at = f.id.as_ref().map_or(f.span.start, |i| i.span.start);
-                Arg::new(Val::Func(Rc::new(Closure {
-                    def: Rc::new(Def {
-                        unit: unit.clone(),
-                        name,
-                        at,
-                        span: f.span,
-                        call: Callable::Function(f),
-                        class: None,
-                    }),
-                    scope: None,
-                    this: None,
-                    called: Cell::new(false),
-                })))
+                let def = Def {
+                    unit: unit.clone(),
+                    name,
+                    at,
+                    span: f.span,
+                    call: Callable::Function(f),
+                    class: None,
+                };
+                closure_of(Rc::new(def), None)
             }
             AstKind::Class(c) => Arg::new(Val::Class(self.class_ref(unit, c))),
             AstKind::ImportSpecifier(_)
@@ -431,6 +424,15 @@ impl<'a> Engine<'a, '_, '_> {
         unit: &Rc<Unit<'a>>,
         id: SymbolId,
     ) -> Result<Option<Found<'a>>> {
+        self.imported_at(unit, id, 0)
+    }
+
+    fn imported_at(
+        &mut self,
+        unit: &Rc<Unit<'a>>,
+        id: SymbolId,
+        hops: usize,
+    ) -> Result<Option<Found<'a>>> {
         let (node, kind) = unit.declaration(id);
         let name = match kind {
             AstKind::ImportSpecifier(s) => s.imported.name().to_string(),
@@ -444,7 +446,7 @@ impl<'a> Engine<'a, '_, '_> {
         }) else {
             return Ok(None);
         };
-        self.module_export(&unit.path.clone(), &source, &name, 0)
+        self.module_export(&unit.path.clone(), &source, &name, hops)
     }
 
     pub(super) fn module_export(
@@ -472,6 +474,17 @@ impl<'a> Engine<'a, '_, '_> {
             self.limited = true;
             return Ok(None);
         }
+        // A module may reach itself again through its own exports.
+        let key = (path.to_owned(), name.to_owned());
+        if !self.exporting.insert(key.clone()) {
+            return Ok(None);
+        }
+        let found = self.export_of(path, name, hops);
+        self.exporting.remove(&key);
+        found
+    }
+
+    fn export_of(&mut self, path: &str, name: &str, hops: usize) -> Result<Option<Found<'a>>> {
         let Some(unit) = self.units.get(path)? else {
             return Ok(None);
         };
@@ -505,7 +518,7 @@ impl<'a> Engine<'a, '_, '_> {
                         return match &d.source {
                             Some(from) => self.module_export(path, &from.value, &local, hops),
                             None => match root(&local) {
-                                Some(id) => self.follow_symbol(&unit, id).map(Some),
+                                Some(id) => self.follow_at(&unit, id, hops).map(Some),
                                 None => Ok(None),
                             },
                         };
@@ -523,7 +536,7 @@ impl<'a> Engine<'a, '_, '_> {
                     if let Some(e) = d.declaration.as_expression() {
                         if let Expression::Identifier(id) = e.get_inner_expression() {
                             if let Some(id) = unit.symbol(id) {
-                                return self.follow_symbol(&unit, id).map(Some);
+                                return self.follow_at(&unit, id, hops).map(Some);
                             }
                         }
                         return Ok(Some(Found::Value(unit.clone(), e)));
@@ -582,7 +595,11 @@ impl<'a> Engine<'a, '_, '_> {
     }
 
     pub(super) fn follow_symbol(&mut self, unit: &Rc<Unit<'a>>, id: SymbolId) -> Result<Found<'a>> {
-        Ok(match self.imported(unit, id)? {
+        self.follow_at(unit, id, 0)
+    }
+
+    fn follow_at(&mut self, unit: &Rc<Unit<'a>>, id: SymbolId, hops: usize) -> Result<Found<'a>> {
+        Ok(match self.imported_at(unit, id, hops)? {
             Some(found) => found,
             None => Found::Symbol(unit.clone(), id),
         })
@@ -656,17 +673,15 @@ impl<'a> Engine<'a, '_, '_> {
                     }
                     if let (Val::Func(c), None) = (&value.val, name.strip_prefix('#')) {
                         if c.this.is_none() && !c.def.call.arrow() {
-                            value.val = Val::Func(Rc::new(Closure {
-                                def: c.def.clone(),
-                                scope: c.scope.clone(),
-                                this: Some(object.clone()),
-                                called: Cell::new(false),
-                            }));
+                            let this = Some(object.clone());
+                            let c = Closure::new(c.def.clone(), c.scope.clone(), this);
+                            value.val = Val::Func(Rc::new(c));
                         }
                     }
                     return value;
                 }
-                if object.home == Home::Local && object.exact && !shape.open.get() {
+                let getter = shape.getters.borrow().contains_key(name);
+                if object.home == Home::Local && object.exact && !shape.open.get() && !getter {
                     return Arg::new(Val::Undefined);
                 }
                 part
@@ -834,12 +849,7 @@ impl<'a> Engine<'a, '_, '_> {
 }
 
 pub(super) fn closure_of<'a>(def: Rc<Def<'a>>, this: Option<Arg<'a>>) -> Arg<'a> {
-    Arg::new(Val::Func(Rc::new(Closure {
-        def,
-        scope: None,
-        this,
-        called: Cell::new(false),
-    })))
+    Arg::new(Val::Func(Rc::new(Closure::new(def, None, this))))
 }
 
 fn method<'a>(class: &Rc<ClassRef<'a>>, m: &'a MethodDefinition<'a>) -> Rc<Def<'a>> {

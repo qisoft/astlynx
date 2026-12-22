@@ -89,7 +89,12 @@ pub(crate) fn verify(
     let limit = q["limit"].as_u64().unwrap_or(12).clamp(1, 500) as usize;
     let mut card = graph.query(&next, limit)?;
     tx.commit()?;
-    report["status"] = json!("resolved by the language server");
+    let applied = card.as_object_mut().unwrap().remove("edge_applied") == Some(json!(true));
+    report["status"] = json!(if applied {
+        "resolved by the language server"
+    } else {
+        "the definition has no body to follow"
+    });
     report["definition"] = to;
     card["verification"] = report;
     if let Some(skipped) = result.get("skipped") {

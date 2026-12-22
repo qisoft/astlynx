@@ -14,7 +14,12 @@ const DURABLE: &[&str] = &[
 ];
 
 pub(crate) fn durable(step: &Step) -> bool {
-    DURABLE.contains(&step.kind.as_str()) && step.transaction.is_none()
+    DURABLE.contains(&step.kind.as_str())
+}
+
+/// An effect outside of this process.
+pub(crate) fn outside(kind: &str) -> bool {
+    DURABLE.contains(&kind) || matches!(kind, "db.read" | "fs.read" | "storage.read")
 }
 
 /// Local writes and bookkeeping do not reach the caller.
@@ -182,19 +187,21 @@ pub(crate) fn sequence(steps: &[Step]) -> Sequence {
             }
             continue;
         }
-        // An increment reads and writes at once.
-        let atomic = matches!(
-            step.kind.as_str(),
-            "mutation.increment" | "mutation.compound"
-        );
-        if shared(step) && !atomic && step.timing.is_none() && awaits.len() < 16 {
+        // An increment reads and writes at once. A compound assignment does so
+        // unless its right side suspends, so its own read counts.
+        let compound = step.kind == "mutation.compound";
+        if shared(step)
+            && step.kind != "mutation.increment"
+            && step.timing.is_none()
+            && awaits.len() < 16
+        {
             let latest = resource
                 .and_then(|id| reads.get(&root(id)))
                 .and_then(|all| {
                     // The write itself starts by reading its receiver.
                     all.iter().rev().find(|(r, _)| {
                         let (a, b) = (r.site(), step.site());
-                        (&a.path, a.line, a.column) != (&b.path, b.line, b.column)
+                        compound || (&a.path, a.line, a.column) != (&b.path, b.line, b.column)
                     })
                 });
             if let Some((read, Some(wait))) = latest {
@@ -212,7 +219,15 @@ pub(crate) fn sequence(steps: &[Step]) -> Sequence {
             let left: Vec<_> = done
                 .iter()
                 .filter(|(_, d)| !excluded(d, step))
-                .map(|(i, d)| json!({"step":i,"kind":d.kind,"certain":d.sure}))
+                .map(|(i, d)| {
+                    let mut row = json!({"step":i,"kind":d.kind,"certain":d.sure});
+                    // The spelling of a transaction does not prove a rollback,
+                    // and events or requests are never part of one.
+                    if d.transaction.is_some() && d.kind == "db.write" {
+                        row["may_roll_back"] = json!(true);
+                    }
+                    row
+                })
                 .collect();
             if !left.is_empty() {
                 failures.push(json!({"step":n,"kind":step.kind,"after":left}));
@@ -376,14 +391,9 @@ pub(crate) fn protection(steps: &[Step]) -> Value {
     let mut keys = vec![];
     for s in &sent {
         if let Some(key) = s.data.get("identity") {
-            let varies = key["varies_with"].as_array().is_some_and(|a| !a.is_empty());
-            keys.push(json!({
-                "site":s.site().json(),"key":key["key"],
-                "repeat":if varies { "a repeated call sends another key" }
-                    else if key["certain"] == true { "a repeated call sends the same key for equal arguments" }
-                    else { "the key is conditional or not fully known" },
-                "varies_with":key["varies_with"],
-            }));
+            let mut row = key.clone();
+            row["site"] = s.site().json();
+            keys.push(row);
         }
     }
     let boundaries: BTreeSet<_> = steps.iter().filter_map(|s| s.transaction.clone()).collect();

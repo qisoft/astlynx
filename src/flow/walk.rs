@@ -6,6 +6,8 @@ use super::*;
 pub(super) enum Use {
     Value,
     Awaited,
+    /// Passed on to the caller, who can await it.
+    Returned,
     Discarded,
 }
 
@@ -20,7 +22,7 @@ impl<'a> Engine<'a, '_, '_> {
         if let Callable::Arrow(arrow) = call {
             if arrow.expression {
                 if let Some(Statement::ExpressionStatement(s)) = body.statements.first() {
-                    let value = self.expr(f, &s.expression, cx)?;
+                    let value = self.used(f, &s.expression, cx, Use::Returned)?;
                     f.returns.borrow_mut().push(value);
                 }
                 return Ok(());
@@ -48,7 +50,7 @@ impl<'a> Engine<'a, '_, '_> {
                 let name = id.name.to_string();
                 let value =
                     self.closure(f, Callable::Function(func), name, id.span.start, func.span);
-                f.binds.borrow_mut().insert(symbol, value);
+                f.set(symbol, value);
             }
         }
         for s in statements {
@@ -73,21 +75,24 @@ impl<'a> Engine<'a, '_, '_> {
 
     fn merge(&mut self, a: Path, b: Path, guards: Option<[Guard; 2]>) {
         let partial = |x: &Path, y: &Path| match (x.dead, y.dead) {
-            (Some(Exit::Return), None) => (true, false),
-            (Some(Exit::Break), None) => (false, true),
-            _ => (false, false),
+            (Some(Exit::Return), None) => (true, false, false),
+            (Some(Exit::Break), None) => (false, true, false),
+            (Some(Exit::Skip), None) => (false, false, true),
+            _ => (false, false, false),
         };
-        let (r1, b1) = partial(&a, &b);
-        let (r2, b2) = partial(&b, &a);
+        let (r1, b1, s1) = partial(&a, &b);
+        let (r2, b2, s2) = partial(&b, &a);
         let mut next = Path {
             dead: match (a.dead, b.dead) {
                 (Some(Exit::Throw), Some(Exit::Throw)) => Some(Exit::Throw),
                 (Some(Exit::Break), Some(_)) | (Some(_), Some(Exit::Break)) => Some(Exit::Break),
+                (Some(Exit::Skip), Some(_)) | (Some(_), Some(Exit::Skip)) => Some(Exit::Skip),
                 (Some(_), Some(_)) => Some(Exit::Return),
                 _ => None,
             },
             returned: a.returned || b.returned || r1 || r2,
             broken: a.broken || b.broken || b1 || b2,
+            skipped: a.skipped || b.skipped || s1 || s2,
             shaky: a.shaky || b.shaky,
             after: self.path.after.clone(),
             vague: a.vague
@@ -96,7 +101,7 @@ impl<'a> Engine<'a, '_, '_> {
                 || b.dead.is_none() && b.after.len() > self.path.after.len(),
         };
         // A branch that throws adds nothing to a call that returns normally.
-        let left = |p: &Path| matches!(p.dead, Some(Exit::Return | Exit::Break));
+        let left = |p: &Path| p.dead.is_some_and(|e| e != Exit::Throw);
         if next.dead.is_none() && (left(&a) || left(&b)) {
             let kept = match guards {
                 Some([yes, no]) => push(&mut next.after, if left(&a) { &no } else { &yes }),
@@ -108,6 +113,17 @@ impl<'a> Engine<'a, '_, '_> {
     }
 
     fn statement(&mut self, f: &Rc<Frame<'a>>, s: &'a Statement<'a>, cx: &Cx) -> Result<()> {
+        if self.nest >= MAX_NEST {
+            self.limited = true;
+            return Ok(());
+        }
+        self.nest += 1;
+        let result = self.step(f, s, cx);
+        self.nest -= 1;
+        result
+    }
+
+    fn step(&mut self, f: &Rc<Frame<'a>>, s: &'a Statement<'a>, cx: &Cx) -> Result<()> {
         match s {
             Statement::BlockStatement(b) => self.block(f, &b.body, cx)?,
             Statement::ExpressionStatement(s) => {
@@ -150,7 +166,7 @@ impl<'a> Engine<'a, '_, '_> {
             }
             Statement::ReturnStatement(s) => {
                 let value = match &s.argument {
-                    Some(e) => self.expr(f, e, cx)?,
+                    Some(e) => self.used(f, e, cx, Use::Returned)?,
                     None => Arg::new(Val::Undefined),
                 };
                 if self.path.dead.is_none() {
@@ -175,11 +191,15 @@ impl<'a> Engine<'a, '_, '_> {
                     }
                     None => {}
                 }
-                let endless = match &s.test {
-                    Some(test) => self.expr(f, test, cx)?.truth() == Some(true),
-                    None => true,
+                let test = match &s.test {
+                    Some(test) => self.loop_test(f, test, cx)?,
+                    None => Some(true),
                 };
-                self.repeat(f, cx, endless, |e, cx| {
+                if test == Some(false) {
+                    self.prune(f, s.body.span(), s.test.as_ref().unwrap(), false);
+                    return Ok(());
+                }
+                self.repeat(f, cx, test == Some(true), |e, cx| {
                     e.statement(f, &s.body, cx)?;
                     if let Some(update) = &s.update {
                         e.expr(f, update, &cx.guarded(""))?;
@@ -188,21 +208,27 @@ impl<'a> Engine<'a, '_, '_> {
                 })?;
             }
             Statement::WhileStatement(s) => {
-                let endless = self.expr(f, &s.test, cx)?.truth() == Some(true);
-                self.repeat(f, cx, endless, |e, cx| {
-                    e.statement(f, &s.body, cx)?;
-                    // The test runs again after each round. Record it once.
-                    Ok(())
+                let test = self.loop_test(f, &s.test, cx)?;
+                if test == Some(false) {
+                    self.prune(f, s.body.span(), &s.test, false);
+                    return Ok(());
+                }
+                self.repeat(f, cx, test == Some(true), |e, cx| {
+                    e.statement(f, &s.body, cx)
                 })?;
             }
             Statement::DoWhileStatement(s) => {
                 let before = self.path.clone();
                 self.statement(f, &s.body, &cx.repeated(true))?;
-                if self.path.dead == Some(Exit::Break) {
+                // A break skips the test. Continue goes on with it.
+                let broken = self.path.broken || self.path.dead == Some(Exit::Break);
+                if matches!(self.path.dead, Some(Exit::Break | Exit::Skip)) {
                     self.path.dead = None;
                 }
                 self.path.broken = before.broken;
-                self.expr(f, &s.test, cx)?;
+                self.path.skipped = before.skipped;
+                let inner = if broken { cx.guarded("") } else { cx.clone() };
+                self.loop_test(f, &s.test, &inner)?;
             }
             Statement::ForOfStatement(s) => {
                 let right = self.expr(f, &s.right, cx)?;
@@ -216,55 +242,14 @@ impl<'a> Engine<'a, '_, '_> {
                 self.expr(f, &s.right, cx)?;
                 self.each(f, &s.left, Arg::unknown(), &s.body, cx)?;
             }
-            Statement::SwitchStatement(s) => {
-                self.expr(f, &s.discriminant, cx)?;
-                let before = self.path.clone();
-                let subject = compact(f.unit.slice(s.discriminant.span()), 40);
-                let mut ends = vec![];
-                let mut complete = false;
-                for case in &s.cases {
-                    let guard = match &case.test {
-                        Some(t) => {
-                            format!("{subject} === {}", compact(f.unit.slice(t.span()), 40))
-                        }
-                        None => {
-                            complete = true;
-                            format!("{subject} matches no case")
-                        }
-                    };
-                    ends.push(self.arm(&before, |e| {
-                        e.block(f, &case.consequent, &cx.guarded(&guard))
-                    })?);
-                }
-                // An empty case falls through to the next one.
-                let filled: Vec<_> = ends
-                    .iter()
-                    .zip(&s.cases)
-                    .filter(|(_, c)| !c.consequent.is_empty())
-                    .map(|(e, _)| e)
-                    .collect();
-                self.path.returned |= filled
-                    .iter()
-                    .any(|e| e.returned || e.dead == Some(Exit::Return));
-                if complete
-                    && !filled.is_empty()
-                    && filled
-                        .iter()
-                        .all(|e| matches!(e.dead, Some(Exit::Return | Exit::Throw)))
-                {
-                    self.path.dead = Some(if filled.iter().all(|e| e.dead == Some(Exit::Throw)) {
-                        Exit::Throw
-                    } else {
-                        Exit::Return
-                    });
-                    self.path.returned = before.returned;
-                } else {
-                    self.path.vague |= self.path.returned;
-                }
+            Statement::SwitchStatement(s) => self.switch(f, s, cx)?,
+            Statement::BreakStatement(b) => {
+                self.path.dead = Some(match &b.label {
+                    Some(_) => Exit::Skip,
+                    None => Exit::Break,
+                })
             }
-            Statement::BreakStatement(_) | Statement::ContinueStatement(_) => {
-                self.path.dead = Some(Exit::Break)
-            }
+            Statement::ContinueStatement(_) => self.path.dead = Some(Exit::Skip),
             Statement::LabeledStatement(s) => self.statement(f, &s.body, cx)?,
             Statement::ClassDeclaration(c) => self.class_effects(f, c, cx)?,
             Statement::ExportNamedDeclaration(d) => {
@@ -274,6 +259,127 @@ impl<'a> Engine<'a, '_, '_> {
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    /// The condition of a loop. It runs once more than the body.
+    fn loop_test(
+        &mut self,
+        f: &Rc<Frame<'a>>,
+        test: &'a Expression<'a>,
+        cx: &Cx,
+    ) -> Result<Option<bool>> {
+        let first = self.steps.len();
+        let known = self.expr(f, test, cx)?.truth();
+        if known != Some(false) {
+            for step in &mut self.steps[first..] {
+                step.many = true;
+            }
+        }
+        Ok(known)
+    }
+
+    fn switch(&mut self, f: &Rc<Frame<'a>>, s: &'a SwitchStatement<'a>, cx: &Cx) -> Result<()> {
+        let subject = self.expr(f, &s.discriminant, cx)?;
+        let name = compact(f.unit.slice(s.discriminant.span()), 40);
+        // Tests run in order until one matches.
+        let mut labels = vec![];
+        let mut chosen = None;
+        let mut open = cx.clone();
+        for (i, case) in s.cases.iter().enumerate() {
+            let Some(test) = &case.test else {
+                labels.push(format!("{name} matches no case"));
+                continue;
+            };
+            labels.push(format!(
+                "{name} === {}",
+                compact(f.unit.slice(test.span()), 40)
+            ));
+            if chosen.is_some() {
+                continue;
+            }
+            let value = self.expr(f, test, &open)?;
+            match expr::binary(BinaryOperator::StrictEquality, &subject, &value) {
+                Val::Bool(true) if open.guards.len() == cx.guards.len() => chosen = Some(i),
+                Val::Bool(false) => {}
+                _ => open = cx.guarded(format!("{name} matches no earlier case")),
+            }
+        }
+        let complete = s.cases.iter().any(|c| c.test.is_none());
+        let before = self.path.clone();
+        // Cases that fall into each other form one alternative.
+        let mut groups: Vec<Vec<usize>> = vec![vec![]];
+        for (i, case) in s.cases.iter().enumerate() {
+            groups.last_mut().unwrap().push(i);
+            if case.consequent.iter().any(leaves) {
+                groups.push(vec![]);
+            }
+        }
+        groups.retain(|g| !g.is_empty());
+        let at = (f.id > 0).then_some((f.id, s.span.start));
+        let of = if complete { groups.len() } else { 0 };
+        let mut ends = vec![];
+        for (branch, group) in groups.iter().enumerate() {
+            if let Some(i) = chosen {
+                if !group.contains(&i) {
+                    continue;
+                }
+            }
+            let start = chosen.map_or(0, |i| group.iter().position(|g| *g == i).unwrap());
+            let filled = group
+                .iter()
+                .filter(|i| !s.cases[**i].consequent.is_empty())
+                .count();
+            let binds = self.snapshot(f);
+            let end = self.arm(&before, |e| {
+                let mut entered: Vec<&str> = vec![];
+                for &i in &group[start..] {
+                    entered.push(&labels[i]);
+                    if chosen.is_some() {
+                        e.block(f, &s.cases[i].consequent, cx)?;
+                        continue;
+                    }
+                    let mut inner = cx.under(Guard {
+                        text: compact(&entered.join(" || "), 120),
+                        at,
+                        branch,
+                        of,
+                    });
+                    // An earlier entry of the group may be the one taken.
+                    inner.once &= filled < 2;
+                    e.block(f, &s.cases[i].consequent, &inner)?;
+                }
+                Ok(())
+            })?;
+            if chosen.is_none() {
+                let after = self.swap(f, binds);
+                self.join(f, after, end.dead.is_some_and(|d| d != Exit::Break), false);
+            }
+            ends.push(end);
+        }
+        let taken = complete || chosen.is_some();
+        let gone = |e: &Path| e.dead.is_some_and(|d| d != Exit::Break);
+        let mut next = before.clone();
+        next.returned |= ends.iter().any(|e| e.returned);
+        next.skipped |= ends.iter().any(|e| e.skipped);
+        next.shaky |= ends.iter().any(|e| e.shaky);
+        if taken && !ends.is_empty() && ends.iter().all(gone) {
+            let all = |exit: Exit| ends.iter().all(|e| e.dead == Some(exit));
+            let any = |exit: Exit| ends.iter().any(|e| e.dead == Some(exit));
+            next.dead = Some(if all(Exit::Throw) {
+                Exit::Throw
+            } else if any(Exit::Skip) {
+                Exit::Skip
+            } else {
+                Exit::Return
+            });
+        } else {
+            let left = |exit: Exit| ends.iter().any(|e| e.dead == Some(exit));
+            next.returned |= left(Exit::Return);
+            next.skipped |= left(Exit::Skip);
+            next.vague |= next.returned != before.returned || next.skipped != before.skipped;
+        }
+        self.path = next;
         Ok(())
     }
 
@@ -324,12 +430,14 @@ impl<'a> Engine<'a, '_, '_> {
                     match left.or(right) {
                         Some(Exit::Return) => tried.returned = true,
                         Some(Exit::Break) => tried.broken = true,
+                        Some(Exit::Skip) => tried.skipped = true,
                         _ => {}
                     }
                 }
                 tried.vague |= caught.vague;
                 tried.returned |= caught.returned;
                 tried.broken |= caught.broken;
+                tried.skipped |= caught.skipped;
             }
             tried.shaky = before.shaky;
         }
@@ -361,6 +469,7 @@ impl<'a> Engine<'a, '_, '_> {
         end.returned |= !endless && end.dead == Some(Exit::Return);
         end.vague |= exits;
         end.broken = before.broken;
+        end.skipped = before.skipped;
         end.after = before.after;
         // An endless loop without break only ends by leaving the function.
         end.dead = if endless && !breaks {
@@ -406,6 +515,7 @@ impl<'a> Engine<'a, '_, '_> {
         f: &Rc<Frame<'a>>,
         binds: HashMap<SymbolId, Arg<'a>>,
     ) -> HashMap<SymbolId, Arg<'a>> {
+        f.version.set(f.version.get() + 1);
         f.binds.replace(binds)
     }
     /// Combine the bindings of two alternatives unless one of them left.
@@ -496,7 +606,7 @@ impl<'a> Engine<'a, '_, '_> {
                         arg.val = Val::Unknown;
                     }
                 }
-                f.binds.borrow_mut().insert(symbol, arg);
+                f.set(symbol, arg);
             }
             BindingPatternKind::AssignmentPattern(p) => {
                 let value = value.unwrap_or_else(|| Arg::new(Val::Undefined));
@@ -522,7 +632,7 @@ impl<'a> Engine<'a, '_, '_> {
                 let value = value.unwrap_or_else(Arg::unknown);
                 for item in &p.properties {
                     let key = f.unit.key(&item.key);
-                    let part = self.member(&value, &key);
+                    let part = self.get(f, &value, &key, item.span, cx)?;
                     self.bind(f, &item.value, Some(part), cx)?;
                 }
                 if let Some(rest) = &p.rest {
@@ -551,8 +661,16 @@ impl<'a> Engine<'a, '_, '_> {
         cx: &Cx,
     ) -> Result<()> {
         let params = def.call.params();
+        // After a spread of unknown length no position is known.
+        let rest = args.and_then(|a| a.iter().position(|a| matches!(a.val, Val::Rest)));
         for (i, p) in params.items.iter().enumerate() {
             let value = match args {
+                Some(args) if rest.is_some_and(|r| r <= i) => {
+                    let mut value = args[rest.unwrap()].clone();
+                    value.val = Val::Unknown;
+                    value.exact = false;
+                    value
+                }
                 Some(args) => args
                     .get(i)
                     .cloned()
@@ -589,6 +707,21 @@ impl<'a> Engine<'a, '_, '_> {
             self.bind(f, &rest.argument, Some(value), cx)?;
         }
         Ok(())
+    }
+}
+
+/// Control never reaches the statement after this one.
+fn leaves(s: &Statement) -> bool {
+    match s {
+        Statement::BreakStatement(_)
+        | Statement::ContinueStatement(_)
+        | Statement::ReturnStatement(_)
+        | Statement::ThrowStatement(_) => true,
+        Statement::BlockStatement(b) => b.body.iter().any(leaves),
+        Statement::IfStatement(s) => {
+            leaves(&s.consequent) && s.alternate.as_ref().is_some_and(leaves)
+        }
+        _ => false,
     }
 }
 

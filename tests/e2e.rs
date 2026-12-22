@@ -25,6 +25,8 @@ mod graph;
 mod inspect;
 #[path = "cases/route.rs"]
 mod route;
+#[path = "cases/semantics.rs"]
+mod semantics;
 
 struct Sandbox {
     dir: TempDir,

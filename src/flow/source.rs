@@ -4,6 +4,10 @@ use std::collections::BTreeMap;
 
 /// Source budget of one card in bytes, line heads included.
 const SOURCE: usize = 9_000;
+/// Ceiling for code that is shown in any case.
+const CEILING: usize = 16_000;
+/// Longer lines are generated or minified.
+const WIDTH: usize = 400;
 /// A short file costs less than a second request for its rest.
 const WHOLE_FILE: usize = 30;
 const WHOLE_REACHED: usize = 30;
@@ -125,6 +129,11 @@ impl<'a> Excerpt<'a> {
         }
     }
 
+    /// Bytes that a line takes in the card.
+    fn cost(unit: &Unit, line: usize) -> usize {
+        unit.line_text(line).len().min(WIDTH + 30) + 6
+    }
+
     pub fn empty(&self) -> bool {
         self.pieces.is_empty()
     }
@@ -148,11 +157,28 @@ impl<'a> Excerpt<'a> {
         if lines.is_empty() {
             return true;
         }
-        let cost: usize = 40
-            + lines
-                .iter()
-                .map(|&l| unit.line_text(l).len() + 6)
-                .sum::<usize>();
+        let mut total = total;
+        let mut cost: usize = 40 + lines.iter().map(|&l| Self::cost(unit, l)).sum::<usize>();
+        let used = SOURCE.saturating_sub(self.left);
+        if force && used + cost > CEILING {
+            // Keep the beginning. The rest is marked as missing.
+            let mut room = CEILING.saturating_sub(used + 40);
+            let count = lines.len();
+            lines = lines
+                .into_iter()
+                .take_while(|&l| {
+                    let next = room.checked_sub(Self::cost(unit, l));
+                    room = next.unwrap_or(0);
+                    next.is_some()
+                })
+                .collect();
+            total = total.or(Some(count));
+            cost = CEILING - used;
+            if lines.is_empty() {
+                self.omitted.push(name.to_owned());
+                return false;
+            }
+        }
         if cost > self.left && !force {
             if !self.omitted.iter().any(|n| n == name) {
                 self.omitted.push(name.to_owned());
@@ -224,7 +250,7 @@ impl<'a> Excerpt<'a> {
                 lines.retain(|&l| l >= 1 && l <= count);
                 let text: Vec<_> = lines
                     .iter()
-                    .map(|&l| format!("{l}| {}", unit.line_text(l)))
+                    .map(|&l| format!("{l}| {}", clip(unit.line_text(l))))
                     .collect();
                 json!({"path":path,"start":lines.first(),"end":lines.last(),"file_lines":count,
                     "parts":parts,"lines":text})
@@ -460,6 +486,15 @@ fn types<'a>(unit: &Rc<Unit<'a>>, code: Span, out: &mut Excerpt<'a>) {
             out.add(unit, (a..=b).collect(), "type", &id.name, None, false);
         }
     }
+}
+
+fn clip(line: &str) -> String {
+    let count = line.chars().count();
+    if count <= WIDTH {
+        return line.to_owned();
+    }
+    let start: String = line.chars().take(WIDTH).collect();
+    format!("{start} … {} more characters", count - WIDTH)
 }
 
 /// Hand-written types next to a JavaScript file change together with it.

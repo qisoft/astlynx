@@ -425,7 +425,7 @@ impl graph::Graph<'_> {
         }
         if fields.contains("type") {
             v["type"] = self
-                .rows("types", name, Some((path, "")), 2)?
+                .rows("types", name, Some((path, "")), 500)?
                 .into_iter()
                 .find(|r| r["line"] == d["line"] && r["column"] == d["column"])
                 .map_or(Value::Null, |r| r["detail"].clone());

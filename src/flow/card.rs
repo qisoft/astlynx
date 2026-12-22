@@ -97,18 +97,30 @@ pub(crate) fn card(
     let changing = wants(&["source"]) && wants(&["tests", "callers", "references", "impact"]);
     v["declaration"] = json!(match &item {
         Item::Callable(def) if def.class.is_some() => "method",
-        Item::Callable(_) => "function",
+        Item::Callable(_) | Item::Made(..) => "function",
         Item::Class(_) => "class",
         Item::Field(..) => "field",
         Item::Symbol(..) => "variable",
     });
+    if let Item::Made(unit, id, _) = &item {
+        if wants(&["source"]) {
+            let name = unit.sem.scoping().symbol_name(*id);
+            source.declaration(unit, unit.declaration(*id).1.span(), "target", name);
+        }
+    }
+    let code = match &item {
+        Item::Callable(def) => Some((def, None)),
+        Item::Made(_, _, c) => Some((&c.def, c.scope.clone())),
+        _ => None,
+    };
     match &item {
-        Item::Callable(def) => {
+        Item::Callable(_) | Item::Made(..) => {
+            let (def, scope) = code.unwrap();
             if let Some(class) = &def.class {
                 v["owner"] = json!(class.name);
             }
             if traced {
-                engine.run(def)?;
+                engine.run(def, scope)?;
                 trace(&mut engine, def, fields, limit, v)?;
                 coverage["effects"] = json!(if engine.limited { "bounded" } else { "checked" });
                 if wants(&["source"]) {
@@ -222,7 +234,7 @@ pub(crate) fn card(
             v["stability"] = stability;
         }
         if wants(&["source"]) {
-            let code = matches!(item, Item::Callable(_) | Item::Class(_));
+            let code = matches!(item, Item::Callable(_) | Item::Made(..) | Item::Class(_));
             if !code || changing {
                 surroundings(&mut engine, &uses, code, limit, &mut source)?;
             }
@@ -237,6 +249,9 @@ pub(crate) fn card(
         v["source"] = source.json();
     }
     v["coverage"] = coverage;
+    if options.edge.is_some() {
+        v["edge_applied"] = json!(engine.overridden);
+    }
     let mut files = engine.units.paths();
     files.truncate(64);
     v["dependencies_seen"] = json!(files);
@@ -320,8 +335,7 @@ fn trace<'a>(
         .map(|s| s.kind.as_str())
         .collect();
     let contract = &engine.units.graph.config["contracts"][&def.name];
-    let (mut properties, conflicts) = crate::graph::properties(&kinds, contract);
-    v["possible_conflicts"] = json!(conflicts);
+    let (mut properties, mut conflicts) = crate::graph::properties(&kinds, contract);
     if !unstable.is_empty() {
         let names: Vec<_> = unstable.iter().map(|(_, n)| n.as_str()).collect();
         let changes = unstable.iter().any(|(no, _)| *no);
@@ -342,7 +356,12 @@ fn trace<'a>(
         if p["evidence"] == "unknown" {
             p["evidence"] = json!("inferred");
         }
+        if contract["determinism"] == true && !conflicts.contains(&"determinism") {
+            conflicts.push("determinism");
+            p["possible_conflict"] = json!(true);
+        }
     }
+    v["possible_conflicts"] = json!(conflicts);
     for name in crate::inspect::PROPERTIES {
         if fields.contains("properties") || fields.contains(name) {
             let p = &properties[name];
@@ -468,5 +487,5 @@ pub(crate) fn assigned(graph: &Graph, row: &Value) -> Result<bool> {
     let line = row["line"].as_u64().unwrap_or(0) as usize;
     let column = row["column"].as_u64().unwrap_or(0) as usize;
     let item = engine.item(strv(row, "path"), line, column)?;
-    Ok(matches!(item, Some(Item::Callable(_))))
+    Ok(matches!(item, Some(Item::Callable(_) | Item::Made(..))))
 }

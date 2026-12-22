@@ -1,6 +1,13 @@
 //! Reads and writes of names and members.
 use super::{resolve::Member, walk::Use, *};
 
+/// An evaluated assignment target.
+pub(super) enum Place<'a> {
+    Name(&'a IdentifierReference<'a>),
+    Member(&'a MemberExpression<'a>, Arg<'a>, Option<String>),
+    Nothing,
+}
+
 impl<'a> Engine<'a, '_, '_> {
     pub(super) fn identifier(
         &mut self,
@@ -82,29 +89,86 @@ impl<'a> Engine<'a, '_, '_> {
         cx: &Cx,
     ) -> Result<Arg<'a>> {
         let object = self.expr(f, m.object(), cx)?;
+        let mut cx = cx.clone();
+        if m.optional() {
+            match object.nullish() {
+                Some(true) => return Ok(Arg::new(Val::Undefined)),
+                Some(false) => {}
+                None => {
+                    let text = compact(f.unit.slice(m.object().span()), 60);
+                    cx = cx.guarded(format!("{text} != null"));
+                }
+            }
+        }
+        let cx = &cx;
         if let MemberExpression::ComputedMemberExpression(c) = m {
             let key = self.expr(f, &c.expression, cx)?;
             if let Val::Str(name) = &key.val {
-                return Ok(self.member(&object, name));
+                return self.get(f, &object, name, m.span(), cx);
             }
             let mut out = match &object.val {
                 Val::Object(Kind::Literal(shape)) => self.choices(&object, shape),
                 _ => object.part("[]"),
             };
-            out.fresh.extend(key.fresh);
+            out.fresh.extend(key.sources());
+            if let Val::Object(Kind::Literal(shape)) = &object.val {
+                // Any of its accessors may be the one.
+                let getters: Vec<_> = shape.getters.borrow().values().cloned().collect();
+                for c in getters {
+                    let link = self.link(&f.unit, m.span());
+                    let inner = cx.guarded("the key selects an accessor");
+                    self.accessor(&c, &object, &[], link, &inner)?;
+                }
+            }
             return Ok(out);
         }
         let name = member_name(m).unwrap_or_default();
-        self.receiver_read(f, &object, &name, m.span(), cx);
-        if let Val::Object(Kind::Instance(class, _)) = &object.val {
-            if let Some(Member::Method(def, MethodDefinitionKind::Get)) =
-                self.class_member(class, &name, false)
-            {
-                let link = self.link(&f.unit, m.span());
-                return self.enter_call(&def, None, Some(object), &[], link, cx, Use::Value);
+        self.get(f, &object, &name, m.span(), cx)
+    }
+
+    /// Run a getter or setter. A throw in it is a throw of the access.
+    fn accessor(
+        &mut self,
+        c: &Rc<Closure<'a>>,
+        object: &Arg<'a>,
+        args: &[Arg<'a>],
+        link: Link,
+        cx: &Cx,
+    ) -> Result<Arg<'a>> {
+        let this = Some(object.clone());
+        self.enter_call(&c.def, c.scope.clone(), this, args, link, cx, Use::Value)
+    }
+
+    /// Read a property, through its accessor if it has one.
+    pub(super) fn get(
+        &mut self,
+        f: &Rc<Frame<'a>>,
+        object: &Arg<'a>,
+        name: &str,
+        span: Span,
+        cx: &Cx,
+    ) -> Result<Arg<'a>> {
+        self.receiver_read(f, object, name, span, cx);
+        match &object.val {
+            Val::Object(Kind::Instance(class, _)) => {
+                if let Some(Member::Method(def, MethodDefinitionKind::Get)) =
+                    self.class_member(class, name, false)
+                {
+                    let link = self.link(&f.unit, span);
+                    let this = Some(object.clone());
+                    return self.enter_call(&def, None, this, &[], link, cx, Use::Value);
+                }
             }
+            Val::Object(Kind::Literal(shape)) => {
+                let getter = shape.getters.borrow().get(name).cloned();
+                if let Some(c) = getter {
+                    let link = self.link(&f.unit, span);
+                    return self.accessor(&c, object, &[], link, cx);
+                }
+            }
+            _ => {}
         }
-        Ok(self.member(&object, &name))
+        Ok(self.member(object, name))
     }
 
     pub(super) fn receiver_read(
@@ -164,20 +228,55 @@ impl<'a> Engine<'a, '_, '_> {
         );
     }
 
-    pub(super) fn read_target(
+    /// Evaluate the target of an assignment without writing it.
+    pub(super) fn place(
         &mut self,
         f: &Rc<Frame<'a>>,
         target: &'a SimpleAssignmentTarget<'a>,
         cx: &Cx,
-    ) -> Result<()> {
+    ) -> Result<Place<'a>> {
         if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = target {
-            self.identifier(f, id, cx)?;
-        } else if let Some(m) = target.as_member_expression() {
-            // Evaluated again by the write. Only the read is recorded here.
-            let object = self.quietly(|e| e.expr(f, m.object(), cx))?;
-            if let Some(name) = member_name(m) {
-                self.receiver_read(f, &object, &name, m.span(), cx);
+            return Ok(Place::Name(id));
+        }
+        let member = target.as_member_expression().or_else(|| {
+            target
+                .get_expression()
+                .and_then(|e| e.get_inner_expression().as_member_expression())
+        });
+        let Some(m) = member else {
+            // A type assertion around a name.
+            return Ok(
+                match target.get_expression().map(|e| e.get_inner_expression()) {
+                    Some(Expression::Identifier(id)) => Place::Name(id),
+                    _ => Place::Nothing,
+                },
+            );
+        };
+        let object = self.expr(f, m.object(), cx)?;
+        let mut name = member_name(m);
+        if let MemberExpression::ComputedMemberExpression(c) = m {
+            if let Val::Str(key) = self.expr(f, &c.expression, cx)?.val {
+                name = Some(key);
             }
+        }
+        Ok(Place::Member(m, object, name))
+    }
+
+    /// The read of a compound assignment or an update.
+    pub(super) fn read_place(
+        &mut self,
+        f: &Rc<Frame<'a>>,
+        place: &Place<'a>,
+        cx: &Cx,
+    ) -> Result<()> {
+        match place {
+            Place::Name(id) => {
+                self.identifier(f, id, cx)?;
+            }
+            Place::Member(m, object, Some(name)) => {
+                self.get(f, object, name, m.span(), cx)?;
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -242,7 +341,7 @@ impl<'a> Engine<'a, '_, '_> {
         }
     }
 
-    pub(super) fn write_target(
+    fn write_target(
         &mut self,
         f: &Rc<Frame<'a>>,
         target: &'a SimpleAssignmentTarget<'a>,
@@ -251,31 +350,48 @@ impl<'a> Engine<'a, '_, '_> {
         span: Span,
         cx: &Cx,
     ) -> Result<()> {
-        if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = target {
-            self.write_name(f, id, value, kind, span, cx);
-            return Ok(());
-        }
-        let member = target.as_member_expression().or_else(|| {
-            target
-                .get_expression()
-                .and_then(|e| e.get_inner_expression().as_member_expression())
-        });
-        let Some(m) = member else { return Ok(()) };
-        let object = self.expr(f, m.object(), cx)?;
-        if let MemberExpression::ComputedMemberExpression(c) = m {
-            self.expr(f, &c.expression, cx)?;
-        }
-        let name = member_name(m);
-        if let (Val::Object(Kind::Literal(shape)), None) = (&object.val, &name) {
-            shape.open.set(true);
-        }
-        if let (Val::Object(Kind::Literal(shape)), Some(name)) = (&object.val, &name) {
-            let mut props = shape.props.borrow_mut();
-            let next = match props.remove(name) {
-                Some(old) => old.join(value.clone()),
-                None => value.clone(),
-            };
-            props.insert(name.clone(), next);
+        let place = self.place(f, target, cx)?;
+        self.store(f, place, value, kind, span, cx)
+    }
+
+    pub(super) fn store(
+        &mut self,
+        f: &Rc<Frame<'a>>,
+        place: Place<'a>,
+        value: Arg<'a>,
+        kind: &str,
+        span: Span,
+        cx: &Cx,
+    ) -> Result<()> {
+        let (m, object, name) = match place {
+            Place::Name(id) => {
+                self.write_name(f, id, value, kind, span, cx);
+                return Ok(());
+            }
+            Place::Member(m, object, name) => (m, object, name),
+            Place::Nothing => return Ok(()),
+        };
+        if let Val::Object(Kind::Literal(shape)) = &object.val {
+            let setter = name
+                .as_ref()
+                .and_then(|n| shape.setters.borrow().get(n).cloned());
+            if let Some(c) = setter {
+                let link = self.link(&f.unit, span);
+                self.accessor(&c, &object, &[value], link, cx)?;
+                return Ok(());
+            }
+            match &name {
+                None => shape.blur(),
+                Some(name) => {
+                    let old = shape.props.borrow().get(name).cloned();
+                    let next = match old {
+                        Some(old) => old.join(value.clone()),
+                        None if cx.sure && !cx.many => value.clone(),
+                        None => Arg::new(Val::Undefined).join(value.clone()),
+                    };
+                    shape.put(name, next);
+                }
+            }
         }
         if let (Val::Object(Kind::Instance(class, _)), Some(name)) = (&object.val, &name) {
             if let Some(Member::Method(def, _)) = self.class_member(class, name, true) {
@@ -316,7 +432,7 @@ impl<'a> Engine<'a, '_, '_> {
                             next.val = Val::Unknown;
                         }
                     }
-                    frame.binds.borrow_mut().insert(symbol, next);
+                    frame.set(symbol, next);
                     if frame.active.get() && matches!(cx.timing, None | Some("iteration")) {
                         Home::Local
                     } else {

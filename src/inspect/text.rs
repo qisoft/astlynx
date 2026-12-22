@@ -130,15 +130,16 @@ fn step(row: &Value) -> String {
         .map(|x| storage(x, path))
         .collect();
     if let Some(key) = row["identity"]["key"].as_str() {
-        let fresh: Vec<_> = names(&row["identity"]["varies_with"])
+        let sources: Vec<_> = ["varies_with", "may_vary_with"]
             .iter()
-            .map(|x| storage(x, path))
+            .flat_map(|k| names(&row["identity"][*k]))
+            .map(|x| storage(&x, path))
             .collect();
-        notes.push(if fresh.is_empty() {
-            format!("{key} same for equal arguments")
-        } else {
-            format!("{key} new on every call ({})", fresh.join(", "))
-        });
+        let mut note = format!("{key}: {}", strv(&row["identity"], "repeat"));
+        if !sources.is_empty() {
+            note.push_str(&format!(" ({})", sources.join(", ")));
+        }
+        notes.push(note);
     } else if !varies.is_empty() {
         notes.push(format!("input varies with {}", varies.join(", ")));
     }
@@ -642,7 +643,7 @@ fn comparison(v: &Value) -> String {
             "{key} -{} +{}",
             c["removed_count"], c["added_count"]
         ));
-        for (mark, side) in [("-", "removed"), ("+", "added")] {
+        for (mark, side) in [("-", "removed"), ("+", "added"), ("moved", "moved")] {
             for row in names(&c[side]) {
                 out.push(format!("  {mark} {row}"));
             }
@@ -665,7 +666,14 @@ fn comparison(v: &Value) -> String {
         format!("affected tests: {}", tests.join(", "))
     });
     if v["incomplete"] == true {
-        out.push("incomplete".into());
+        let gaps = names(&v["gaps"]);
+        out.push(match gaps.is_empty() {
+            true => "incomplete".into(),
+            false => format!(
+                "incomplete, {}. Changes there stay unseen.",
+                gaps.join(", ")
+            ),
+        });
     }
     out.push("Facts are inferred. Preview and approval still apply to edits.".into());
     out.join("\n")

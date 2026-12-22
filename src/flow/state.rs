@@ -234,13 +234,89 @@ impl<'a> Engine<'a, '_, '_> {
         if !unit.is_module(id) {
             return Ok(uses);
         }
-        let name = unit.sem.scoping().symbol_name(id).to_owned();
+        // Barrels can publish the symbol under other names.
+        let mut names = vec![unit.sem.scoping().symbol_name(id).to_owned()];
+        let default = self.exported(&unit.path, "default", 0)?;
+        if self.same(default, unit, id) {
+            names.push("default".into());
+        }
+        let mut done = HashSet::new();
+        let mut at = 0;
+        while let Some(name) = names.get(at).cloned() {
+            at += 1;
+            if at > 16 {
+                uses.more = true;
+                break;
+            }
+            let rows = self
+                .units
+                .graph
+                .rows("export_alias", &name, None, WINDOW + 1)?;
+            uses.more |= rows.len() > WINDOW;
+            for row in rows.iter().take(WINDOW) {
+                let alias = strv(row, "detail").to_owned();
+                if names.contains(&alias) {
+                    continue;
+                }
+                let found = self.exported(strv(row, "path"), &alias, 0)?;
+                if self.same(found, unit, id) {
+                    names.push(alias);
+                }
+            }
+            self.named_uses(unit, id, &name, &own, &mut done, &mut uses)?;
+        }
+        if names.iter().any(|n| n == "default") {
+            let rows = self
+                .units
+                .graph
+                .rows("default_import", "", None, WINDOW + 1)?;
+            uses.more |= rows.len() > WINDOW;
+            for row in rows.iter().take(WINDOW) {
+                let path = strv(row, "path").to_owned();
+                // Resolve the specifier first. It needs no parsing.
+                let module = self
+                    .units
+                    .graph
+                    .indexed_module(&path, strv(row, "detail"))?;
+                if module.is_none() {
+                    continue;
+                }
+                let Some(other) = self.units.get(&path)? else {
+                    uses.more = true;
+                    continue;
+                };
+                let local = other.sem.scoping().get_root_binding(strv(row, "name"));
+                if let Some(local) = local.filter(|l| !done.contains(&(path.clone(), *l))) {
+                    let found = self.imported(&other, local)?;
+                    if self.same(found, unit, id) {
+                        done.insert((path, local));
+                        self.references(&other, local, &own, &mut uses.rows);
+                    }
+                }
+            }
+        }
+        Ok(uses)
+    }
+
+    fn same(&self, found: Option<Found<'a>>, unit: &Unit<'a>, id: SymbolId) -> bool {
+        matches!(found, Some(Found::Symbol(u, i)) if u.path == unit.path && i == id)
+    }
+
+    /// Imports and re-exports of a symbol under one published name.
+    fn named_uses(
+        &mut self,
+        unit: &Rc<Unit<'a>>,
+        id: SymbolId,
+        name: &str,
+        own: &dyn Fn(&str) -> bool,
+        done: &mut HashSet<(String, SymbolId)>,
+        uses: &mut Uses,
+    ) -> Result<()> {
         let rows = self
             .units
             .graph
-            .rows("references", &name, None, WINDOW + 1)?;
+            .rows("references", name, None, WINDOW + 1)?;
         uses.more |= rows.len() > WINDOW;
-        let mut done = HashSet::new();
         for row in rows.iter().take(WINDOW) {
             let path = strv(row, "path");
             if path == unit.path {
@@ -253,24 +329,21 @@ impl<'a> Engine<'a, '_, '_> {
             let Some((at, node)) = position(&other, row) else {
                 continue;
             };
-            let target = |found: Option<Found<'a>>| matches!(found, Some(Found::Symbol(u, i)) if u.path == unit.path && i == id);
             match other.sem.nodes().kind(node) {
                 AstKind::ImportSpecifier(s) => {
                     let Some(local) = s.local.symbol_id.get() else {
                         continue;
                     };
                     let found = self.imported(&other, local)?;
-                    if target(found) {
-                        if done.insert((path.to_owned(), local)) {
-                            self.references(&other, local, &own, &mut uses.rows);
-                        }
-                    } else {
+                    if !self.same(found, unit, id) {
                         uses.unrelated += 1;
+                    } else if done.insert((path.to_owned(), local)) {
+                        self.references(&other, local, own, &mut uses.rows);
                     }
                 }
-                AstKind::ExportSpecifier(_) => {
-                    let found = self.exported(path, &name, 0)?;
-                    if target(found) {
+                AstKind::ExportSpecifier(s) => {
+                    let found = self.exported(path, &s.exported.name(), 0)?;
+                    if self.same(found, unit, id) {
                         let mut row = self.use_at(&other, node, at);
                         row.access = "export";
                         uses.rows.push(row);
@@ -284,8 +357,8 @@ impl<'a> Engine<'a, '_, '_> {
                         continue;
                     };
                     if let Some(Found::Namespace(module)) = self.imported(&other, local)? {
-                        let found = self.exported(&module, &name, 0)?;
-                        if target(found) {
+                        let found = self.exported(&module, name, 0)?;
+                        if self.same(found, unit, id) {
                             uses.rows.push(self.use_at(&other, node, at));
                         }
                     }
@@ -293,7 +366,7 @@ impl<'a> Engine<'a, '_, '_> {
                 _ => {}
             }
         }
-        Ok(uses)
+        Ok(())
     }
 
     fn related(&mut self, a: &Rc<ClassRef<'a>>, b: &Rc<ClassRef<'a>>) -> bool {
@@ -488,7 +561,7 @@ impl<'a> Engine<'a, '_, '_> {
 
     pub fn item_uses(&mut self, item: &Item<'a>) -> Result<Uses> {
         match item {
-            Item::Symbol(unit, id) => self.symbol_uses(unit, *id),
+            Item::Symbol(unit, id) | Item::Made(unit, id, _) => self.symbol_uses(unit, *id),
             Item::Class(c) => match c.class.id.as_ref().and_then(|id| id.symbol_id.get()) {
                 Some(id) => self.symbol_uses(&c.unit.clone(), id),
                 None => Ok(Uses::default()),
@@ -527,14 +600,11 @@ impl<'a> Engine<'a, '_, '_> {
                     AstKind::VariableDeclarator(v) => {
                         v.kind.is_const()
                             && v.init.as_ref().is_some_and(|e| {
-                                matches!(
-                                    self.symbol(unit, *id),
-                                    Ok(Arg {
-                                        val: Val::Num(_) | Val::Str(_) | Val::Bool(_) | Val::Null,
-                                        ..
-                                    })
-                                ) || e.get_inner_expression().is_literal()
-                                    || unit.slice(e.span()).starts_with("Object.freeze(")
+                                let frozen = unit.slice(e.span()).starts_with("Object.freeze(");
+                                e.get_inner_expression().is_literal()
+                                    || self
+                                        .symbol(unit, *id)
+                                        .is_ok_and(|v| fixed_value(&v, frozen))
                             })
                     }
                     _ => false,
@@ -591,6 +661,24 @@ impl<'a> Engine<'a, '_, '_> {
             out["stable"] = json!("no writer found");
         }
         Ok(out)
+    }
+}
+
+/// Nothing can change this value. Freezing protects one level only.
+fn fixed_value(value: &Arg, frozen: bool) -> bool {
+    let plain = |v: &Val| {
+        matches!(
+            v,
+            Val::Num(_) | Val::Str(_) | Val::Bool(_) | Val::Null | Val::Undefined
+        )
+    };
+    match &value.val {
+        Val::Object(Kind::Literal(shape)) if frozen => {
+            !shape.open.get()
+                && shape.getters.borrow().is_empty()
+                && shape.props.borrow().values().all(|p| plain(&p.val))
+        }
+        v => plain(v),
     }
 }
 

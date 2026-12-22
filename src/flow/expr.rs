@@ -40,6 +40,37 @@ impl<'a> Engine<'a, '_, '_> {
         cx: &Cx,
         usage: Use,
     ) -> Result<Arg<'a>> {
+        self.work += 1;
+        if self.nest >= MAX_NEST || self.work > MAX_WORK {
+            self.limited = true;
+            return Ok(Arg::unknown());
+        }
+        // The receiver of an optional call runs before its check.
+        let gate = self
+            .gates
+            .iter()
+            .rposition(|(id, span, _)| *id == f.id && *span == e.span());
+        self.nest += 1;
+        let result = match gate {
+            Some(i) => {
+                let gates = self.gates.split_off(i);
+                let result = self.evaluate(f, e, &gates[0].2.clone(), usage);
+                self.gates.extend(gates);
+                result
+            }
+            None => self.evaluate(f, e, cx, usage),
+        };
+        self.nest -= 1;
+        result
+    }
+
+    fn evaluate(
+        &mut self,
+        f: &Rc<Frame<'a>>,
+        e: &'a Expression<'a>,
+        cx: &Cx,
+        usage: Use,
+    ) -> Result<Arg<'a>> {
         Ok(match e {
             Expression::BooleanLiteral(v) => Arg::new(Val::Bool(v.value)),
             Expression::NullLiteral(_) => Arg::new(Val::Null),
@@ -65,7 +96,8 @@ impl<'a> Engine<'a, '_, '_> {
                         Val::Num(n) => Some(format!("{text}{n}")),
                         _ => None,
                     });
-                    out.fresh.extend(value.fresh);
+                    text = text.filter(|t| t.len() <= MAX_TEXT);
+                    out.fresh.extend(value.sources());
                 }
                 if let Some(text) = text {
                     out.val = Val::Str(text);
@@ -90,71 +122,74 @@ impl<'a> Engine<'a, '_, '_> {
             Expression::MetaProperty(_) => {
                 Arg::object(Kind::Builtin, "import.meta".into(), Home::Global)
             }
-            Expression::ArrayExpression(a) => {
-                let mut out = self.fresh_object(f, Kind::Array, a.span, "array");
-                for item in &a.elements {
-                    match item {
-                        ArrayExpressionElement::SpreadElement(s) => {
-                            out.fresh.extend(self.expr(f, &s.argument, cx)?.fresh);
-                        }
-                        ArrayExpressionElement::Elision(_) => {}
-                        _ => out
-                            .fresh
-                            .extend(self.expr(f, item.to_expression(), cx)?.fresh),
-                    }
-                }
-                out
-            }
+            Expression::ArrayExpression(a) => self.array(f, a, cx, Use::Value)?,
             Expression::ObjectExpression(o) => {
-                let mut props = HashMap::new();
-                let mut open = false;
+                let shape = Shape::default();
                 let mut fresh = BTreeSet::new();
                 for p in &o.properties {
                     match p {
                         ObjectPropertyKind::SpreadProperty(s) => {
-                            open = true;
-                            fresh.extend(self.expr(f, &s.argument, cx)?.fresh);
+                            let value = self.expr(f, &s.argument, cx)?;
+                            fresh.extend(value.sources());
+                            self.spread(f, &shape, &value, s.span, cx)?;
                         }
                         ObjectPropertyKind::ObjectProperty(p) => {
+                            let mut name = Some(f.unit.key(&p.key));
                             if p.computed {
-                                open = true;
-                                self.expr(f, p.key.to_expression(), cx)?;
+                                name = match self.expr(f, p.key.to_expression(), cx)?.val {
+                                    Val::Str(s) => Some(s),
+                                    _ => None,
+                                };
                             }
-                            let name = f.unit.key(&p.key);
-                            let value = match &p.value {
+                            let method = match &p.value {
                                 Expression::FunctionExpression(func)
-                                    if p.kind != PropertyKind::Set =>
+                                    if p.method || p.kind != PropertyKind::Init =>
                                 {
-                                    if p.kind == PropertyKind::Get {
-                                        Arg::unknown()
-                                    } else {
-                                        self.closure(
-                                            f,
-                                            Callable::Function(func),
-                                            name.clone(),
-                                            p.key.span().start,
-                                            p.span,
-                                        )
-                                    }
+                                    Some(self.closure(
+                                        f,
+                                        Callable::Function(func),
+                                        name.clone().unwrap_or_default(),
+                                        p.key.span().start,
+                                        p.span,
+                                    ))
                                 }
-                                value => self.expr(f, value, cx)?,
+                                _ => None,
                             };
-                            fresh.extend(value.fresh.iter().cloned());
-                            if !p.computed {
-                                props.insert(name, value);
+                            if let (true, Some(Val::Func(c))) = (
+                                p.kind != PropertyKind::Init,
+                                method.as_ref().map(|m| &m.val),
+                            ) {
+                                match (name, p.kind) {
+                                    (Some(name), kind) => {
+                                        shape.props.borrow_mut().remove(&name);
+                                        let table = if kind == PropertyKind::Get {
+                                            &shape.getters
+                                        } else {
+                                            &shape.setters
+                                        };
+                                        table.borrow_mut().insert(name, c.clone());
+                                    }
+                                    (None, _) => shape.blur(),
+                                }
+                                continue;
+                            }
+                            let value = match method {
+                                Some(value) => value,
+                                None => self.expr(f, &p.value, cx)?,
+                            };
+                            fresh.extend(value.sources());
+                            match name {
+                                Some(name) => shape.put(&name, value),
+                                // It may replace any property before it.
+                                None => {
+                                    self.release(&value, "stored_callback", cx, 0)?;
+                                    shape.blur()
+                                }
                             }
                         }
                     }
                 }
-                let mut out = self.fresh_object(
-                    f,
-                    Kind::Literal(Rc::new(Shape {
-                        props: RefCell::new(props),
-                        open: Cell::new(open),
-                    })),
-                    o.span,
-                    "object",
-                );
+                let mut out = self.fresh_object(f, Kind::Literal(Rc::new(shape)), o.span, "object");
                 out.fresh = fresh;
                 out
             }
@@ -202,10 +237,13 @@ impl<'a> Engine<'a, '_, '_> {
                 } else {
                     "mutation.compound"
                 };
-                if !a.operator.is_assign() {
-                    if let Some(t) = a.left.as_simple_assignment_target() {
-                        self.read_target(f, t, cx)?;
-                    }
+                // The target is evaluated before the value.
+                let place = match a.left.as_simple_assignment_target() {
+                    Some(t) => Some(self.place(f, t, cx)?),
+                    None => None,
+                };
+                if let Some(place) = place.as_ref().filter(|_| !a.operator.is_assign()) {
+                    self.read_place(f, place, cx)?;
                 }
                 let inner = if logical {
                     let left = compact(f.unit.slice(a.left.span()), 60);
@@ -222,22 +260,19 @@ impl<'a> Engine<'a, '_, '_> {
                     value.clone()
                 } else {
                     let mut v = Arg::unknown();
-                    v.fresh = value.fresh.clone();
+                    v.fresh = value.sources();
                     v
                 };
-                self.assign(f, &a.left, stored, kind, &inner)?;
+                match place {
+                    Some(place) => self.store(f, place, stored, kind, a.left.span(), &inner)?,
+                    None => self.assign(f, &a.left, stored, kind, &inner)?,
+                }
                 value
             }
             Expression::UpdateExpression(u) => {
-                self.read_target(f, &u.argument, cx)?;
-                self.write_target(
-                    f,
-                    &u.argument,
-                    Arg::unknown(),
-                    "mutation.increment",
-                    u.span,
-                    cx,
-                )?;
+                let place = self.place(f, &u.argument, cx)?;
+                self.read_place(f, &place, cx)?;
+                self.store(f, place, Arg::unknown(), "mutation.increment", u.span, cx)?;
                 Arg::unknown()
             }
             Expression::UnaryExpression(u) => {
@@ -257,6 +292,16 @@ impl<'a> Engine<'a, '_, '_> {
                             &object,
                             member_name(m),
                         );
+                        if let Val::Object(Kind::Literal(shape)) = &object.val {
+                            match member_name(m) {
+                                Some(name) => {
+                                    let old = shape.props.borrow().get(&name).cloned();
+                                    let gone = Arg::new(Val::Undefined);
+                                    shape.put(&name, old.map_or(gone.clone(), |o| o.join(gone)));
+                                }
+                                None => shape.blur(),
+                            }
+                        }
                     }
                     return Ok(Arg::unknown());
                 }
@@ -278,15 +323,15 @@ impl<'a> Engine<'a, '_, '_> {
                     (UnaryOperator::Void, _) => Val::Undefined,
                     _ => Val::Unknown,
                 });
-                out.fresh = value.fresh;
+                out.fresh = value.sources();
                 out
             }
             Expression::BinaryExpression(b) => {
                 let left = self.expr(f, &b.left, cx)?;
                 let right = self.expr(f, &b.right, cx)?;
                 let mut out = Arg::new(binary(b.operator, &left, &right));
-                out.fresh = left.fresh;
-                out.fresh.extend(right.fresh);
+                out.fresh = left.sources();
+                out.fresh.extend(right.sources());
                 out
             }
             Expression::PrivateInExpression(p) => {
@@ -298,9 +343,7 @@ impl<'a> Engine<'a, '_, '_> {
                 let known = match l.operator {
                     LogicalOperator::And => left.truth(),
                     LogicalOperator::Or => left.truth().map(|t| !t),
-                    LogicalOperator::Coalesce => {
-                        left.missing().map(|m| m || matches!(left.val, Val::Null))
-                    }
+                    LogicalOperator::Coalesce => left.nullish(),
                 };
                 match known {
                     Some(false) => left,
@@ -397,6 +440,87 @@ impl<'a> Engine<'a, '_, '_> {
         })
     }
 
+    pub(super) fn array(
+        &mut self,
+        f: &Rc<Frame<'a>>,
+        a: &'a ArrayExpression<'a>,
+        cx: &Cx,
+        usage: Use,
+    ) -> Result<Arg<'a>> {
+        let mut out = self.fresh_object(f, Kind::Array, a.span, "array");
+        for item in &a.elements {
+            let value = match item {
+                ArrayExpressionElement::SpreadElement(s) => self.expr(f, &s.argument, cx)?,
+                ArrayExpressionElement::Elision(_) => continue,
+                _ => self.used(f, item.to_expression(), cx, usage)?,
+            };
+            out.fresh.extend(value.sources());
+        }
+        Ok(out)
+    }
+
+    /// Arguments of `...list`. A literal list has known positions.
+    pub(super) fn spread_argument(
+        &mut self,
+        f: &Rc<Frame<'a>>,
+        list: &'a Expression<'a>,
+        cx: &Cx,
+        out: &mut Vec<Arg<'a>>,
+    ) -> Result<()> {
+        if let Expression::ArrayExpression(a) = list.get_inner_expression() {
+            for item in &a.elements {
+                match item {
+                    ArrayExpressionElement::SpreadElement(s) => {
+                        self.spread_argument(f, &s.argument, cx, out)?
+                    }
+                    ArrayExpressionElement::Elision(_) => out.push(Arg::new(Val::Undefined)),
+                    _ => out.push(self.expr(f, item.to_expression(), cx)?),
+                }
+            }
+            return Ok(());
+        }
+        let value = self.expr(f, list, cx)?;
+        let mut rest = value.part("[]");
+        (rest.val, rest.exact) = (Val::Rest, false);
+        out.push(rest);
+        Ok(())
+    }
+
+    /// Copy the properties of `value` over those of a new object.
+    pub(super) fn spread(
+        &mut self,
+        f: &Rc<Frame<'a>>,
+        shape: &Shape<'a>,
+        value: &Arg<'a>,
+        span: Span,
+        cx: &Cx,
+    ) -> Result<()> {
+        let source = match &value.val {
+            Val::Undefined | Val::Null | Val::Bool(_) | Val::Num(_) => return Ok(()),
+            Val::Object(Kind::Literal(source)) => source.clone(),
+            _ => {
+                shape.blur();
+                return Ok(());
+            }
+        };
+        if source.open.get() {
+            shape.blur();
+        }
+        let mut names: Vec<_> = source.props.borrow().keys().cloned().collect();
+        names.extend(source.getters.borrow().keys().cloned());
+        names.sort();
+        for name in names {
+            let mut next = self.get(f, value, &name, span, cx)?;
+            if !value.exact {
+                // The object may be absent, as in ...(x && {a: 1}).
+                let old = shape.props.borrow().get(&name).cloned();
+                next = old.unwrap_or_else(|| Arg::new(Val::Undefined)).join(next);
+            }
+            shape.put(&name, next);
+        }
+        Ok(())
+    }
+
     fn jsx(&mut self, f: &Rc<Frame<'a>>, j: &'a JSXElement<'a>, cx: &Cx) -> Result<()> {
         for item in &j.opening_element.attributes {
             match item {
@@ -489,23 +613,20 @@ impl<'a> Engine<'a, '_, '_> {
         span: Span,
     ) -> Arg<'a> {
         let this = call.arrow().then(|| f.this.clone()).flatten();
-        Arg::new(Val::Func(Rc::new(Closure {
-            def: Rc::new(Def {
-                unit: f.unit.clone(),
-                name,
-                at,
-                span,
-                call,
-                class: None,
-            }),
-            scope: Some(f.clone()),
-            this,
-            called: Cell::new(false),
-        })))
+        let def = Def {
+            unit: f.unit.clone(),
+            name,
+            at,
+            span,
+            call,
+            class: None,
+        };
+        let closure = Closure::new(Rc::new(def), Some(f.clone()), this);
+        Arg::new(Val::Func(Rc::new(closure)))
     }
 }
 
-fn binary<'a>(op: BinaryOperator, a: &Arg<'a>, b: &Arg<'a>) -> Val<'a> {
+pub(super) fn binary<'a>(op: BinaryOperator, a: &Arg<'a>, b: &Arg<'a>) -> Val<'a> {
     use BinaryOperator::*;
     let same = match (&a.val, &b.val) {
         (Val::Num(x), Val::Num(y)) => {
@@ -525,6 +646,9 @@ fn binary<'a>(op: BinaryOperator, a: &Arg<'a>, b: &Arg<'a>) -> Val<'a> {
         }
         (Val::Str(x), Val::Str(y)) => {
             if op == Addition {
+                if x.len() + y.len() > MAX_TEXT {
+                    return Val::Object(Kind::Builtin);
+                }
                 return Val::Str(format!("{x}{y}"));
             }
             Some(x == y)

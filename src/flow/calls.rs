@@ -43,24 +43,25 @@ pub(super) struct Call<'a> {
     pub name: String,
     /// Callee as written.
     pub text: String,
-    raw: String,
+    pub raw: String,
     pub args: Vec<Arg<'a>>,
     pub link: Link,
     pub new: bool,
     pub usage: Use,
 }
 impl<'a> Call<'a> {
+    /// Argument at a position. After a spread nothing is known.
     pub(super) fn arg(&self, i: usize) -> Option<&Arg<'a>> {
-        self.args.get(i)
+        let rest = self.args.iter().position(|a| matches!(a.val, Val::Rest));
+        self.args.get(rest.map_or(i, |r| r.min(i)))
     }
     pub(super) fn fresh(&self) -> BTreeSet<String> {
-        let mut out: BTreeSet<_> = self
-            .args
-            .iter()
-            .flat_map(|a| a.fresh.iter().cloned())
-            .collect();
+        let mut out: BTreeSet<_> = self.args.iter().flat_map(Arg::sources).collect();
         if let Some(r) = &self.recv {
-            out.extend(r.fresh.iter().cloned());
+            // The object of a global function, such as Math, does not vary.
+            if r.home != Home::Global {
+                out.extend(r.sources());
+            }
         }
         out
     }
@@ -79,6 +80,17 @@ impl<'a> Call<'a> {
         out.home = Home::Unknown;
         out
     }
+}
+
+/// Implementations of one call that are followed.
+const ALTERNATIVES: usize = 6;
+
+/// The call settles every promise of its argument list.
+fn joins(unit: &Unit, site: &Site) -> bool {
+    matches!(
+        unit.slice(site.callee.span()),
+        "Promise.all" | "Promise.allSettled"
+    )
 }
 
 fn root(e: &Expression) -> bool {
@@ -118,8 +130,8 @@ impl<'a> Engine<'a, '_, '_> {
         usage: Use,
     ) -> Result<Arg<'a>> {
         let unit = &f.unit;
-        let inner = site.callee.get_inner_expression();
         let mut cx = cx.clone();
+        let mut gated = false;
         let gate = if site.optional {
             Some(site.callee)
         } else {
@@ -127,7 +139,7 @@ impl<'a> Engine<'a, '_, '_> {
         };
         if let Some(gate) = gate {
             let value = self.quietly(|e| e.expr(f, gate, &Cx::default()))?;
-            match value.missing() {
+            match value.nullish() {
                 Some(true) => {
                     self.expr(f, gate, &cx)?;
                     return Ok(Arg::new(Val::Undefined));
@@ -135,11 +147,29 @@ impl<'a> Engine<'a, '_, '_> {
                 Some(false) => {}
                 None if matches!(value.val, Val::Func(_)) && value.exact => {}
                 None => {
+                    // The receiver runs before the check.
+                    self.gates.push((f.id, gate.span(), cx.clone()));
+                    gated = true;
                     cx = cx.guarded(format!("{} != null", compact(unit.slice(gate.span()), 60)))
                 }
             }
         }
-        let cx = &cx;
+        let result = self.callee(f, site, &cx, usage);
+        if gated {
+            self.gates.pop();
+        }
+        result
+    }
+
+    fn callee(
+        &mut self,
+        f: &Rc<Frame<'a>>,
+        site: Site<'a>,
+        cx: &Cx,
+        usage: Use,
+    ) -> Result<Arg<'a>> {
+        let unit = &f.unit;
+        let inner = site.callee.get_inner_expression();
         let mut name = String::new();
         let (recv, value) = if let Expression::Super(_) = inner {
             (f.this.clone(), Arg::unknown())
@@ -154,8 +184,7 @@ impl<'a> Engine<'a, '_, '_> {
             let value = match (&key, &object.val) {
                 (Some(key), _) => {
                     name.clone_from(key);
-                    self.receiver_read(f, &object, key, m.span(), cx);
-                    self.member(&object, key)
+                    self.get(f, &object, key, m.span(), cx)?
                 }
                 (None, Val::Object(Kind::Literal(shape))) => self.choices(&object, shape),
                 _ => object.part("[]"),
@@ -168,15 +197,25 @@ impl<'a> Engine<'a, '_, '_> {
         for a in site.arguments {
             match a {
                 Argument::SpreadElement(s) => {
-                    let list = self.expr(f, &s.argument, cx)?;
-                    for _ in 0..8 {
-                        args.push(Arg {
-                            exact: false,
-                            ..list.part("[]")
-                        });
-                    }
+                    self.spread_argument(f, &s.argument, cx, &mut args)?
                 }
-                _ => args.push(self.expr(f, a.to_expression(), cx)?),
+                _ => {
+                    let e = a.to_expression();
+                    let value = match e.get_inner_expression() {
+                        // Promise.all waits for the calls in its list.
+                        Expression::ArrayExpression(list) if joins(unit, &site) => {
+                            self.array(f, list, cx, usage)?
+                        }
+                        _ => self.expr(f, e, cx)?,
+                    };
+                    args.push(value);
+                }
+            }
+        }
+        if let Some(rest) = args.iter().position(|a| matches!(a.val, Val::Rest)) {
+            // Their positions are unknown, so the callee cannot bind them.
+            for a in &args[rest + 1..] {
+                self.release(a, "callback", cx, 0)?;
             }
         }
         // A throwing argument means that the call never happens.
@@ -226,7 +265,13 @@ impl<'a> Engine<'a, '_, '_> {
     ) -> Result<Arg<'a>> {
         let at = (call.link.path.clone(), call.link.line, call.link.column);
         if let Some(to) = self.overrides.get(&at).cloned() {
-            if let Some(Item::Callable(def)) = self.item(&to.0, to.1, to.2)? {
+            let def = match self.item(&to.0, to.1, to.2)? {
+                Some(Item::Callable(def)) => Some(def),
+                Some(Item::Made(_, _, c)) => Some(c.def.clone()),
+                _ => None,
+            };
+            if let Some(def) = def.filter(|d| d.call.body().is_some()) {
+                self.overridden = true;
                 return self.enter_call(
                     &def,
                     None,
@@ -269,13 +314,21 @@ impl<'a> Engine<'a, '_, '_> {
         // Function.prototype helpers on a known function.
         if let Some(Val::Func(c)) = call.recv.as_ref().map(|r| &r.val) {
             match call.name.as_str() {
-                "bind" => return Ok(call.recv.clone().unwrap()),
+                "bind" => {
+                    let mut next = Closure::new(c.def.clone(), c.scope.clone(), c.this.clone());
+                    if let (None, Some(this)) = (&next.this, call.arg(0)) {
+                        next.this = Some(this.clone());
+                    }
+                    next.bound = c.given(call.args.get(1..).unwrap_or_default());
+                    return Ok(Arg::new(Val::Func(Rc::new(next))));
+                }
                 "call" | "apply" => {
                     let args = if call.name == "call" {
                         call.args.get(1..).unwrap_or_default().to_vec()
                     } else {
-                        vec![Arg::unknown(); c.def.call.params().items.len()]
+                        vec![Arg::new(Val::Rest)]
                     };
+                    let args = c.given(&args);
                     let this = call.arg(0).cloned().or(c.this.clone());
                     let link = call.link.clone();
                     return self.enter_call(
@@ -380,6 +433,11 @@ impl<'a> Engine<'a, '_, '_> {
             self.steps[before].callee = Some((call.raw.clone(), call.name.clone()));
         }
         self.escape(call, cx)?;
+        for a in &call.args {
+            if let Val::Object(Kind::Literal(shape)) = &a.val {
+                shape.blur();
+            }
+        }
         Ok(call.opaque())
     }
 
@@ -411,20 +469,16 @@ impl<'a> Engine<'a, '_, '_> {
     /// Method, address, identity and changing inputs of an outgoing effect.
     fn request(&self, call: &Call<'a>, kind: &str) -> Map<String, Value> {
         let mut out = Map::new();
-        let fresh: Vec<_> = call
-            .args
-            .iter()
-            .flat_map(|a| a.fresh.iter())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .cloned()
-            .collect();
-        if !fresh.is_empty() {
-            out.insert("varies_with".into(), json!(fresh));
+        let all: BTreeSet<_> = call.args.iter().flat_map(Arg::sources).collect();
+        let (unsure, fresh): (Vec<_>, Vec<_>) = all.into_iter().partition(|s| s.starts_with(MAYBE));
+        for (key, list) in [("varies_with", fresh), ("may_vary_with", unsure)] {
+            if !list.is_empty() {
+                out.insert(key.into(), json!(list));
+            }
         }
         let mut keys = vec![];
         for a in &call.args {
-            identities(a, 0, &mut keys);
+            identities(a, true, 0, &mut keys);
         }
         if kind == "network" {
             let verb = call.name.to_ascii_uppercase();
@@ -451,10 +505,25 @@ impl<'a> Engine<'a, '_, '_> {
                 out.insert("url".into(), json!(compact(url, 80)));
             }
         }
-        if let Some((key, value)) = keys.into_iter().next() {
+        if let Some((key, value, always)) = keys.into_iter().next() {
+            let (unsure, fresh): (Vec<_>, Vec<_>) = value
+                .sources()
+                .into_iter()
+                .partition(|s| s.starts_with(MAYBE));
+            // Stable only if arguments and constants are all there is.
+            let known = value.constant()
+                || value.home == Home::Argument
+                || matches!(value.val, Val::Object(Kind::Builtin));
+            let repeat = if !fresh.is_empty() {
+                "a repeated call can send another key"
+            } else if always && value.exact_text() && known && unsure.is_empty() {
+                "a repeated call sends the same key for equal arguments"
+            } else {
+                "unknown whether a repeated call sends the same key"
+            };
             out.insert(
                 "identity".into(),
-                json!({"key":key,"varies_with":value.fresh,"certain":value.exact}),
+                json!({"key":key,"varies_with":fresh,"may_vary_with":unsure,"repeat":repeat}),
             );
         }
         out
@@ -499,10 +568,9 @@ impl<'a> Engine<'a, '_, '_> {
         cx: &Cx,
         timing: Option<&'static str>,
     ) -> Result<Arg<'a>> {
-        c.called.set(true);
         let mut cx = cx.clone();
         cx.timing = cx.timing.or(timing);
-        let mut args = args.to_vec();
+        let mut args = c.given(args);
         while args.len() < c.def.call.params().items.len() {
             args.push(Arg::unknown());
         }
@@ -551,10 +619,12 @@ impl<'a> Engine<'a, '_, '_> {
             }
             return self.function(call, c, &inner).map(Some);
         }
-        let (args, this) = (call.args.clone(), c.this.clone());
+        let (args, this) = (c.given(&call.args), c.this.clone());
         let link = call.link.clone();
-        let (value, acts) = self.quietly(|e| {
-            let value = e.enter_call(
+        // Its own evidence stays. The spelling only adds what the code does not
+        // show, such as a store that ends in an unresolved driver.
+        let hidden = self.quietly(|e| {
+            e.enter_call(
                 &def,
                 c.scope.clone(),
                 this,
@@ -563,24 +633,24 @@ impl<'a> Engine<'a, '_, '_> {
                 &Cx::default(),
                 call.usage,
             )?;
-            let acts = e
+            let mut acts = e
                 .steps
                 .iter()
-                .any(|s| !s.quiet() && !s.local() && s.kind != "error");
-            Ok((value, acts))
+                .filter(|s| !s.quiet() && !s.local() && s.kind != "error")
+                .peekable();
+            Ok(acts.peek().is_some() && !acts.any(|s| summary::outside(&s.kind)))
         })?;
-        if acts {
-            self.visited.push(def.clone());
+        if hidden && self.path.dead.is_none() {
+            let first = self.steps.len();
             self.effect(call, cx, &kind, "inferred", "call spelling model");
-            if let Some(step) = self.steps.last_mut().filter(|_| self.path.dead.is_none()) {
+            if let Some(step) = self.steps.get_mut(first) {
                 step.data.insert("implementation".into(), json!(site));
             }
         }
-        Ok(Some(value))
+        self.function(call, c, cx).map(Some)
     }
 
     fn function(&mut self, call: &Call<'a>, c: &Rc<Closure<'a>>, cx: &Cx) -> Result<Arg<'a>> {
-        c.called.set(true);
         let recv = call.recv.as_ref();
         if let (Some(class), Some(Val::Object(Kind::Instance(_, true)))) =
             (&c.def.class, recv.map(|r| &r.val))
@@ -593,14 +663,11 @@ impl<'a> Engine<'a, '_, '_> {
                 self.report(call, std::iter::once(&c.def).chain(&others), more);
                 if !own {
                     let mut all = vec![c.clone()];
-                    all.extend(others.into_iter().map(|def| {
-                        Rc::new(Closure {
-                            def,
-                            scope: None,
-                            this: c.this.clone(),
-                            called: Cell::new(true),
-                        })
-                    }));
+                    all.extend(
+                        others
+                            .into_iter()
+                            .map(|def| Rc::new(Closure::new(def, None, c.this.clone()))),
+                    );
                     let choice = Choice {
                         functions: all,
                         ..Choice::default()
@@ -616,7 +683,7 @@ impl<'a> Engine<'a, '_, '_> {
             &c.def.clone(),
             c.scope.clone(),
             c.this.clone(),
-            &call.args,
+            &c.given(&call.args),
             call.link.clone(),
             cx,
             call.usage,
@@ -649,7 +716,7 @@ impl<'a> Engine<'a, '_, '_> {
     }
 
     /// Every candidate stays visible. None of them is certain.
-    fn alternatives(
+    pub(super) fn alternatives(
         &mut self,
         call: &Call<'a>,
         choice: &Choice<'a>,
@@ -657,14 +724,18 @@ impl<'a> Engine<'a, '_, '_> {
         more: bool,
     ) -> Result<Arg<'a>> {
         let all = &choice.functions;
+        let bodies = |c: &&Rc<Closure<'a>>| c.def.call.body().is_some();
+        let omitted = all
+            .iter()
+            .filter(bodies)
+            .count()
+            .saturating_sub(ALTERNATIVES);
+        let more = more || omitted > 0;
         self.report(call, all.iter().map(|c| &c.def), more);
         let single = all.len() == 1 && choice.globals.is_empty() && !more;
         let mut out: Option<Arg> = None;
-        for (i, c) in all.iter().enumerate().take(6) {
-            if c.def.call.body().is_none() {
-                continue;
-            }
-            c.called.set(true);
+        let activation = self.activation();
+        for (i, c) in all.iter().filter(bodies).enumerate().take(ALTERNATIVES) {
             let label = match &c.def.class {
                 Some(class) if !class.name.is_empty() => format!("{}.{}", class.name, c.def.name),
                 _ => c.def.name.clone(),
@@ -681,7 +752,7 @@ impl<'a> Engine<'a, '_, '_> {
             };
             let guard = Guard {
                 text: guard,
-                at: Some((self.live.len() + 1, call.link.column as u32)),
+                at: Some((activation, 0)),
                 branch: i,
                 of: 0,
             };
@@ -690,7 +761,7 @@ impl<'a> Engine<'a, '_, '_> {
                 &c.def.clone(),
                 c.scope.clone(),
                 c.this.clone().or(call.recv.clone()),
-                &call.args,
+                &c.given(&call.args),
                 call.link.clone(),
                 &cx.under(guard),
                 call.usage,
@@ -710,9 +781,14 @@ impl<'a> Engine<'a, '_, '_> {
                 });
             }
         }
-        if choice.open {
+        if choice.open || omitted > 0 {
+            self.limited |= omitted > 0;
             let inner = cx.guarded(format!("{} is another function", call.text));
-            let value = self.unresolved(call, "not every candidate is known", &inner)?;
+            let reason = match omitted {
+                0 => "not every candidate is known".to_owned(),
+                n => format!("{n} more known candidates were not followed"),
+            };
+            let value = self.unresolved(call, &reason, &inner)?;
             out = Some(match out {
                 Some(old) => old.join(value),
                 None => value,
@@ -741,14 +817,7 @@ impl<'a> Engine<'a, '_, '_> {
         }
         let all: Vec<_> = found
             .into_iter()
-            .map(|def| {
-                Rc::new(Closure {
-                    def,
-                    scope: None,
-                    this: call.recv.clone(),
-                    called: Cell::new(true),
-                })
-            })
+            .map(|def| Rc::new(Closure::new(def, None, call.recv.clone())))
             .collect();
         self.effect(
             call,
