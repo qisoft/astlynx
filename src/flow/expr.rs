@@ -319,6 +319,8 @@ impl<'a> Engine<'a, '_, '_> {
                                 None => shape.blur(),
                             }
                         }
+                    } else {
+                        self.expr(f, inner, cx)?;
                     }
                     return Ok(Arg::unknown());
                 }
@@ -660,13 +662,16 @@ impl<'a> Engine<'a, '_, '_> {
         Ok(())
     }
 
-    /// Only static initializers run with the class itself.
+    /// The base and static initializers run with the class itself.
     pub(super) fn class_effects(
         &mut self,
         f: &Rc<Frame<'a>>,
         c: &'a Class<'a>,
         cx: &Cx,
     ) -> Result<()> {
+        if let Some(base) = &c.super_class {
+            self.expr(f, base, cx)?;
+        }
         for item in &c.body.body {
             match item {
                 ClassElement::PropertyDefinition(p) if p.r#static => {

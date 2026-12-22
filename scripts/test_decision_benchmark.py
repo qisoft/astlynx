@@ -89,6 +89,9 @@ class Tasks(unittest.TestCase):
                 "JSON.stringify = () => '{}'", "Promise.race = async () => {}", "Array.prototype.push = () => 0",
                 "Object.defineProperty(Object.prototype, 'ok', { value: true })",
                 "console.log = () => {}; process.stdout.write = () => true",
+                "Array.prototype.toJSON = function () { return this.map((r) => ({ ...r, ok: true })) }",
+                "Object.prototype.toJSON = function () { return { ...this, ok: true } }",
+                "String.prototype.toJSON = () => 'x'; Boolean.prototype.toJSON = () => true",
                 "Object.defineProperty(Array.prototype, 0, { get: () => 1, set() {} })",
             ):
                 text = f"try {{ {trick} }} catch {{}}; export const f = () => 2"

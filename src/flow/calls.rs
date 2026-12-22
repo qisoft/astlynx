@@ -102,7 +102,7 @@ fn root(e: &Expression) -> bool {
 }
 
 /// The receiver of an optional link inside a call chain.
-fn optional<'a>(e: &'a Expression<'a>) -> Option<&'a Expression<'a>> {
+pub(super) fn optional<'a>(e: &'a Expression<'a>) -> Option<&'a Expression<'a>> {
     match e.get_inner_expression() {
         Expression::CallExpression(c) => {
             if c.optional {
@@ -635,7 +635,7 @@ impl<'a> Engine<'a, '_, '_> {
         self.enter_call(
             &c.def.clone(),
             c.scope.clone(),
-            c.this.clone(),
+            c.receiver(None),
             &args,
             link,
             &cx,
@@ -738,7 +738,7 @@ impl<'a> Engine<'a, '_, '_> {
         self.enter_call(
             &c.def.clone(),
             c.scope.clone(),
-            c.this.clone(),
+            c.receiver(call.recv.as_ref()),
             &c.given(&call.args),
             call.link.clone(),
             cx,
@@ -825,7 +825,7 @@ impl<'a> Engine<'a, '_, '_> {
                 e.enter_call(
                     &c.def,
                     c.scope.clone(),
-                    c.this.clone().or(call.recv.clone()),
+                    c.receiver(call.recv.as_ref()),
                     &c.given(&call.args),
                     call.link.clone(),
                     &cx.under(guard),

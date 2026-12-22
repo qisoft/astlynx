@@ -302,12 +302,9 @@ impl<'a> Engine<'a, '_, '_> {
             }
         }
         if outcome.diverges && !later {
-            match usage {
-                _ if !is_async => self.path.leave(Exit::Throw),
-                Use::Awaited => self.path.leave(Exit::Throw),
-                // The other calls of the list have started as well.
-                Use::Joined => self.rejected += 1,
-                _ => {}
+            match is_async {
+                true => self.reject(usage),
+                false => self.path.leave(Exit::Throw),
             }
         }
         let mut value = outcome.value.clone();
@@ -414,7 +411,7 @@ impl<'a> Engine<'a, '_, '_> {
                 let result = self.enter_call(
                     &c.def.clone(),
                     c.scope.clone(),
-                    c.this.clone(),
+                    c.receiver(None),
                     &args,
                     link,
                     &cx.deferred(timing, many),

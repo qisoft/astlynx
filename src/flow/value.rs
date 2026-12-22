@@ -72,6 +72,17 @@ impl<'a> Closure<'a> {
                     .zip(&other.bound)
                     .all(|(a, b)| alike(a, b))
     }
+    /// What `this` is in a call. A method that was read from an object and is
+    /// called alone has lost it. The class of an instance is still worth a try.
+    pub fn receiver(&self, recv: Option<&Arg<'a>>) -> Option<Arg<'a>> {
+        let literal = |a: &Arg| matches!(a.val, Val::Object(Kind::Literal(_)));
+        let lost = recv.is_none() && !self.fixed && !self.def.call.arrow();
+        match &self.this {
+            Some(this) if lost && literal(this) => Some(Arg::unknown()),
+            Some(this) => Some(this.clone()),
+            None => recv.cloned(),
+        }
+    }
     pub fn given(&self, args: &[Arg<'a>]) -> Vec<Arg<'a>> {
         self.bound.iter().chain(args).cloned().collect()
     }

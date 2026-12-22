@@ -114,9 +114,18 @@ impl<'a> Engine<'a, '_, '_> {
                     let text = compact(f.unit.slice(m.object().span()), 60);
                     let inner = cx.guarded(format!("{text} != null"));
                     let fresh = object.sources();
-                    return self.aside(&fresh, |e| e.selected(f, m, &object, &inner));
+                    let mut out = self.aside(&fresh, |e| e.selected(f, m, &object, &inner))?;
+                    out.fresh.extend(fresh);
+                    return Ok(match out.val {
+                        Val::Unknown => out,
+                        _ => out.join(Arg::new(Val::Undefined)),
+                    });
                 }
             }
+        }
+        if object.nullish() == Some(true) && calls::optional(m.object()).is_some() {
+            // The optional link before it ends the whole chain.
+            return Ok(Arg::new(Val::Undefined));
         }
         self.selected(f, m, &object, cx)
     }
@@ -176,6 +185,13 @@ impl<'a> Engine<'a, '_, '_> {
         span: Span,
         cx: &Cx,
     ) -> Result<Arg<'a>> {
+        if object.nullish() == Some(true) {
+            let link = self.link(&f.unit, span);
+            let reason = "reads a property of an absent value";
+            self.emit(cx, "error", "inferred", reason, link);
+            self.path.leave(Exit::Throw);
+            return Ok(Arg::unknown());
+        }
         self.receiver_read(f, object, name, span, cx);
         match &object.val {
             Val::Object(Kind::Instance(class, _)) => {
@@ -377,7 +393,7 @@ impl<'a> Engine<'a, '_, '_> {
                             if let Some(e) = &p.init {
                                 part = self.or_default(f, part, e, &p.binding.name, cx)?;
                             }
-                            self.write_name(f, &p.binding, part, kind, p.span, cx);
+                            self.write_name(f, &p.binding, part, kind, p.span, cx)?;
                         }
                         AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
                             if p.computed {
@@ -472,8 +488,7 @@ impl<'a> Engine<'a, '_, '_> {
         value.fresh.extend(self.path.written());
         let (m, object, name) = match place {
             Place::Name(id) => {
-                self.write_name(f, id, value, kind, span, cx);
-                return Ok(());
+                return self.write_name(f, id, value, kind, span, cx);
             }
             Place::Member(m, object, name) => (m, object, name),
             Place::Nothing => return Ok(()),
@@ -538,9 +553,10 @@ impl<'a> Engine<'a, '_, '_> {
         kind: &str,
         span: Span,
         cx: &Cx,
-    ) {
+    ) -> Result<()> {
         let mut value = value;
         value.fresh.extend(self.path.written());
+        let given = value.clone();
         let home = match f.unit.symbol(id) {
             None => Home::Global,
             Some(symbol) => {
@@ -565,10 +581,15 @@ impl<'a> Engine<'a, '_, '_> {
                     } else {
                         Home::Captured
                     }
-                } else if f.unit.is_module(symbol) {
-                    Home::Module
                 } else {
-                    Home::Captured
+                    let known = self.symbol(&f.unit.clone(), symbol)?;
+                    let key = (f.unit.path.clone(), symbol);
+                    self.globals.insert(key, known.join(value));
+                    self.epoch += 1;
+                    match f.unit.is_module(symbol) {
+                        true => Home::Module,
+                        false => Home::Captured,
+                    }
                 }
             }
         };
@@ -582,6 +603,11 @@ impl<'a> Engine<'a, '_, '_> {
             step.data.insert("target".into(), json!(id.name.as_str()));
             step.data.insert("resource".into(), json!(resource));
         }
+        // A callback that outlives the call runs later.
+        if home != Home::Local {
+            self.release(&given, "stored_callback", cx, 0)?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

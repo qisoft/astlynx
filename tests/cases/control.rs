@@ -256,6 +256,94 @@ const CASES: &[Case] = &[
         "async function save(){ await fetch('/x'); db.insert(1) }\nexport async function run(){ await Promise.allSettled([save()]) }",
     ),
     case(
+        "an optional read can be absent",
+        "event",
+        MAYBE,
+        "export function run(flag){ const o = flag ? {enabled: true} : null; if (o?.enabled) db.insert(1); else bus.emit(1) }",
+    ),
+    case(
+        "an optional link ends the whole chain",
+        "db.write",
+        ONE,
+        "export function run(){ const o: any = null; const x = o?.a.b.c; db.insert(1); return x }",
+    ),
+    case(
+        "a read of null ends the call",
+        "db.write",
+        None,
+        "export function run(){ const o: any = null; o.value; db.insert(1) }",
+    ),
+    case(
+        "a replaced function of the module",
+        "db.write",
+        ANY,
+        "function save(){}
+export function run(){ save = () => db.insert(1); save() }",
+    ),
+    case(
+        "a function that other code replaces",
+        "dispatch",
+        MAYBE,
+        "function save(){}
+export function set(f){ save = f }
+export function run(){ save() }",
+    ),
+    case(
+        "a method alone has no receiver",
+        "db.write",
+        MAYBE,
+        "export function run(){ const o = {on: true, save(){ if (this?.on) db.insert(1) }}; const save = o.save; save() }",
+    ),
+    case(
+        "a rejected promise",
+        "db.write",
+        None,
+        "export async function run(){ await Promise.reject(new Error()); db.insert(1) }",
+    ),
+    case(
+        "a rejected promise that nobody awaits",
+        "db.write",
+        ONE,
+        "export async function run(){ Promise.reject(new Error()); db.insert(1) }",
+    ),
+    case(
+        "a callback of finally that throws",
+        "db.write",
+        None,
+        "export async function run(p){ await p.finally(() => { throw Error() }); db.insert(1) }",
+    ),
+    case(
+        "a handler that throws only runs after a rejection",
+        "db.write",
+        ONE,
+        "export async function run(p){ await p.catch(() => { throw Error() }); db.insert(1) }",
+    ),
+    case(
+        "the base of a class is evaluated",
+        "db.write",
+        ONE,
+        "function base(){ db.insert(1); return class {} }
+export function run(){ class Derived extends base() {} }",
+    ),
+    case(
+        "delete evaluates a call",
+        "network",
+        ONE,
+        "export function run(){ delete (fetch('/x') as any) }",
+    ),
+    case(
+        "Date without new reads the clock",
+        "time",
+        ONE,
+        "export function run(){ return Date(0) }",
+    ),
+    case(
+        "new Date with a value does not",
+        "time",
+        None,
+        "export function run(){ return new Date(0) }",
+    ),
+    case(
         "a failure in all reaches the caller",
         "db.write",
         ONE,
@@ -293,6 +381,20 @@ fn promise_lists_start_every_call_before_any_goes_on() {
         (&json!(false), &json!("same time")),
         "{v}"
     );
+}
+
+#[test]
+fn a_try_block_does_not_catch_a_later_callback() {
+    let caught = |body: &str| {
+        let (v, _) = steps(
+            &format!("export async function run(p){{ try {{ {body} }} catch {{}} }}"),
+            "retry",
+        );
+        v["sequence"]["items"][0]["caught"] == true
+    };
+    assert!(caught("await p.then(() => { throw Error() })"));
+    assert!(!caught("p.then(() => { throw Error() })"));
+    assert!(!caught("Promise.reject(Error())"));
 }
 
 #[test]

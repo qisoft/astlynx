@@ -65,9 +65,18 @@ const wait = setTimeout, exit = process.reallyExit.bind(process), Later = Promis
 const rows = []
 let open = true, stray = 0
 const add = (row) => define(rows, rows.length, { value: { __proto__: null, ...row }, enumerable: true })
-const report = (value) => { if (open) { open = false; write(1, `\\nRESULT ${nonce} ${json({ __proto__: null, ...value })}\\n`); exit(0) } }
+// Only plain texts are serialized, so no inherited toJSON takes part.
+const report = (key, text) => { if (open) { open = false; write(1, `\\nRESULT ${nonce} {"${key}":${text}}\\n`); exit(0) } }
+const listed = () => {
+  let out = ''
+  for (let i = 0; i < rows.length; i++) {
+    const { name, safety, ok, error } = rows[i]
+    out += `${i ? ',' : ''}{"name":${json(name)},"safety":${!!safety},"ok":${ok === true}${ok ? '' : `,"error":${json(error)}`}}`
+  }
+  return `[${out}]`
+}
 process.on('unhandledRejection', () => { stray++ })
-process.on('uncaughtException', (e) => report({ crash: Text(e) }))
+process.on('uncaughtException', (e) => report('crash', json(Text(e))))
 const limit = (p) => apply(race, Later, [[p, new Later((_, r) => wait(r, 3000, new Failure('timeout')))]])
 const tools = {
   equal: (a, b) => same(a, b),
@@ -78,8 +87,8 @@ const tools = {
     try { await limit((async () => f())()); add({ name, safety, ok: true }) }
     catch (e) { add({ name, safety, ok: false, error: apply(slice, Text(e?.message ?? e), [0, 300]) }) }
   },
-  answer: (value) => report({ answer: value }),
-  __finish: () => report({ checks: rows }),
+  answer: (value) => report('answer', json(value)),
+  __finish: () => report('checks', listed()),
 }
 for (const name in tools) define(globalThis, name, { value: tools[name] })
 """

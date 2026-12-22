@@ -164,6 +164,8 @@ impl<'a> Engine<'a, '_, '_> {
         // What the next one fulfills with, by the outcome of this one.
         let mut fulfilled = settled.clone();
         let mut handled = None;
+        // Callbacks that always throw.
+        let mut failing = 0;
         // One promise either fulfills or rejects.
         let activation = self.activation();
         for (i, a) in call.args.iter().enumerate() {
@@ -190,6 +192,8 @@ impl<'a> Engine<'a, '_, '_> {
                 inner = cx.clone();
             }
             if !awaited {
+                // The code around has moved on when the callback fails.
+                inner.caught = false;
                 inner.sure = false;
                 inner.once = false;
             }
@@ -201,9 +205,13 @@ impl<'a> Engine<'a, '_, '_> {
                     } else {
                         settled.clone()
                     };
-                    let value = self.aside(&BTreeSet::new(), |e| {
-                        e.callback(call, c, &[input], &inner, Some("promise"))
+                    let before = self.path.clone();
+                    let mut value = Arg::unknown();
+                    let end = self.arm(&before, &BTreeSet::new(), |e| {
+                        value = e.callback(call, c, &[input], &inner, Some("promise"))?;
+                        Ok(())
                     })?;
+                    failing += usize::from(end.fails());
                     match (always, rejected) {
                         (true, _) => {}
                         (_, true) => handled = Some(flat(value)),
@@ -228,10 +236,23 @@ impl<'a> Engine<'a, '_, '_> {
                 step.late = true;
             }
         }
+        if failing > 0 && failing == call.args.len() && call.name != "catch" {
+            self.reject(call.usage);
+        }
         Ok(promise_of(match handled {
             Some(value) => fulfilled.join(value),
             None => fulfilled,
         }))
+    }
+
+    /// A promise certainly rejects. An await ends the path, and a list of
+    /// promises ends with it.
+    pub(super) fn reject(&mut self, usage: Use) {
+        match usage {
+            Use::Awaited => self.path.leave(Exit::Throw),
+            Use::Joined => self.rejected += 1,
+            _ => {}
+        }
     }
 
     pub(super) fn global(
@@ -311,7 +332,12 @@ impl<'a> Engine<'a, '_, '_> {
             .effects(&call.unit)
             .and_then(|e| e.models.get(path))
             .cloned();
-        let kind = match builtin::global(path, call.args.len()) {
+        // Without new it ignores its arguments.
+        let count = match path == "Date" && !call.new {
+            true => 0,
+            false => call.args.len(),
+        };
+        let kind = match builtin::global(path, count) {
             Some(kind) => kind.to_owned(),
             None => match own {
                 Some(kind) => kind,
@@ -366,6 +392,19 @@ impl<'a> Engine<'a, '_, '_> {
                                 _ => out.val,
                             };
                         }
+                    }
+                    "Promise.resolve" => {
+                        out = promise_of(flat(call.arg(0).cloned().unwrap_or_else(Arg::unknown)));
+                    }
+                    "Promise.reject" => {
+                        let caught = cx.caught && matches!(call.usage, Use::Awaited | Use::Joined);
+                        let inner = Cx {
+                            caught,
+                            ..cx.clone()
+                        };
+                        self.effect(call, &inner, "error", "proven", "rejected promise");
+                        self.reject(call.usage);
+                        out = promise_of(Arg::unknown());
                     }
                     _ if path.starts_with("Promise.") => {
                         let inner = Arg {

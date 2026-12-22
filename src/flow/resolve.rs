@@ -385,6 +385,14 @@ impl<'a> Engine<'a, '_, '_> {
         if unit.mutated(id) && !matches!(value.val, Val::Func(_) | Val::Class(_)) {
             value.fresh.insert(format!("state {label}"));
         }
+        if unit.sem.scoping().symbol_is_mutated(id) && matches!(value.val, Val::Func(_)) {
+            // Another function may have replaced the declared one.
+            value = value.join(Arg {
+                id: label,
+                home,
+                ..Arg::unknown()
+            });
+        }
         self.globals.insert(key, value.clone());
         Ok(value)
     }
