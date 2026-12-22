@@ -38,6 +38,7 @@ impl<'a> Engine<'a, '_, '_> {
             if arrow.expression {
                 if let Some(Statement::ExpressionStatement(s)) = body.statements.first() {
                     let value = self.used(f, &s.expression, cx, Use::Returned)?;
+                    let value = self.passed_on(f, value, s.span, cx)?;
                     f.returns.borrow_mut().push((value, BTreeSet::new()));
                 }
                 return Ok(());
@@ -103,7 +104,10 @@ impl<'a> Engine<'a, '_, '_> {
             Statement::IfStatement(s) => self.choose(f, s, cx)?,
             Statement::ReturnStatement(s) => {
                 let value = match &s.argument {
-                    Some(e) => self.used(f, e, cx, Use::Returned)?,
+                    Some(e) => {
+                        let value = self.used(f, e, cx, Use::Returned)?;
+                        self.passed_on(f, value, e.span(), cx)?
+                    }
                     None => Arg::new(Val::Undefined),
                 };
                 if matches!(value.val, Val::Object(Kind::Promise(..))) {

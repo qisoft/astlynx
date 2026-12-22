@@ -711,6 +711,9 @@ impl<'a> Arg<'a> {
             _ => false,
         };
         if same {
+            // One of them may already be one of several values.
+            self.exact &= other.exact;
+            self.present = present;
             return self;
         }
         if let Some(choice) = self.choice(&other) {

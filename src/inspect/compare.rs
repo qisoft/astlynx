@@ -6,6 +6,12 @@ use std::collections::BTreeMap;
 const FACTS: &[&str] = &["inputs", "sequence", "uses", "properties", "signature"];
 
 const FACT: usize = 240;
+/// Length of a fact in a snapshot that has no room for longer ones.
+const BRIEF: usize = 40;
+/// Bytes of a snapshot with facts of full length. A handle holds the card too.
+const ROOM: usize = 48 << 10;
+/// Between the failing step and one of the steps before it.
+const FAILS: &str = " fails after ";
 
 /// Fields that name storage. All others quote the code.
 const PLACED: &[&str] = &["resource", "identity", "varies_with", "may_vary_with"];
@@ -49,13 +55,46 @@ fn unplaced(text: &str) -> String {
 
 /// A long fact keeps its beginning and a mark of the whole.
 fn short(text: String) -> String {
+    clipped(text, FACT)
+}
+
+/// Keep every fact comparable with shorter texts. The result depends on the
+/// facts alone, so two snapshots can still be compared.
+fn brief(snapshot: &mut Value) {
+    let all = snapshot.as_object_mut().into_iter().flatten();
+    for (key, facts) in all.filter(|(key, _)| *key != "gaps") {
+        let Some(facts) = facts.as_array_mut() else {
+            continue;
+        };
+        let mut texts: Vec<String> = facts
+            .iter()
+            .filter_map(|f| f.as_str().map(str::to_owned))
+            .collect();
+        if key == "after_failure" {
+            // One line for each failure instead of one for each pair.
+            let step = |text: &str| text.split(FAILS).next().unwrap_or(text).to_owned();
+            let mut steps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for text in texts {
+                steps.entry(step(&text)).or_default().push(text);
+            }
+            texts = steps.into_values().map(|all| all.join("\n")).collect();
+        }
+        *facts = texts
+            .into_iter()
+            .map(|t| json!(clipped(t, BRIEF)))
+            .collect();
+    }
+    snapshot["brief"] = json!(true);
+}
+
+fn clipped(text: String, limit: usize) -> String {
     use std::hash::{DefaultHasher, Hash, Hasher};
-    if text.chars().count() <= FACT {
+    if text.chars().count() <= limit {
         return text;
     }
     let mut hash = DefaultHasher::new();
     text.hash(&mut hash);
-    let start: String = text.chars().take(FACT).collect();
+    let start: String = text.chars().take(limit).collect();
     format!("{start}… #{:08x}", hash.finish() as u32)
 }
 
@@ -232,7 +271,7 @@ impl graph::Graph<'_> {
                 left.map(|d| {
                     let how = plain(d, &["certain", "why", "may_roll_back"]);
                     short(format!(
-                        "{} fails after {} {how}",
+                        "{}{FAILS}{} {how}",
                         name(&f["step"]),
                         name(&d["step"])
                     ))
@@ -264,7 +303,7 @@ impl graph::Graph<'_> {
                 .filter_map(Value::as_str)
                 .chain([strv(d, "path")]),
         )?;
-        Ok(json!({
+        let mut out = json!({
             "known":known,
             "gaps":gaps,
             "holder":self.holder_of(d)?,
@@ -278,7 +317,11 @@ impl graph::Graph<'_> {
             "after_failure":failures,
             "uses":list("uses",&["owner","access","via"]),
             "files":files,
-        }))
+        });
+        if serde_json::to_string(&out)?.len() > ROOM {
+            brief(&mut out);
+        }
+        Ok(out)
     }
 
     pub(crate) fn compare(
@@ -334,7 +377,14 @@ impl graph::Graph<'_> {
         v["status"] = json!("compared");
         v["location"] = loc(d);
         v["rebinding"] = json!({"status":"bound","by":how,"moved":loc(d)!=loc(saved)});
-        let after = self.snapshot(d)?;
+        let mut after = self.snapshot(d)?;
+        let mut before = before.clone();
+        match (before["brief"] == true, after["brief"] == true) {
+            (true, false) => brief(&mut after),
+            (false, true) => brief(&mut before),
+            _ => {}
+        }
+        let before = &before;
         let gaps: BTreeSet<_> = [("before", before), ("after", &after)]
             .iter()
             .flat_map(|(side, v)| {

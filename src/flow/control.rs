@@ -410,14 +410,21 @@ impl<'a> Engine<'a, '_, '_> {
                     return Ok(());
                 }
                 let item = self.element(&right, None);
-                self.each(f, &s.left, (&right, item), (&s.body, s.r#await), cx, at)
+                self.each(
+                    f,
+                    &s.left,
+                    (&right, item, false),
+                    (&s.body, s.r#await),
+                    cx,
+                    at,
+                )
             }
             Statement::ForInStatement(s) => {
                 let right = self.expr(f, &s.right, cx)?;
                 self.each(
                     f,
                     &s.left,
-                    (&right, Arg::unknown()),
+                    (&right, Arg::unknown(), true),
                     (&s.body, false),
                     cx,
                     at,
@@ -431,12 +438,16 @@ impl<'a> Engine<'a, '_, '_> {
         &mut self,
         f: &Rc<Frame<'a>>,
         left: &'a ForStatementLeft<'a>,
-        (list, item): (&Arg<'a>, Arg<'a>),
+        (list, item, keys): (&Arg<'a>, Arg<'a>, bool),
         (body, waits): (&'a Statement<'a>, bool),
         cx: &Cx,
         at: u32,
     ) -> Result<()> {
-        let all = self.every_item(list).unwrap_or_default();
+        let mut all = match keys {
+            // The list itself is no list of its keys.
+            true => vec![],
+            false => self.every_item(list).unwrap_or_default(),
+        };
         let round = Round {
             at,
             // Nothing has changed a known list yet.
@@ -444,26 +455,21 @@ impl<'a> Engine<'a, '_, '_> {
             fresh: list.sources(),
             ..Round::default()
         };
+        // The items of a plain list can be promises. No round gets past one that
+        // does not fulfill.
+        let ends = |a: &Arg| matches!(a.fate(), Fate::Rejects | Fate::Never);
+        let end = all.iter().position(ends).filter(|_| waits);
+        all.truncate(end.map_or(all.len(), |end| end + 1));
+        let reached = &all[..end.unwrap_or(all.len())];
+        let reached = reached.iter().cloned().reduce(Arg::join);
         self.repeat(f, cx, round, |e, cx| {
             let mut item = item;
             if waits {
-                // The items of a plain list can be promises.
-                for one in &all {
-                    if matches!(one.val, Val::Object(Kind::Promise(..))) {
-                        e.waited(&one.id);
-                        e.handled(&one.id, cx.caught);
-                    }
-                }
-                match item.fate() {
-                    Fate::Rejects => e.path.leave(Exit::Throw),
-                    Fate::Never => e.path.dead = true,
-                    Fate::Open => e.risk(),
-                    Fate::Fulfills => {}
-                }
+                e.arrives(all.first().unwrap_or(&item), cx.caught);
                 if e.path.dead {
                     return Ok(());
                 }
-                item = promise::flat(item);
+                item = promise::flat(reached.unwrap_or(item));
             }
             match left {
                 ForStatementLeft::VariableDeclaration(d) => {
@@ -473,8 +479,42 @@ impl<'a> Engine<'a, '_, '_> {
                 }
                 _ => e.assign(f, left.to_assignment_target(), item, "mutation.assign", cx)?,
             }
-            e.statement(f, body, cx)
+            if !waits || all.len() < 2 {
+                return e.statement(f, body, cx);
+            }
+            let before = e.path.clone();
+            let mut end = e.arm(&before, &BTreeSet::new(), |e| e.statement(f, body, cx))?;
+            end.catch(&before, |exit| e.next_round(exit, at));
+            // Nobody takes what is behind the round that ends the loop.
+            let early = end.leaves();
+            e.adopt(end);
+            for item in all[1..].iter().filter(|_| !(early && cx.caught)) {
+                if !e.path.dead {
+                    e.arrives(item, cx.caught);
+                }
+            }
+            match all.last().map(Arg::fate) {
+                _ if e.path.dead => {}
+                Some(Fate::Rejects) => e.path.leave(Exit::Throw),
+                Some(Fate::Never) => e.path.dead = true,
+                _ => {}
+            }
+            Ok(())
         })
+    }
+
+    /// A loop waits for this item of its list.
+    fn arrives(&mut self, item: &Arg<'a>, caught: bool) {
+        if matches!(item.val, Val::Object(Kind::Promise(..))) {
+            self.waited(&item.id);
+            self.handled(&item.id, caught);
+        }
+        match item.fate() {
+            Fate::Rejects => self.path.leave(Exit::Throw),
+            Fate::Never => self.path.dead = true,
+            Fate::Open => self.risk(),
+            Fate::Fulfills => {}
+        }
     }
 
     /// The condition of a loop. It runs once more than the body. None if the
@@ -561,6 +601,8 @@ impl<'a> Engine<'a, '_, '_> {
         // Tests run in order until one matches.
         let mut labels = vec![];
         let mut chosen = None;
+        // No test behind this case runs, although an earlier one may match.
+        let mut last = None;
         let mut decided = true;
         let mut open = cx.clone();
         // The way into each case. A later test only runs if it did not match.
@@ -574,13 +616,14 @@ impl<'a> Engine<'a, '_, '_> {
                 "{name} === {}",
                 compact(f.unit.slice(test.span()), 40)
             ));
-            if chosen.is_some() {
+            if chosen.is_some() || last.is_some() {
                 continue;
             }
             let value = self.expr(f, test, &open)?;
             entries[i] = Some(self.path.clone());
             match expr::binary(BinaryOperator::StrictEquality, &subject, &value) {
                 Val::Bool(true) if decided => chosen = Some(i),
+                Val::Bool(true) => last = Some(i),
                 Val::Bool(false) => {}
                 _ => {
                     decided = false;
@@ -589,7 +632,7 @@ impl<'a> Engine<'a, '_, '_> {
             }
         }
         let other = s.cases.iter().position(|c| c.test.is_none());
-        let complete = other.is_some();
+        let complete = other.is_some() || last.is_some();
         if decided && chosen.is_none() {
             chosen = other;
             if chosen.is_none() {
@@ -606,21 +649,23 @@ impl<'a> Engine<'a, '_, '_> {
             }
         }
         groups.retain(|g| !g.is_empty());
+        // The others are only reached from the case before them.
+        let direct = |i: usize| match (chosen, last) {
+            (Some(chosen), _) => i == chosen,
+            (_, Some(last)) => i <= last && s.cases[i].test.is_some(),
+            _ => true,
+        };
+        groups.retain(|g| g.iter().any(|i| direct(*i)));
         let at = (f.id > 0).then_some((f.id, s.span.start));
         let of = if complete { groups.len() } else { 0 };
         let mut ends = vec![];
         for (branch, group) in groups.iter().enumerate() {
-            if let Some(i) = chosen {
-                if !group.contains(&i) {
-                    continue;
-                }
-            }
-            let start = chosen.map_or(0, |i| group.iter().position(|g| *g == i).unwrap());
+            let start = group.iter().position(|i| direct(*i)).unwrap_or(0);
             let filled = group
                 .iter()
                 .filter(|i| !s.cases[**i].consequent.is_empty())
                 .count();
-            let ways = group[start..].iter();
+            let ways = group[start..].iter().filter(|i| direct(**i));
             let mut ways = ways.map(|i| entries[*i].as_ref().unwrap_or(&unmatched));
             let Some(before) = ways.find(|way| !way.dead) else {
                 continue;
@@ -629,8 +674,10 @@ impl<'a> Engine<'a, '_, '_> {
             let mut end = self.arm(before, &subject.sources(), |e| {
                 let mut entered: Vec<&str> = vec![];
                 for (nth, &i) in group[start..].iter().enumerate() {
-                    entered.push(&labels[i]);
-                    if chosen.is_none() && nth > 0 {
+                    if direct(i) {
+                        entered.push(&labels[i]);
+                    }
+                    if direct(i) && nth > 0 {
                         e.enter_case(f, entries[i].as_ref().unwrap_or(&unmatched), &binds);
                     }
                     if chosen.is_some() {
@@ -758,7 +805,8 @@ impl<'a> Engine<'a, '_, '_> {
                 // It goes on after a failure as well.
                 self.interrupted(first..steps, risk);
                 for step in &mut self.steps[first..steps] {
-                    step.caught |= done.dead && step.timing.is_none();
+                    let here = step.timing.is_none() && !step.unhandled();
+                    step.caught |= done.dead && here;
                 }
             }
             if done.dead {

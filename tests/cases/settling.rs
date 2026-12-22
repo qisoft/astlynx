@@ -174,3 +174,124 @@ fn a_resolved_promise_is_the_same_promise() {
         (&json!("error"), &json!(true))
     );
 }
+
+/// The kinds of all steps besides waiting, whether each error is caught, and
+/// what a failure leaves behind.
+fn outcome(body: &str) -> (Vec<String>, Vec<bool>, String) {
+    let (v, mut kinds) = steps(
+        &format!("export async function run(flag){{ {body} }}"),
+        "retry",
+    );
+    kinds.retain(|k| k != "await");
+    let rows = v["sequence"]["items"].as_array().unwrap();
+    let errors = rows.iter().filter(|r| r["kind"] == "error");
+    let caught = errors.map(|r| r["caught"] == true).collect();
+    (kinds, caught, v["after_failure"].to_string())
+}
+
+#[test]
+fn nothing_follows_a_promise_that_never_settles() {
+    for wait in [
+        "await new Promise(() => {})",
+        "await new Promise((resolve) => resolve(Promise.race([])))",
+        "await { then(){} }",
+    ] {
+        let (kinds, ..) = outcome(&format!("{wait}; db.insert(1)"));
+        assert!(kinds.is_empty(), "{wait}: {kinds:?}");
+    }
+    // Some other code can still settle these.
+    for wait in [
+        "await new Promise((resolve) => { globalThis.done = resolve })",
+        "await new Promise(function () { globalThis.done = arguments[0] })",
+    ] {
+        let (kinds, ..) = outcome(&format!("{wait}; db.insert(1)"));
+        assert!(kinds.contains(&"db.write".into()), "{wait}: {kinds:?}");
+    }
+}
+
+#[test]
+fn a_settled_promise_ignores_later_errors() {
+    let (_, caught, left) =
+        outcome("db.insert(1); await new Promise((resolve) => { resolve(1); throw Error() })");
+    assert_eq!(caught, [true]);
+    assert!(!left.contains("db.write"), "{left}");
+    let (_, caught, left) = outcome(
+        "db.insert(1); await new Promise((resolve) => { if (flag) resolve(1); throw Error() })",
+    );
+    assert_eq!(caught, [false]);
+    assert!(left.contains("db.write"), "{left}");
+}
+
+#[test]
+fn each_promise_needs_its_own_handler() {
+    let caught = |body: &str| outcome(&format!("const p = Promise.reject(1); {body}")).1;
+    let next = "const q = p.then((x) => x); p.catch(() => {});";
+    assert_eq!(caught(next), [false]);
+    assert_eq!(caught(&format!("{next} await q")), [false]);
+    assert_eq!(caught(&format!("{next} q.catch(() => {{}})")), [true]);
+    let inside = "async function save(){ try { throw 1 } catch {} } const q = save(); await q";
+    assert_eq!(outcome(inside).1, [true]);
+}
+
+#[test]
+fn an_object_with_a_then_method_settles_a_promise() {
+    let then = "{ then(resolve){ db.insert(1); resolve(false) } }";
+    for value in [
+        then.to_owned(),
+        format!("Promise.resolve({then})"),
+        format!("new Promise((resolve) => resolve({then}))"),
+        format!("(async () => ({then}))()"),
+        format!("Promise.resolve(1).then(() => ({then}))"),
+    ] {
+        let (kinds, ..) = outcome(&format!("if (!(await {value})) bus.emit(1)"));
+        assert_eq!(kinds, ["db.write", "event"], "{value}");
+    }
+    let (kinds, caught, _) =
+        outcome("await { then(_, reject){ db.insert(1); reject(1) } }; bus.emit(1)");
+    assert_eq!((kinds.len(), &caught[..]), (2, &[false][..]));
+}
+
+#[test]
+fn a_list_settles_in_its_own_order() {
+    let (_, caught, left) = outcome("db.insert(1); await Promise.any([])");
+    assert_eq!(caught, [false]);
+    assert!(left.contains("db.write"), "{left}");
+    let (kinds, ..) =
+        outcome("await Promise.race([Promise.reject(1), Promise.resolve(2)]); db.insert(1)");
+    assert_eq!(kinds, ["error"]);
+    // Only the first argument is the list.
+    let (_, caught, _) = outcome("try { await Promise.all([], [Promise.reject(1)]) } catch {}");
+    assert_eq!(caught, [false]);
+}
+
+#[test]
+fn a_loop_waits_for_one_item_after_the_other() {
+    let list = "[Promise.resolve(1), Promise.reject(2)]";
+    let (_, caught, _) = outcome(&format!(
+        "try {{ for await (const x of {list}) {{ break }} }} catch {{}}"
+    ));
+    assert_eq!(caught, [false]);
+    let (_, caught, _) = outcome(&format!(
+        "try {{ for await (const x of {list}) {{}} }} catch {{}}"
+    ));
+    assert_eq!(caught, [true]);
+    let (kinds, ..) = outcome(&format!(
+        "for await (const x of {list}) db.insert(1); bus.emit(1)"
+    ));
+    assert!(kinds.contains(&"db.write".into()) && !kinds.contains(&"event".into()));
+    let (kinds, ..) = outcome("for await (const x of [Promise.reject(1), 2]) db.insert(1)");
+    assert_eq!(kinds, ["error"]);
+}
+
+#[test]
+fn a_throw_before_an_executor_settles_rejects() {
+    let certain = |executor: &str| {
+        let code = format!(
+            "export async function run(j, u){{ try {{ await new Promise((ok) => {{ {executor} }}).then(() => bus.emit(1)) }} catch {{}} }}"
+        );
+        steps(&code, "retry").0["sequence"]["items"][0]["certain"].clone()
+    };
+    assert_eq!(certain("JSON.parse(j); ok()"), false);
+    assert_eq!(certain("JSON.parse(j); [1].forEach(() => ok())"), false);
+    assert_eq!(certain("ok(); JSON.parse(j)"), true);
+}

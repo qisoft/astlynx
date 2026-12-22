@@ -10,7 +10,7 @@ use oxc_span::{GetSpan, Span};
 use serde_json::{json, Map, Value};
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     rc::Rc,
 };
 
@@ -105,6 +105,21 @@ pub(crate) struct Def<'a> {
     pub call: Callable<'a>,
     pub class: Option<Rc<ClassRef<'a>>>,
 }
+impl Def<'_> {
+    /// The code can do something with what it is given.
+    fn takes_arguments(&self) -> bool {
+        let params = self.call.params();
+        let used = |p: &FormalParameter| {
+            let id = p.pattern.get_binding_identifier();
+            id.and_then(|id| id.symbol_id.get()).is_none_or(|id| {
+                let mut uses = self.unit.sem.scoping().get_resolved_references(id);
+                uses.next().is_some()
+            })
+        };
+        let all = !self.call.arrow() && self.unit.slice(self.call.span()).contains("arguments");
+        all || params.rest.is_some() || params.items.iter().any(used)
+    }
+}
 
 pub(crate) struct ClassRef<'a> {
     pub unit: Rc<Unit<'a>>,
@@ -124,6 +139,8 @@ pub(crate) struct Frame<'a> {
     /// Returned values and what decided about each return.
     returns: RefCell<Vec<(Arg<'a>, BTreeSet<String>)>>,
     active: Cell<bool>,
+    /// Its result is a promise, which takes over what it returns.
+    promises: Cell<bool>,
     module: bool,
     /// Grows with every change of a binding.
     version: Cell<u32>,
@@ -190,6 +207,17 @@ impl Guard {
     }
 }
 
+/// What a promise does with the failure of a step that belongs to it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Carry {
+    /// Nobody has taken it yet.
+    Open,
+    /// A handler or another promise has. Whoever waits again still sees it.
+    Taken,
+    /// It never leaves the code of the step.
+    Inside,
+}
+
 #[derive(Clone)]
 pub(crate) struct Step {
     pub kind: String,
@@ -214,7 +242,7 @@ pub(crate) struct Step {
     /// Runs before a promise settles that the inspected function returns.
     pub returned: bool,
     /// The promises that carry its failure to whoever awaits them.
-    pub promises: BTreeSet<String>,
+    pub promises: BTreeMap<String, Carry>,
     /// Groups of steps without a fixed order, with the member it belongs to:
     /// the calls of a promise list, or the rounds of a loop.
     pub groups: Vec<(usize, usize)>,
@@ -229,6 +257,10 @@ impl Step {
     }
     pub fn local(&self) -> bool {
         self.scope == Some(Home::Local)
+    }
+    /// Some promise with its failure has no handler.
+    fn unhandled(&self) -> bool {
+        self.promises.values().any(|c| *c == Carry::Open)
     }
     /// Bookkeeping steps that are not effects.
     pub fn quiet(&self) -> bool {
@@ -423,10 +455,16 @@ pub(crate) struct Engine<'a, 'g, 'db> {
     /// of steps before each of them.
     risks: Vec<usize>,
     pending: Vec<Pending>,
+    /// Promises that had already rejected when the walk got them.
+    rejected: HashSet<String>,
     /// Functions that replace members of an object, by its identity.
     replaced: HashMap<(String, String), Arg<'a>>,
     /// Literals of the walk. They can refer to each other.
     shapes: Vec<Rc<Shape<'a>>>,
+    /// Classes that derive from a type, by its file and name.
+    descendants: HashMap<(String, String), types::Descendants<'a>>,
+    /// Other names of an import or an export.
+    renamed: Option<HashMap<String, BTreeSet<String>>>,
     /// Classes whose instances are being initialized.
     building: Vec<(String, u32)>,
     /// Exports that are being resolved.
@@ -493,8 +531,11 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
             overlaps: false,
             risks: vec![],
             pending: vec![],
+            rejected: HashSet::new(),
             replaced: HashMap::new(),
             shapes: vec![],
+            descendants: HashMap::new(),
+            renamed: None,
             building: vec![],
             exporting: HashSet::new(),
             memo: Memo::new(),
@@ -565,7 +606,10 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
             this
         };
         let id = self.activation();
-        self.frame(id, &def.unit, scope, this, false)
+        let frame = self.frame(id, &def.unit, scope, this, false);
+        let promises = def.call.is_async() && !def.call.generator();
+        frame.promises.set(promises);
+        frame
     }
 
     /// Number zero stands for code outside of the walked activations.
@@ -585,6 +629,7 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
             this,
             returns: Default::default(),
             active: Cell::new(id > 0),
+            promises: Cell::new(false),
             module,
             version: Cell::new(0),
         });
@@ -716,7 +761,7 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
             callee: None,
             late: false,
             returned: false,
-            promises: BTreeSet::new(),
+            promises: BTreeMap::new(),
             groups: vec![],
             data: Map::new(),
         });

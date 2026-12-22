@@ -333,7 +333,7 @@ class Tools:
             option = {"select": FULL, **{k: option[k] for k in ("file",) if k in option}}
         elif self.arm == "new-default":
             option = {k: option[k] for k in ("file",) if k in option}
-        elif self.arm in ("new-intent", "new-select") and self.arm[4:] not in option:
+        elif self.arm in ("new-intent", "new-select") and not option.get(self.arm[4:]):
             raise ToolError(f"option {self.arm[4:]} is required")
         for key, value in option.items():
             if value is None:
@@ -506,9 +506,9 @@ def attempt(project, options, task, arm, provider, trial, open_session=session):
         # A turn without counters cannot enter a comparison of cost.
         row["error"] = f"the provider reported no usage, outcome {row['status']}"
         row["status"] = "infrastructure"
-    if row["status"] != "infrastructure" and (other := tasks.another_model(row)):
+    if row["status"] != "infrastructure" and (other := tasks.another_model(row)) is not None:
         # The provider fell back to a model that is not part of the comparison.
-        row["error"] = f"answered by {other}, outcome {row['status']}"
+        row["error"] = f"answered by {other or 'an unnamed model'}, outcome {row['status']}"
         row["status"] = "infrastructure"
     for record in row["requests"]:
         record.pop("reported_usage", None)

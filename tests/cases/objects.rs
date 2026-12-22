@@ -1,5 +1,6 @@
 //! Identity and contents of objects: receivers, instances, accessors, copies
 //! and promises that settle elsewhere.
+use super::evidence::{inspect, kind};
 use super::semantics::{case, check, steps, Case, ANY, MAYBE, ONE};
 use super::*;
 
@@ -847,4 +848,42 @@ fn repeated_risks_do_not_add_up() {
     code.push_str("export function run(){ f7(); db.insert(1) }");
     let (_, kinds) = steps(&code, "retry");
     assert_eq!(kinds, ["db.write"]);
+}
+
+#[test]
+fn a_derived_class_is_found_under_every_name_of_its_base() {
+    let s = Sandbox::new();
+    s.write(
+        "base.ts",
+        "export default class Base { run(){ this.save() } save(){} }\nexport { Base as Store }\n",
+    );
+    for (i, head) in [
+        "import { Store as Parent } from './base'\nexport class A extends Parent",
+        "import Parent from './base'\nexport class B extends Parent",
+        "import * as base from './base'\nexport class C extends base.Store",
+    ]
+    .iter()
+    .enumerate()
+    {
+        s.write(
+            &format!("derived{i}.ts"),
+            &format!("{head} {{ save = () => db.insert({i}) }}\n"),
+        );
+    }
+    let v = inspect(&s, "Base.run", &[]);
+    let row = kind(&v, "db.write");
+    assert_eq!(row["sites"], 3, "{v}");
+    assert_eq!((&row["at_least"], &row["at_most"]), (&json!(0), &json!(1)));
+}
+
+#[test]
+fn an_interface_reaches_the_fields_of_its_classes() {
+    let s = Sandbox::new();
+    s.write(
+        "a.ts",
+        "interface Box { value: number }\nclass C implements Box { value = 0; get(){ return this.value } }\nclass D { value = 0 }\nfunction set(b: Box){ b.value = 1 }\n",
+    );
+    let writers = |name: &str| inspect(&s, name, &["--select", "state"])["state"].to_string();
+    assert!(writers("C.value").contains("\"owner\":\"set\""));
+    assert!(!writers("D.value").contains("\"owner\":\"set\""));
 }

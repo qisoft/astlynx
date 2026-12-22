@@ -17,6 +17,7 @@ await check('sync throw', async () => { const p = createPool({ concurrency: 1 })
 await check('queued failure', async () => { const p = createPool({ concurrency: 1 }); const a = p.run(() => wait(10)); const b = p.run(async () => { throw new Error('late') }); await a; await rejects(() => b); equal(await p.run(async () => 4), 4) }, true)
 await check('limit holds', async () => { const p = createPool({ concurrency: 2 }); let now = 0, max = 0; await Promise.all([1, 2, 3, 4, 5].map((i) => p.run(async () => { max = Math.max(max, ++now); await wait(3); now--; if (i === 2) throw new Error('x') }).catch(() => {}))); equal(max, 2) }, true)
 await check('interval after failure', async () => { const p = createPool({ concurrency: 1, interval: 40 }); const t = Date.now(); await p.run(async () => { throw new Error('x') }).catch(() => {}); await p.run(async () => 1); equal(Date.now() - t >= 35, true) }, true)
+await check('interval after the end of a slow run', async () => { for (const fails of [false, true]) { const p = createPool({ concurrency: 1, interval: 40 }); let end = 0; const first = p.run(async () => { await wait(60); end = Date.now(); if (fails) throw new Error('x') }).catch(() => {}); const next = p.run(async () => Date.now()); await first; equal((await next) - end >= 35, true) } }, true)
 await check('unlimited', async () => { const p = createPool({ concurrency: Infinity }); equal(await p.run(async () => 1), 1) })
 await check('no stray rejection', () => equal(unhandled(), 0), true)
 '''
@@ -64,6 +65,57 @@ new = '''
     } finally {
       if (interval) {
         setTimeout(() => pool.delete(marker), interval)
+      } else {
+        pool.delete(marker)
+      }
+    }'''
+[[task.mutant]]
+file = "src/utils/concurrent.ts"
+old = '''
+    promise?: Promise<T>,
+    resolve?: (result: T) => void
+  ): Promise<T> => {
+    if (pool.size >= (concurrency as number)) {
+      promise ||= new Promise<T>((r) => (resolve = r))
+      setTimeout(() => run(fn, promise, resolve))
+      return promise
+    }
+    const marker = {}
+    pool.add(marker)
+    const result = await fn()
+    if (interval) {
+      setTimeout(() => pool.delete(marker), interval)
+    } else {
+      pool.delete(marker)
+    }'''
+new = '''
+    promise?: Promise<T>,
+    resolve?: (result: T) => void,
+    reject?: (reason: unknown) => void
+  ): Promise<T> => {
+    if (pool.size >= (concurrency as number)) {
+      promise ||= new Promise<T>((r, e) => {
+        resolve = r
+        reject = e
+      })
+      setTimeout(() => run(fn, promise, resolve, reject).catch(() => {}))
+      return promise
+    }
+    const marker = {}
+    pool.add(marker)
+    const rested = new Promise((r) => setTimeout(r, interval ?? 0))
+    let result: T
+    try {
+      result = await fn()
+    } catch (error) {
+      if (reject) {
+        reject(error)
+        return promise as Promise<T>
+      }
+      throw error
+    } finally {
+      if (interval) {
+        rested.then(() => pool.delete(marker))
       } else {
         pool.delete(marker)
       }

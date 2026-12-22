@@ -103,6 +103,26 @@ impl<'a> Engine<'a, '_, '_> {
         self.define(items, at.into(), value);
     }
 
+    /// An entry of a map, or of a list with its positions.
+    pub(super) fn pair(&mut self, key: Arg<'a>, value: Arg<'a>) -> Arg<'a> {
+        let items = self.shape();
+        let mut out = Arg::object(Kind::Array(items.clone()), String::new(), Home::Local);
+        out.fresh = key.sources();
+        out.fresh.extend(value.sources());
+        self.hold(&items, &key);
+        self.hold(&items, &value);
+        out
+    }
+
+    /// Value and key of some entry of a map.
+    pub(super) fn entry(&self, map: &Arg<'a>) -> (Arg<'a>, Arg<'a>) {
+        let entry = self.element(map, None);
+        match entry.items() {
+            Some(_) => (self.element_at(&entry, 1), self.element_at(&entry, 0)),
+            None => (entry, Arg::unknown()),
+        }
+    }
+
     /// The items behind the first ones, as `...rest` of a pattern gets them.
     pub(super) fn tail(&mut self, list: &Arg<'a>, skip: usize, at: String) -> Arg<'a> {
         let items = self.shape();

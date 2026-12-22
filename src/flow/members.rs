@@ -23,6 +23,17 @@ impl<'a> Engine<'a, '_, '_> {
                     Home::Global,
                 )),
             },
+            // The class of a namespace import.
+            Expression::StaticMemberExpression(m) => match &m.object {
+                Expression::Identifier(id) => match class.unit.symbol(id) {
+                    Some(symbol) => {
+                        let object = self.symbol(&class.unit, symbol);
+                        object.map(|object| self.member(&object, &m.property.name))
+                    }
+                    None => Ok(Arg::unknown()),
+                },
+                _ => Ok(Arg::unknown()),
+            },
             _ => Ok(Arg::unknown()),
         };
         result.map_err(|e| self.error.get_or_insert(e)).ok()
@@ -253,6 +264,8 @@ impl<'a> Engine<'a, '_, '_> {
             state.write(name.into(), old.join(next), false);
         } else if let Some(next) = next {
             state.put(name.into(), next);
+            // A copy of the object does not get it at all.
+            state.doubt(name);
         }
     }
 
@@ -497,15 +510,7 @@ impl<'a> Engine<'a, '_, '_> {
                 }
             }
             Some(Member::Property(owner, p)) => {
-                if let Some(call) = p.value.as_ref().and_then(callable) {
-                    let def = Rc::new(Def {
-                        unit: owner.unit.clone(),
-                        name: name.into(),
-                        at: p.key.span().start,
-                        span: p.span,
-                        call,
-                        class: Some(owner),
-                    });
+                if let Some(def) = field(&owner, p) {
                     return self.method_of(def, object, class);
                 }
                 let kind = p.type_annotation.as_ref().map_or(Kind::Unknown, |t| {
@@ -626,6 +631,22 @@ pub(super) fn method<'a>(class: &Rc<ClassRef<'a>>, m: &'a MethodDefinition<'a>) 
         call: Callable::Function(&m.value),
         class: Some(class.clone()),
     })
+}
+
+/// A field that a class initializes with a function.
+pub(super) fn field<'a>(
+    class: &Rc<ClassRef<'a>>,
+    p: &'a PropertyDefinition<'a>,
+) -> Option<Rc<Def<'a>>> {
+    let call = p.value.as_ref().and_then(callable)?;
+    Some(Rc::new(Def {
+        unit: class.unit.clone(),
+        name: class.unit.key(&p.key),
+        at: p.key.span().start,
+        span: p.span,
+        call,
+        class: Some(class.clone()),
+    }))
 }
 
 pub(super) fn constructor<'a>(class: &Rc<ClassRef<'a>>) -> Option<Rc<Def<'a>>> {

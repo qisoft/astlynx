@@ -521,14 +521,8 @@ impl<'a> Engine<'a, '_, '_> {
                     }
                 }
                 Some(Kind::Interface(u, ty)) => {
-                    let (found, more) =
-                        self.implementers(&u, &ty, name, MethodDefinitionKind::Method)?;
-                    let hit = found.iter().any(|d| {
-                        d.class.as_ref().is_some_and(|c| {
-                            c.unit.path == class.unit.path && c.class.span == class.class.span
-                        })
-                    });
-                    if hit {
+                    let (found, more) = self.descendants(&u, &ty)?;
+                    if found.iter().any(|c| self.related(class, c)) {
                         row.via = compact(&format!("{} (as {ty})", row.via), 100);
                         uses.rows.push(row);
                     } else if more {

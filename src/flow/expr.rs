@@ -1,7 +1,6 @@
 //! Expressions in evaluation order.
 use super::{
     calls::Site,
-    names::member_name,
     promise::flat,
     walk::{condition, Use},
     *,
@@ -301,49 +300,14 @@ impl<'a> Engine<'a, '_, '_> {
             Expression::UnaryExpression(u) => {
                 if u.operator == UnaryOperator::Delete {
                     let inner = u.argument.get_inner_expression();
-                    if let Some(m) = inner.as_member_expression() {
-                        let object = self.expr(f, m.object(), cx)?;
-                        let mut name = member_name(m);
-                        if let MemberExpression::ComputedMemberExpression(c) = m {
-                            if let Val::Str(key) = self.expr(f, &c.expression, cx)?.val {
-                                name = Some(key.to_string());
-                            }
-                        }
-                        if self.absent(f, &object, m.span(), cx) {
-                            return Ok(Arg::unknown());
-                        }
-                        self.mutation(
-                            f,
-                            cx,
-                            "mutation.delete",
-                            u.span,
-                            m.span(),
-                            &object,
-                            name.clone(),
-                        );
-                        let shape = match &object.val {
-                            Val::Object(Kind::Literal(shape)) => Some(shape),
-                            _ => object.items(),
-                        };
-                        if let Some(parts) = object.either() {
-                            let inner = cx.guarded("this object is the target");
-                            for part in parts.iter() {
-                                self.unset_field(part, name.as_deref(), &inner);
-                            }
-                        } else {
-                            self.unset_field(&object, name.as_deref(), cx);
-                        }
-                        if let Some(shape) = shape {
-                            self.epoch += 1;
-                            match name.filter(|_| object.items().is_none()) {
-                                Some(name) => shape.remove(&name, self.certain(shape, cx)),
-                                None => shape.blur(),
-                            }
-                        }
-                    } else {
-                        self.expr(f, inner, cx)?;
-                    }
-                    return Ok(Arg::unknown());
+                    let target = match inner {
+                        Expression::ChainExpression(c) => c.expression.as_member_expression(),
+                        inner => inner.as_member_expression(),
+                    };
+                    return match target {
+                        Some(m) => self.unset(f, m, u.span, cx),
+                        None => self.expr(f, inner, cx).map(|_| Arg::unknown()),
+                    };
                 }
                 let value = self.used(
                     f,
@@ -458,6 +422,7 @@ impl<'a> Engine<'a, '_, '_> {
             Expression::TSInstantiationExpression(p) => self.used(f, &p.expression, cx, usage)?,
             Expression::AwaitExpression(a) => {
                 let value = self.used(f, &a.argument, cx, Use::Awaited)?;
+                let value = self.awaited(f, value, a.span, Use::Awaited, cx)?;
                 if matches!(value.val, Val::Object(Kind::Promise(..))) {
                     self.waited(&value.id);
                     self.handled(&value.id, cx.caught);
@@ -655,14 +620,17 @@ impl<'a> Engine<'a, '_, '_> {
         span: Span,
         cx: &Cx,
     ) -> Result<()> {
-        let source = match &value.val {
-            Val::Undefined | Val::Null | Val::Bool(_) | Val::Num(_) => return Ok(()),
-            Val::Object(Kind::Literal(source)) => source.clone(),
-            _ => {
-                shape.blur();
-                return Ok(());
-            }
+        if matches!(
+            value.val,
+            Val::Undefined | Val::Null | Val::Bool(_) | Val::Num(_)
+        ) {
+            return Ok(());
+        }
+        let Some((value, source)) = self.own_fields(value) else {
+            shape.blur();
+            return Ok(());
         };
+        let value = &value;
         if source.is_open() {
             shape.blur();
         }
@@ -676,7 +644,7 @@ impl<'a> Engine<'a, '_, '_> {
             let mut next = self.get(f, value, &name, span, cx)?;
             let sure = value.exact && !source.is_doubted(&name);
             if !sure && shape.has_accessor(&name) {
-                shape.loosen(&name);
+                shape.compete(&name, next);
                 continue;
             }
             if !sure {
@@ -741,6 +709,11 @@ impl<'a> Engine<'a, '_, '_> {
     ) -> Result<()> {
         if let Some(base) = &c.super_class {
             self.expr(f, base, cx)?;
+        }
+        for item in &c.body.body {
+            if let Some(key) = item.property_key().filter(|_| item.computed()) {
+                self.expr(f, key.to_expression(), cx)?;
+            }
         }
         // Their code sees the names around, but `this` is the class.
         let this = self.local_class(f, c);

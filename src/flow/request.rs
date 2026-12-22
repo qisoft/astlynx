@@ -197,6 +197,15 @@ impl<'a> Engine<'a, '_, '_> {
         if let Some(options) = call.arg(1) {
             overlay(&shape, options);
         }
+        // It keeps a copy, so later writes to the given object do not arrive.
+        if let Some(headers) = shape.prop("headers") {
+            if let Val::Object(Kind::Literal(given)) = &headers.val {
+                let copy = self.shape();
+                given.copy_to(&copy);
+                let val = Val::Object(Kind::Literal(copy));
+                shape.put("headers".into(), Arg { val, ..headers });
+            }
+        }
         let mut out = call.plain();
         out.val = Val::Object(Kind::Request(shape));
         out.exact = true;
@@ -231,14 +240,24 @@ fn sent<'s, 'a>(value: &'s Arg<'a>) -> Option<&'s Rc<Shape<'a>>> {
     }
 }
 
-/// Options win over those that are already there. An undefined one does not.
+/// Options win over those that are already there. An undefined one does not. Only
+/// another request has an address as well.
 fn overlay<'a>(shape: &Shape<'a>, options: &Arg<'a>) {
-    let from = match &options.val {
-        Val::Undefined | Val::Null => return,
-        Val::Object(Kind::Literal(from) | Kind::Request(from)) => from,
-        _ => return shape.blur(),
+    let forget = || {
+        let url = shape.prop("url");
+        shape.blur();
+        if let Some(url) = url {
+            shape.put("url".into(), url);
+        }
     };
-    for name in from.names() {
+    let (from, plain) = match &options.val {
+        Val::Undefined | Val::Null => return,
+        Val::Object(Kind::Literal(from)) => (from, true),
+        Val::Object(Kind::Request(from)) => (from, false),
+        _ => return forget(),
+    };
+    let known = |name: &Rc<str>| !plain || OPTIONS.contains(&&**name);
+    for name in from.names().into_iter().filter(known) {
         let value = from.prop(&name).unwrap_or_else(Arg::unknown);
         let old = || {
             let old = shape.prop(&name);
@@ -257,7 +276,10 @@ fn overlay<'a>(shape: &Shape<'a>, options: &Arg<'a>) {
         }
     }
     if from.is_open() || !options.exact {
-        shape.blur();
+        match plain {
+            true => forget(),
+            false => shape.blur(),
+        }
     }
 }
 
@@ -286,6 +308,9 @@ fn identities<'a>(
 /// The HTTP method of a request, as far as its arguments tell.
 fn verb(name: &str, args: &[Arg]) -> String {
     let name = name.to_ascii_uppercase();
+    if name == "SENDBEACON" {
+        return "POST".into();
+    }
     if ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"].contains(&name.as_str()) {
         return name;
     }

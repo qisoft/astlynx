@@ -231,11 +231,24 @@ class Driver(unittest.TestCase):
         self.assertEqual((row["source_lines"], row["repeated_lines"]), (6, 2))
         self.assertIn("no such project file", self.seen[2])
 
+    def test_a_forced_option_needs_a_value(self):
+        task = next(t for t in tasks.load(["dev"]) if t["id"] == "d02-cache-price")
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            project = bench.Project(tmp, "orders", None, options())
+            project.options.binaries = {"new": "none"}
+            for arm, key in (("new-intent", "intent"), ("new-select", "select")):
+                row = bench.new_row(options(), task, arm, "codex", 1)
+                tools = bench.Tools(project, task, arm, row)
+                for option in ({}, {key: None}, {key: ""}, {key: []}):
+                    with self.assertRaises(bench.ToolError):
+                        tools.ast("inspect", "netPrice", option)
+                self.assertEqual(row["inspections"], [])
+
     def test_an_answer_of_another_model_does_not_count(self):
         task = next(t for t in tasks.load(["dev"]) if t["id"] == "d02-cache-price")
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             project = bench.Project(tmp, "orders", None, options())
-            for answers, counts in (("m", True), ("m-20260101", True), ("m-mini", False), (None, False)):
+            for answers, counts in (("m", True), ("m-20260101", True), ("m-mini", False), (None, False), ("", False)):
                 done = self.session(iter([["done", {}]]), answers)
                 row = bench.attempt(project, options(), task, "rg", "codex", 1, done)
                 self.assertEqual(row["status"] != "infrastructure", counts, row)

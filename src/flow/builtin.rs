@@ -198,7 +198,9 @@ pub(super) fn global(path: &str, args: usize) -> Option<&'static str> {
     let (root, method) = path.split_once('.').unwrap_or((path, ""));
     Some(match (root, method) {
         ("Math", "random") => "random",
-        ("Date", "now") | ("performance", "now") | ("process", "hrtime" | "uptime") => "time",
+        ("Date", "now")
+        | ("performance", "now")
+        | ("process", "hrtime" | "hrtime.bigint" | "uptime") => "time",
         ("Date", "") if args == 0 => "time",
         ("Object", "assign" | "defineProperty" | "defineProperties" | "setPrototypeOf")
         | ("Reflect", "set" | "deleteProperty" | "defineProperty") => "assign",
@@ -229,9 +231,36 @@ pub(super) fn global(path: &str, args: usize) -> Option<&'static str> {
             | "btoa" | "crypto" | "performance",
             _,
         ) => "",
-        ("process", "cwd" | "memoryUsage" | "cpuUsage") => "",
+        (
+            "process",
+            "cwd" | "memoryUsage" | "memoryUsage.rss" | "cpuUsage" | "resourceUsage" | "getuid"
+            | "getgid",
+        ) => "environment",
         _ => return None,
     })
+}
+
+/// The result can lead back to an argument, or the call runs code of one.
+pub(super) fn hands_back(path: &str) -> bool {
+    matches!(
+        path,
+        "Object"
+            | "Object.create"
+            | "Object.fromEntries"
+            | "Object.getPrototypeOf"
+            | "Object.getOwnPropertyDescriptor"
+            | "Object.getOwnPropertyDescriptors"
+            | "Reflect.get"
+            | "Reflect.getPrototypeOf"
+            | "Reflect.getOwnPropertyDescriptor"
+            | "Array.fromAsync"
+            | "Promise.try"
+            | "Proxy"
+            | "WeakRef"
+            | "ReadableStream"
+            | "WritableStream"
+            | "TransformStream"
+    )
 }
 
 /// Functions that run a callback later.

@@ -138,7 +138,8 @@ impl<'a> Engine<'a, '_, '_> {
         }
     }
 
-    /// Methods of project classes that extend or implement the declared type.
+    /// Members of project classes that extend or implement the declared type. The
+    /// flag tells that there may be more of them.
     pub(super) fn implementers(
         &mut self,
         unit: &Rc<Unit<'a>>,
@@ -147,77 +148,196 @@ impl<'a> Engine<'a, '_, '_> {
         kind: MethodDefinitionKind,
     ) -> Result<(Vec<Rc<Def<'a>>>, bool)> {
         let mut out: Vec<Rc<Def<'a>>> = vec![];
-        let mut pending = vec![(unit.path.clone(), ty.to_owned())];
-        let mut seen: HashSet<_> = pending.iter().cloned().collect();
-        let mut more = false;
-        while let Some((path, ty)) = pending.pop() {
-            if ty.is_empty() {
-                continue;
-            }
-            let rows = self.units.graph.rows("implementations", &ty, None, 33)?;
-            more |= rows.len() > 32;
-            for row in rows.iter().take(32) {
-                let Some(unit) = self.units.get(strv(row, "path"))? else {
-                    more = true;
-                    continue;
-                };
-                let at = unit
-                    .offset(
-                        row["line"].as_u64().unwrap_or(1) as usize,
-                        row["column"].as_u64().unwrap_or(1) as usize,
-                    )
-                    .unwrap_or(0);
-                let class = unit
-                    .sem
-                    .nodes()
-                    .iter()
-                    .filter_map(|n| match n.kind() {
-                        AstKind::Class(c) if c.span.start <= at && at < c.body.span.start => {
-                            Some(c)
-                        }
-                        _ => None,
-                    })
-                    .last();
-                let Some(class) = class else { continue };
-                let mut parents = vec![];
-                if let Some(Expression::Identifier(id)) = &class.super_class {
-                    parents.push(id);
-                }
-                for item in &class.implements {
-                    if let TSTypeName::IdentifierReference(id) = &item.expression {
-                        parents.push(id);
-                    }
-                }
-                let mut matches = false;
-                for id in parents {
-                    let Some(symbol) = unit.symbol(id) else {
-                        continue;
-                    };
-                    if let Found::Symbol(u, id) = self.follow_symbol(&unit, symbol)? {
-                        matches |= u.path == path && u.sem.scoping().symbol_name(id) == ty;
-                    }
-                }
-                if !matches {
-                    continue;
-                }
-                let class = self.class_ref(&unit, class);
-                if seen.insert((unit.path.clone(), class.name.clone())) {
-                    pending.push((unit.path.clone(), class.name.clone()));
-                }
-                let setter = kind == MethodDefinitionKind::Set;
-                if let Some(Member::Method(def, found)) = own_member(&class, name, false, setter) {
-                    if found == kind && def.call.body().is_some() {
-                        if out.len() < 6 {
-                            out.push(def);
-                        } else {
-                            more = true;
+        let all = self.descendants(unit, ty)?;
+        let mut more = all.1;
+        let setter = kind == MethodDefinitionKind::Set;
+        for class in all.0.iter() {
+            let def = match own_member(class, name, false, setter) {
+                Some(Member::Method(def, found)) if found == kind => def,
+                // A field of a derived class takes the place of a method.
+                Some(Member::Property(owner, p)) if kind == MethodDefinitionKind::Method => {
+                    match field(&owner, p) {
+                        Some(def) => def,
+                        None => {
+                            more |= p.value.is_some();
+                            continue;
                         }
                     }
                 }
+                _ => continue,
+            };
+            match def.call.body().is_some() {
+                true if out.len() < ALTERNATIVES => out.push(def),
+                true => more = true,
+                false => {}
             }
         }
         out.sort_by_key(|d| (d.unit.path.clone(), d.at));
         Ok((out, more))
+    }
+
+    /// Project classes that extend or implement the declared type, over any
+    /// number of steps. The flag tells that there may be more of them.
+    pub(super) fn descendants(&mut self, unit: &Rc<Unit<'a>>, ty: &str) -> Result<Descendants<'a>> {
+        let own = (unit.path.clone(), ty.to_owned());
+        if let Some(known) = self.descendants.get(&own) {
+            return Ok(known.clone());
+        }
+        let mut out = vec![];
+        let mut pending = vec![(unit.clone(), ty.to_owned())];
+        let mut seen: HashSet<_> = HashSet::from([own.clone()]);
+        let mut more = false;
+        while let Some((base, ty)) = pending.pop() {
+            if ty.is_empty() {
+                continue;
+            }
+            for local in self.spellings(&base, &ty)? {
+                let graph = self.units.graph;
+                let rows = graph.rows("implementations", &local, None, MAX_HEIRS + 1)?;
+                more |= rows.len() > MAX_HEIRS;
+                for row in rows.iter().take(MAX_HEIRS) {
+                    let Some(unit) = self.units.get(strv(row, "path"))? else {
+                        more = true;
+                        continue;
+                    };
+                    let Some(class) = heir(&unit, row) else {
+                        continue;
+                    };
+                    if !self.inherits_from(&unit, class, (&base.path, &ty))? {
+                        continue;
+                    }
+                    let class = self.class_ref(&unit, class);
+                    if seen.insert((unit.path.clone(), class.name.clone())) {
+                        pending.push((unit.clone(), class.name.clone()));
+                        out.push(class);
+                    }
+                }
+            }
+        }
+        let out = (Rc::new(out), more);
+        self.descendants.insert(own, out.clone());
+        Ok(out)
+    }
+
+    fn inherits_from(
+        &mut self,
+        unit: &Rc<Unit<'a>>,
+        class: &'a Class<'a>,
+        (path, ty): (&str, &str),
+    ) -> Result<bool> {
+        let mut parents = vec![];
+        match class.super_class.as_ref().map(|e| e.get_inner_expression()) {
+            Some(Expression::Identifier(id)) => parents.push((&**id, None)),
+            Some(Expression::StaticMemberExpression(m)) => {
+                if let Expression::Identifier(id) = &m.object {
+                    parents.push((id, Some(m.property.name.as_str())));
+                }
+            }
+            _ => {}
+        }
+        for item in &class.implements {
+            match &item.expression {
+                TSTypeName::IdentifierReference(id) => parents.push((id, None)),
+                TSTypeName::QualifiedName(q) => {
+                    if let TSTypeName::IdentifierReference(id) = &q.left {
+                        parents.push((id, Some(q.right.name.as_str())));
+                    }
+                }
+                TSTypeName::ThisExpression(_) => {}
+            }
+        }
+        for (id, part) in parents {
+            let Some(symbol) = unit.symbol(id) else {
+                continue;
+            };
+            let mut found = Some(self.follow_symbol(unit, symbol)?);
+            if let Some(part) = part {
+                found = match found {
+                    Some(Found::Namespace(module)) => self.exported(&module, part, 0)?,
+                    _ => None,
+                };
+            }
+            if let Some(Found::Symbol(u, id)) = found {
+                if u.path == path && u.sem.scoping().symbol_name(id) == ty {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Names that files give the declaration, its own one first. The index only
+    /// knows the text of a heritage clause.
+    fn spellings(&mut self, unit: &Rc<Unit<'a>>, ty: &str) -> Result<Vec<String>> {
+        if self.renamed.is_none() {
+            let mut renamed: HashMap<String, BTreeSet<String>> = HashMap::new();
+            for (kind, whole) in [
+                ("alias", false),
+                ("export_alias", true),
+                ("default_import", false),
+            ] {
+                self.units
+                    .graph
+                    .visit_rows(kind, "", None, None, None, |row| {
+                        let (name, detail) = (strv(&row, "name"), strv(&row, "detail"));
+                        let (from, to) = match (kind, whole) {
+                            (_, true) => (name.to_owned(), detail),
+                            // Only the last part of a specifier names the file.
+                            ("default_import", _) => (format!("./{}", stem(detail)), name),
+                            _ => (detail.to_owned(), name),
+                        };
+                        renamed.entry(from).or_default().insert(to.to_owned());
+                        Ok(true)
+                    })?;
+            }
+            self.renamed = Some(renamed);
+        }
+        let mut out = vec![ty.to_owned()];
+        let symbol = unit.sem.scoping().get_root_binding(ty);
+        if let Some(Found::Symbol(u, id)) = self.exported(&unit.path, "default", 0)? {
+            if u.path == unit.path && Some(id) == symbol {
+                out.extend(["default".to_owned(), format!("./{}", stem(&unit.path))]);
+            }
+        }
+        let renamed = self.renamed.as_ref().unwrap();
+        let mut at = 0;
+        while let Some(name) = out.get(at).filter(|_| out.len() < MAX_HEIRS) {
+            let more = renamed.get(name).into_iter().flatten().cloned();
+            let more: Vec<_> = more.filter(|name| !out.contains(name)).collect();
+            out.extend(more);
+            at += 1;
+        }
+        out.retain(|name| !name.starts_with("./") && name != "default");
+        Ok(out)
+    }
+}
+
+/// Classes with one name in a heritage clause that are looked at.
+const MAX_HEIRS: usize = 32;
+
+/// Classes and whether there may be more of them.
+pub(super) type Descendants<'a> = (Rc<Vec<Rc<ClassRef<'a>>>>, bool);
+
+/// The class whose head is at the position of this row.
+fn heir<'a>(unit: &Rc<Unit<'a>>, row: &Value) -> Option<&'a Class<'a>> {
+    let number = |key: &str| row[key].as_u64().unwrap_or(1) as usize;
+    let at = unit.offset(number("line"), number("column")).unwrap_or(0);
+    let classes = unit.sem.nodes().iter().filter_map(|n| match n.kind() {
+        AstKind::Class(c) if c.span.start <= at && at < c.body.span.start => Some(c),
+        _ => None,
+    });
+    classes.last()
+}
+
+/// The name of a file as an import without an extension spells it.
+fn stem(path: &str) -> &str {
+    let mut parts = path.trim_matches(['\'', '"']).rsplit('/');
+    let bare = |part: &str| part.split('.').next().map(str::len);
+    let last = parts.next().unwrap_or_default();
+    let last = &last[..bare(last).unwrap_or(0)];
+    match (last, parts.next()) {
+        ("index", Some(directory)) => directory,
+        _ => last,
     }
 }
 

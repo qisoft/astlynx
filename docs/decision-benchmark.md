@@ -98,6 +98,8 @@ All of these were made after the development baseline and before any confirmatio
 - A semantic pair about the input of a write needs a write, in the execution and in the card. Without one it counts as silent.
 - An attempt only counts if every request was answered by the configured model. The driver runs it again otherwise, and the report rejects a journal that holds one. All earlier journals meet this.
 - d07 now charges two fractional amounts of one order. A key made of the rounded amount had passed. A mutant proves the check.
+- h01 now measures its interval from the end of a run that takes longer than the interval, for a success and for a failure, again without showing a candidate. An edit that starts the interval with the run had passed. A mutant proves the check.
+- A response without the name of a model counts as one of another model, and an arm that forces an option needs a value for it.
 
 ## Semantic pairs
 

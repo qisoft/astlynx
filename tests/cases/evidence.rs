@@ -3,7 +3,7 @@
 use super::edit::mcp;
 use super::*;
 
-fn inspect(s: &Sandbox, name: &str, flags: &[&str]) -> Value {
+pub(super) fn inspect(s: &Sandbox, name: &str, flags: &[&str]) -> Value {
     s.query_with(&s.root, "inspect", name, flags)
 }
 
@@ -11,7 +11,7 @@ fn rows<'v>(v: &'v Value, key: &str) -> &'v [Value] {
     v[key]["items"].as_array().map_or(&[], Vec::as_slice)
 }
 
-fn kind<'v>(v: &'v Value, name: &str) -> &'v Value {
+pub(super) fn kind<'v>(v: &'v Value, name: &str) -> &'v Value {
     v["effect_kinds"]
         .as_array()
         .unwrap()
@@ -534,4 +534,29 @@ fn diff_reports_added_and_removed_callback_calls() {
         assert_eq!(run[key], json!(["cb"]), "{v}");
         assert_eq!(run[other], json!([]));
     }
+}
+
+#[test]
+fn a_card_with_many_failures_can_be_saved_and_compared() {
+    let s = Sandbox::new();
+    let code = |count: usize, last: &str| {
+        let all: Vec<_> = (0..count)
+            .map(|i| format!("  db.insert('a rather long name of a table', {i})\n"))
+            .collect();
+        format!("export function run(){{\n{}{last}}}\n", all.concat())
+    };
+    s.write("a.ts", &code(100, ""));
+    let id = inspect(&s, "run", &["--save-result"])["handle"].clone();
+    assert!(id.is_string(), "{id}");
+    let compare = || mcp(&s, json!({"op":"inspect","compare":id}), false);
+    assert_eq!(compare()["changed"], json!({}));
+    // A small card is still compared with the large one fact by fact.
+    s.write("a.ts", &code(3, ""));
+    let v = compare();
+    assert_eq!(v["changed"]["sequence"]["removed_count"], 97, "{v}");
+    assert_eq!(v["changed"]["sequence"]["added_count"], 0, "{v}");
+    s.write("a.ts", &code(100, "  bus.emit(1)\n"));
+    let v = compare();
+    assert_eq!(v["changed"]["sequence"]["added_count"], 1, "{v}");
+    assert_eq!(v["changed"]["after_failure"], Value::Null, "{v}");
 }

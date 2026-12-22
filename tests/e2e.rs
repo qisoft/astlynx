@@ -31,6 +31,8 @@ mod later;
 mod objects;
 #[path = "cases/outcomes.rs"]
 mod outcomes;
+#[path = "cases/platform.rs"]
+mod platform;
 #[path = "cases/route.rs"]
 mod route;
 #[path = "cases/semantics.rs"]

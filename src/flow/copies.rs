@@ -41,7 +41,7 @@ impl<'a> Engine<'a, '_, '_> {
         &mut self,
         call: &Call<'a>,
         value: &Arg<'a>,
-        text: bool,
+        (text, key): (bool, &str),
         cx: &Cx,
         around: &mut Vec<*const Shape<'a>>,
     ) -> Result<BTreeSet<String>> {
@@ -71,7 +71,8 @@ impl<'a> Engine<'a, '_, '_> {
             let mut given = Arg::unknown();
             let before = self.path.clone();
             let end = self.arm(&before, &sources, |e| {
-                given = e.callback_on(call, c, this, &[], &inner, Use::Value)?;
+                let args = [Arg::new(Val::text(key))];
+                given = e.callback_on(call, c, this, &args, &inner, Use::Value)?;
                 Ok(())
             })?;
             if certain && end.fails() {
@@ -119,7 +120,9 @@ impl<'a> Engine<'a, '_, '_> {
             false => cx,
         };
         // Private fields are no properties.
-        for name in shape.names().into_iter().filter(|n| !n.starts_with('#')) {
+        let private = matches!(value.val, Val::Object(Kind::Instance(..)));
+        let hidden = |name: &Rc<str>| private && name.starts_with('#');
+        for name in shape.names().into_iter().filter(|name| !hidden(name)) {
             let getters = shape.getters(&name);
             let known = value.exact && !shape.is_loose(&name) && getters.len() == 1;
             for c in &getters {
@@ -133,17 +136,71 @@ impl<'a> Engine<'a, '_, '_> {
                     })?
                 };
                 fresh.extend(given.sources());
-                fresh.extend(self.serialize(call, &given, text, cx, around)?);
+                fresh.extend(self.serialize(call, &given, (text, &name), cx, around)?);
             }
             if let Some(part) = shape
                 .prop(&name)
                 .filter(|p| p.shared().is_some() || of_class(p))
             {
-                fresh.extend(self.serialize(call, &part, text, cx, around)?);
+                fresh.extend(self.serialize(call, &part, (text, &name), cx, around)?);
             }
         }
         around.pop();
         Ok(fresh)
+    }
+
+    /// The object with the properties that a copy of it gets. A class keeps its
+    /// methods, accessors and private fields.
+    pub(super) fn own_fields(&mut self, value: &Arg<'a>) -> Option<(Arg<'a>, Rc<Shape<'a>>)> {
+        let (class, fields) = match &value.val {
+            Val::Object(Kind::Literal(shape)) => return Some((value.clone(), shape.clone())),
+            Val::Object(Kind::Instance(class, false, Some(fields))) => (class, fields.clone()),
+            _ => return None,
+        };
+        let own = self.shape();
+        let mut class = Some(class.clone());
+        for _ in 0..MAX_DEPTH {
+            let Some(at) = class.take() else { break };
+            for item in &at.class.body.body {
+                let ClassElement::PropertyDefinition(p) = item else {
+                    continue;
+                };
+                let name = at.unit.key(&p.key);
+                let known = p.r#static || p.computed || fields.prop(&name).is_some();
+                if !known && own.prop(&name).is_none() && members::field(&at, p).is_some() {
+                    let method = self.member(value, &name);
+                    self.define(&own, name.into(), method);
+                }
+            }
+            class = match self.superclass(&at).map(|base| base.val) {
+                Some(Val::Class(next)) => Some(next),
+                Some(_) => {
+                    own.publish();
+                    None
+                }
+                None => None,
+            };
+        }
+        if fields.is_open() {
+            own.publish();
+        }
+        for (name, field) in fields.entries() {
+            if fields.is_doubted(&name) {
+                own.doubt(&name);
+            }
+            self.define(&own, name, field);
+        }
+        for name in own.names().iter().filter(|name| name.starts_with('#')) {
+            own.forget(name);
+        }
+        let val = Val::Object(Kind::Literal(own.clone()));
+        Some((
+            Arg {
+                val,
+                ..value.clone()
+            },
+            own,
+        ))
     }
 
     /// `Object.assign`: every property of the source is read and then written.
@@ -157,15 +214,29 @@ impl<'a> Engine<'a, '_, '_> {
         if source.nullish() == Some(true) || matches!(source.val, Val::Bool(_) | Val::Num(_)) {
             return Ok(());
         }
-        let from = match &source.val {
-            Val::Object(Kind::Literal(from)) => Some(from.clone()),
-            _ => None,
-        };
-        if from.as_ref().is_none_or(|from| from.is_open()) {
+        let Some((own, from)) = self.own_fields(source) else {
             // It can have any property, and every setter can run.
+            return self.receive_any(call, target, source, cx);
+        };
+        let source = &own;
+        if from.parts().len() > 1 && !from.any_getter().is_empty() {
+            // Each of the objects runs its own getters.
+            let parts = from.parts().iter().map(|part| Arg {
+                val: Val::Object(Kind::Literal(part.clone())),
+                id: String::new(),
+                exact: true,
+                ..source.clone()
+            });
+            let parts: Vec<_> = parts.collect();
+            self.each_part((source, &parts), "the source", cx, |e, part, cx| {
+                e.copy(call, target, part, cx)?;
+                Ok(Arg::new(Val::Undefined))
+            })?;
+            return Ok(());
+        }
+        if from.is_open() {
             self.receive_any(call, target, source, cx)?;
         }
-        let Some(from) = from else { return Ok(()) };
         for name in from.names() {
             if self.path.dead {
                 return Ok(());

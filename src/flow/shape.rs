@@ -107,6 +107,9 @@ impl<'a> Shape<'a> {
     pub fn is_doubted(&self, name: &str) -> bool {
         self.doubted.borrow().contains(name) || !self.either.is_empty()
     }
+    pub fn doubt(&self, name: &str) {
+        self.doubted.borrow_mut().insert(name.into());
+    }
     pub fn is_cut(&self) -> bool {
         self.cut
     }
@@ -237,8 +240,14 @@ impl<'a> Shape<'a> {
         for part in &self.either {
             part.write(name.clone(), value.clone(), false);
         }
+        if self.blind || !self.either.is_empty() {
+            return;
+        }
         // An accessor is not replaced. Without a setter it ignores the write.
-        if self.blind || !self.either.is_empty() || self.has_accessor(&name) {
+        if self.has_accessor(&name) {
+            if self.props.borrow().contains_key(&name) {
+                self.compete(&name, value);
+            }
             return;
         }
         if !certain {
@@ -262,7 +271,9 @@ impl<'a> Shape<'a> {
                 false => self.loosen(name),
             }
         } else if let (Some(old), true) = (self.prop(name), self.either.is_empty()) {
-            self.put(name.into(), old.join(Arg::new(Val::Undefined)));
+            let none = Arg::new(Val::Undefined);
+            let next = if certain { none } else { old.join(none) };
+            self.put(name.into(), next);
         }
     }
     /// Nothing is known of the property any more.
@@ -273,6 +284,18 @@ impl<'a> Shape<'a> {
     /// Something may have taken the place of an accessor.
     pub fn loosen(&self, name: &str) {
         self.loose.borrow_mut().insert(name.into());
+    }
+    /// The property holds this value or still has its accessor.
+    pub fn compete(&self, name: &Rc<str>, value: Arg<'a>) {
+        self.loosen(name);
+        let mut props = self.props.borrow_mut();
+        let value = match props.remove(name) {
+            Some(old) => old.join(value),
+            None if self.getters.borrow().contains_key(name) => value,
+            // A setter alone reads as undefined.
+            None => Arg::new(Val::Undefined).join(value),
+        };
+        props.insert(name.clone(), value);
     }
     pub fn accessor(&self, name: Rc<str>, set: bool, code: Rc<Closure<'a>>) {
         self.listed(&name);
@@ -288,6 +311,17 @@ impl<'a> Shape<'a> {
     pub fn mix(&self, sources: impl IntoIterator<Item = String> + Clone) {
         self.either.iter().for_each(|p| p.mix(sources.clone()));
         self.mixed.borrow_mut().extend(sources);
+    }
+    /// Give a new object the same values.
+    pub fn copy_to(&self, other: &Self) {
+        if self.is_open() {
+            other.publish();
+        }
+        for name in self.names() {
+            let value = self.prop(&name).unwrap_or_else(Arg::unknown);
+            other.put(name, value);
+        }
+        self.contents(&mut other.mixed.borrow_mut(), &mut |_, _| {});
     }
     /// Go through everything that the object holds.
     pub fn contents(

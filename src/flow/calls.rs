@@ -138,7 +138,8 @@ pub(super) fn optional<'a>(e: &'a Expression<'a>) -> Option<&'a Expression<'a>> 
     }
 }
 
-fn before<'a>(m: &'a MemberExpression<'a>) -> Option<&'a Expression<'a>> {
+/// The same for a member at the end of the chain.
+pub(super) fn before<'a>(m: &'a MemberExpression<'a>) -> Option<&'a Expression<'a>> {
     match m.optional() {
         true => Some(m.object()),
         false => optional(m.object()),
@@ -350,7 +351,9 @@ impl<'a> Engine<'a, '_, '_> {
             }
         }
         let settled = joins(unit, &site);
-        for a in site.arguments {
+        for (i, a) in site.arguments.iter().enumerate() {
+            // Only the first one is the list.
+            let settled = settled.filter(|_| i == 0);
             match a {
                 Argument::SpreadElement(s) => {
                     self.spread_argument(f, &s.argument, cx, &mut args)?
@@ -464,7 +467,16 @@ impl<'a> Engine<'a, '_, '_> {
             return Ok(call.opaque());
         }
         match &value.val {
-            Val::Func(c) if call.new => return self.construct_by(call, c, cx),
+            Val::Func(c) if call.new => {
+                let code = &c.def.call;
+                if code.arrow() || code.is_async() || code.generator() {
+                    let link = call.link.clone();
+                    self.emit(cx, "error", "inferred", "not a constructor", link);
+                    self.path.leave(Exit::Throw);
+                    return Ok(Arg::unknown());
+                }
+                return self.construct_by(call, c, cx);
+            }
             Val::Func(c) => {
                 if let Some(out) = self.modeled(call, c, cx, named)? {
                     return Ok(out);
@@ -567,7 +579,7 @@ impl<'a> Engine<'a, '_, '_> {
             }
         }
         if let Val::Object(Kind::Settle(state, rejects)) = &value.val {
-            self.settle_promise(call, state, *rejects, cx);
+            self.settle_promise(call, state, *rejects, cx)?;
             return Ok(call.plain());
         }
         if value.home == Home::Global {
@@ -716,18 +728,8 @@ impl<'a> Engine<'a, '_, '_> {
         Ok(out)
     }
 
-    /// Run a callback of a known function in place.
-    pub(super) fn callback(
-        &mut self,
-        call: &Call<'a>,
-        c: &Rc<Closure<'a>>,
-        args: &[Arg<'a>],
-        cx: &Cx,
-    ) -> Result<Arg<'a>> {
-        self.callback_on(call, c, c.receiver(None), args, cx, Use::Value)
-    }
-
-    /// Some built-ins pass a receiver on to their callback.
+    /// Run a callback of a known function in place. Some built-ins pass a
+    /// receiver on to it.
     pub(super) fn callback_on(
         &mut self,
         call: &Call<'a>,

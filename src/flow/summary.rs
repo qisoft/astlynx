@@ -1,7 +1,6 @@
 //! What a walk adds up to: how often each effect can happen, in which order,
 //! and what is already done when something fails.
 use super::*;
-use std::collections::BTreeMap;
 
 /// Effects that stay after a failure.
 const DURABLE: &[&str] = &[
@@ -154,7 +153,15 @@ pub(crate) struct Sequence {
 pub(super) fn can_fail(kind: &str) -> bool {
     matches!(
         kind,
-        "error" | "network" | "db.write" | "db.read" | "fs.read" | "fs.write" | "dispatch"
+        "error"
+            | "network"
+            | "db.write"
+            | "db.read"
+            | "fs.read"
+            | "fs.write"
+            | "storage.read"
+            | "storage.write"
+            | "dispatch"
     )
 }
 

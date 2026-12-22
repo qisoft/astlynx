@@ -69,7 +69,7 @@ def read(paths):
                 lost[json.dumps(row, sort_keys=True)] = row
             elif not all(isinstance(row[k], int) for k in ("total_tokens", "cache_read_tokens")):
                 raise Mismatch(f"{path}: {row['key']} has no complete token counters")
-            elif not row["requests"] or decision_tasks.another_model(row):
+            elif not row["requests"] or decision_tasks.another_model(row) is not None:
                 raise Mismatch(f"{path}: {row['key']} was not answered by its model alone")
             elif rows.setdefault(row["key"], row) != row:
                 raise Mismatch(f"{path}: {row['key']} has two results")

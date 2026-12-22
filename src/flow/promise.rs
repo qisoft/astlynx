@@ -4,6 +4,13 @@ use super::{calls::Call, walk::Use, *};
 /// Properties of the object that stands for the state of a new promise.
 const FATE: &str = "fate";
 const PROMISE: &str = "promise";
+/// Calls around the code that settles it.
+const DEPTH: &str = "depth";
+/// Steps before it settled for sure, and whether anything could throw before.
+const SETTLED: &str = "settled";
+const DOUBTED: &str = "doubted";
+/// Risks known before the executor starts.
+const MARK: &str = "mark";
 
 /// The reason of a step that rejects a promise and lets the code go on.
 pub(super) const REJECTED: &str = "rejected promise";
@@ -103,7 +110,7 @@ impl<'a> Engine<'a, '_, '_> {
                 step.late = true;
                 step.returned = call.usage == Use::Returned && step.timing == Some("promise");
                 if !awaited && !step.caught && step.promises.is_empty() {
-                    step.promises.insert(own.clone());
+                    step.promises.insert(own.clone(), Carry::Open);
                 }
             }
             if !awaited {
@@ -112,6 +119,10 @@ impl<'a> Engine<'a, '_, '_> {
             // Anything else than a function is ignored.
             let Some((given, ended)) = result else {
                 continue;
+            };
+            let given = match ended {
+                None => self.adopted(call, given, &inner)?,
+                Some(_) => given,
             };
             self.inherits(&given.id, &own);
             self.follows(&[&given.id], &own);
@@ -176,9 +187,18 @@ impl<'a> Engine<'a, '_, '_> {
     /// The new promise takes over the failures of another one.
     fn inherits(&mut self, given: &str, id: &str) {
         for step in &mut self.steps {
-            if !given.is_empty() && step.promises.contains(given) {
-                step.promises.insert(id.to_owned());
-            }
+            let Some(carry) = step.promises.get_mut(given) else {
+                continue;
+            };
+            let next = match carry {
+                Carry::Inside => Carry::Inside,
+                other => {
+                    *other = Carry::Taken;
+                    Carry::Open
+                }
+            };
+            step.promises.insert(id.to_owned(), next);
+            step.caught &= !step.unhandled();
         }
     }
 
@@ -214,19 +234,26 @@ impl<'a> Engine<'a, '_, '_> {
         if !caught {
             self.surfaces(id);
         }
-        for step in self.steps.iter_mut().filter(|s| s.promises.contains(id)) {
-            step.caught = caught;
+        for step in &mut self.steps {
+            match step.promises.get_mut(id) {
+                None | Some(Carry::Inside) => continue,
+                Some(carry) => *carry = Carry::Taken,
+            }
             if !caught {
                 step.promises.clear();
             }
+            step.caught = caught && !step.unhandled();
         }
     }
 
     /// The failure of a promise ends the code around only from here on. What ran
     /// since then is done as well.
     pub(super) fn surfaces(&mut self, id: &str) {
-        let own = |s: &Step| s.promises.contains(id);
-        let fails = |s: &Step| own(s) && summary::can_fail(&s.kind);
+        let own = |s: &Step| s.promises.contains_key(id);
+        let fails = |s: &Step| {
+            let carry = s.promises.get(id);
+            carry.is_some_and(|c| *c != Carry::Inside) && summary::can_fail(&s.kind)
+        };
         let first = self.steps.iter().position(fails);
         let Some(first) = first.filter(|_| !id.is_empty()) else {
             return;
@@ -297,18 +324,107 @@ impl<'a> Engine<'a, '_, '_> {
 
     /// `new Promise(executor)`.
     pub(super) fn promise_by(&mut self, call: &Call<'a>, cx: &Cx) -> Result<Arg<'a>> {
-        let pending = Arg {
-            home: Home::Unknown,
-            ..Arg::unknown()
+        match call.arg(0).map(|a| &a.val) {
+            Some(Val::Func(c)) => self.settled_by(call, c, c.receiver(None), cx),
+            _ => {
+                self.escape(call, cx)?;
+                Ok(promise_of(someday(), Fate::Open))
+            }
+        }
+    }
+
+    /// A promise takes over how an object with a `then` method settles.
+    pub(super) fn adopted(&mut self, call: &Call<'a>, value: Arg<'a>, cx: &Cx) -> Result<Arg<'a>> {
+        let other = match &value.val {
+            Val::Object(Kind::Literal(shape)) => shape.has_getter("then"),
+            Val::Object(Kind::Instance(..)) => false,
+            _ => return Ok(value),
         };
-        let Some(Val::Func(c)) = call.arg(0).map(|a| &a.val) else {
-            self.escape(call, cx)?;
-            return Ok(promise_of(pending, Fate::Open));
+        if other {
+            self.limited = true;
+            return Ok(promise_of(someday(), Fate::Open));
+        }
+        let then = self.member(&value, "then");
+        let this = Some(value.clone());
+        match &then.val {
+            Val::Func(c) if value.exact && then.exact => self.settled_by(call, c, this, cx),
+            Val::Func(c) => {
+                let inner = cx.guarded("the object has this then method");
+                let run = |e: &mut Self| e.settled_by(call, c, this, &inner);
+                let id = self.aside(&value.sources(), run)?.id;
+                Ok(Arg {
+                    id,
+                    ..promise_of(someday(), Fate::Open)
+                })
+            }
+            Val::Any(_) => {
+                self.unknown_callback(call, &then, cx)?;
+                Ok(promise_of(someday(), Fate::Open))
+            }
+            _ => Ok(value),
+        }
+    }
+
+    /// The same for a value that the code waits for or returns.
+    pub(super) fn awaited(
+        &mut self,
+        f: &Rc<Frame<'a>>,
+        value: Arg<'a>,
+        span: Span,
+        usage: Use,
+        cx: &Cx,
+    ) -> Result<Arg<'a>> {
+        if !matches!(
+            value.val,
+            Val::Object(Kind::Literal(_) | Kind::Instance(..))
+        ) {
+            return Ok(value);
+        }
+        let link = self.link(&f.unit, span);
+        let call = Call {
+            unit: f.unit.clone(),
+            recv: Some(value.clone()),
+            name: "then".into(),
+            text: link.via.clone(),
+            raw: link.via.clone(),
+            args: vec![],
+            link,
+            new: false,
+            usage,
+            each: vec![],
+            fetch: false,
         };
+        self.adopted(&call, value, cx)
+    }
+
+    /// The promise of an async function takes over what the function returns.
+    pub(super) fn passed_on(
+        &mut self,
+        f: &Rc<Frame<'a>>,
+        value: Arg<'a>,
+        span: Span,
+        cx: &Cx,
+    ) -> Result<Arg<'a>> {
+        match f.promises.get() {
+            true => self.awaited(f, value, span, Use::Returned, cx),
+            false => Ok(value),
+        }
+    }
+
+    /// The promise that this code settles through its two arguments.
+    fn settled_by(
+        &mut self,
+        call: &Call<'a>,
+        c: &Rc<Closure<'a>>,
+        this: Option<Arg<'a>>,
+        cx: &Cx,
+    ) -> Result<Arg<'a>> {
         // The first of both functions that is called decides.
         let state = self.shape();
         let id = format!("{}#{}", call.promise(), self.activation());
         state.put(PROMISE.into(), Arg::stored(id.clone(), Home::Local));
+        let depth = self.stack.len() as f64;
+        state.put(DEPTH.into(), Arg::new(Val::Num(depth)));
         let settle = |rejects| {
             let kind = Kind::Settle(state.clone(), rejects);
             Arg::object(kind, "resolve".into(), Home::Local)
@@ -316,15 +432,31 @@ impl<'a> Engine<'a, '_, '_> {
         let before = self.path.clone();
         let args = [settle(false), settle(true)];
         let (first, mark) = (self.steps.len(), self.risks.len());
+        state.put(MARK.into(), Arg::new(Val::Num(mark as f64)));
         // Only an await sees its failure.
         let inner = Cx {
             caught: false,
             ..cx.clone()
         };
-        self.callback(call, c, &args, &inner)?;
-        for step in &mut self.steps[first..] {
+        self.callback_on(call, c, this, &args, &inner, Use::Value)?;
+        // Nothing that fails after it has settled reaches anybody.
+        let at = state.prop(SETTLED).map(|at| at.val);
+        let mut settled = self.steps.len();
+        if let Some(Val::Num(at)) = at {
+            settled = settled.min(first + at as usize);
+            let late = matches!(state.prop(DOUBTED), Some(d) if d.truth() == Some(false));
+            let risk = self.risks.get(mark).copied().filter(|_| late);
+            self.interrupted(settled..self.steps.len(), risk);
+            if late {
+                self.risks.truncate(mark);
+            }
+        }
+        for step in &mut self.steps[settled..] {
+            step.caught |= step.timing.is_none() && step.promises.is_empty();
+        }
+        for step in &mut self.steps[first..settled] {
             if step.timing.is_none() && !step.caught && step.promises.is_empty() {
-                step.promises.insert(id.clone());
+                step.promises.insert(id.clone(), Carry::Open);
             }
         }
         // Nobody sees a throw unless the promise is awaited, and even then not
@@ -333,6 +465,8 @@ impl<'a> Engine<'a, '_, '_> {
         let mut steps = self.steps[first..].iter();
         let stops = |s: &Step| s.kind == "error" && !s.caught && s.reason != REJECTED;
         let throws = steps.any(stops) || self.risks.len() > mark;
+        let can_fail = |s: &Step| s.timing.is_none() && !s.caught && summary::can_fail(&s.kind);
+        let safe = !throws && !self.steps[first..].iter().any(can_fail);
         if throws || !awaited {
             let risk = self.risks.get(mark).copied();
             self.interrupted(first..self.steps.len(), risk);
@@ -346,12 +480,14 @@ impl<'a> Engine<'a, '_, '_> {
         let fate = match state.prop(FATE).map(|fate| fate.val) {
             Some(Val::Bool(true)) => Fate::Fulfills,
             Some(Val::Bool(false)) => Fate::Rejects,
+            Some(Val::Null) => Fate::Never,
             None if failed => Fate::Rejects,
+            None if safe && !c.def.takes_arguments() => Fate::Never,
             _ => Fate::Open,
         };
         Ok(Arg {
             id,
-            ..promise_of(pending, fate)
+            ..promise_of(someday(), fate)
         })
     }
 
@@ -362,36 +498,60 @@ impl<'a> Engine<'a, '_, '_> {
         state: &Rc<Shape<'a>>,
         rejects: bool,
         cx: &Cx,
-    ) {
+    ) -> Result<()> {
         if state.prop(FATE).is_some() {
-            return;
+            return Ok(());
         }
         let id = state.prop(PROMISE).map(|p| p.id).unwrap_or_default();
-        if let Some(given) = call.arg(0).filter(|_| !rejects) {
-            self.inherits(&given.id, &id);
-            self.follows(&[&given.id], &id);
+        let certain = self.certain(state, cx);
+        let depth = self.stack.len() as f64 - 1.0;
+        let direct =
+            matches!(state.prop(DEPTH), Some(d) if matches!(d.val, Val::Num(d) if d == depth));
+        let mut given = call.arg(0).cloned();
+        if let (Some(value), false) = (given.take(), rejects) {
+            let value = self.adopted(call, value, cx)?;
+            self.inherits(&value.id, &id);
+            self.follows(&[&value.id], &id);
+            given = Some(value);
         }
         // It takes over the state of a promise.
-        let taken = call.arg(0).map_or(Fate::Fulfills, Arg::fate);
+        let taken = given.as_ref().map_or(Fate::Fulfills, Arg::fate);
+        // A throw before this call rejects the promise instead.
+        let doubted = !matches!(state.prop(MARK), Some(m) if matches!(m.val, Val::Num(m) if self.risks.len() as f64 <= m));
         let fate = match taken {
-            Fate::Fulfills => Arg::new(Val::Bool(!rejects)),
-            _ if rejects || taken == Fate::Rejects => Arg::new(Val::Bool(false)),
-            _ => Arg::unknown(),
+            _ if rejects => Arg::new(Val::Bool(false)),
+            Fate::Fulfills | Fate::Never if doubted => Arg::unknown(),
+            Fate::Fulfills => Arg::new(Val::Bool(true)),
+            Fate::Rejects => Arg::new(Val::Bool(false)),
+            Fate::Never => Arg::new(Val::Null),
+            Fate::Open => Arg::unknown(),
         };
         if rejects {
             // Whoever awaits the promise sees it. The code here goes on.
             let link = call.link.clone();
             if let Some(step) = self.emit(cx, "error", "proven", REJECTED, link) {
                 step.caught = false;
-                step.promises.insert(id);
+                step.promises.insert(id, Carry::Open);
             }
         }
-        state.write(FATE.into(), fate, self.certain(state, cx));
+        state.write(FATE.into(), fate, certain);
+        if certain && direct {
+            let at = self.steps.len() as f64;
+            state.put(SETTLED.into(), Arg::new(Val::Num(at)));
+            state.put(DOUBTED.into(), Arg::new(Val::Bool(doubted)));
+        }
+        Ok(())
     }
 
     /// How `Promise.all` and its relatives settle for a list. The new promise
     /// takes over what those of the list fail with.
-    pub(super) fn settled_list(&mut self, call: &Call<'a>, path: &str, id: &str) -> Fate {
+    pub(super) fn settled_list(
+        &mut self,
+        call: &Call<'a>,
+        path: &str,
+        id: &str,
+        cx: &Cx,
+    ) -> Result<Fate> {
         if matches!(path, "Promise.all" | "Promise.allSettled") {
             let list = call.arg(0).and_then(Arg::items);
             let list = list.map(|items| items.entries()).unwrap_or_default();
@@ -399,12 +559,15 @@ impl<'a> Engine<'a, '_, '_> {
             self.follows(&ids, id);
         }
         let Some(items) = call.arg(0).and_then(|list| self.every_item(list)) else {
-            return Fate::Open;
+            return Ok(Fate::Open);
         };
+        let items = items.into_iter().map(|item| self.adopted(call, item, cx));
+        let items = items.collect::<Result<Vec<_>>>()?;
         let any = |fate| items.iter().any(|item| item.fate() == fate);
         // The first one that has settled already wins a race.
         let instant = |item: &Arg| match &item.val {
-            Val::Object(Kind::Promise(_, fate)) => *fate == Fate::Fulfills && item.id.is_empty(),
+            Val::Object(Kind::Promise(_, Fate::Fulfills)) => item.id.is_empty(),
+            Val::Object(Kind::Promise(_, Fate::Rejects)) => self.rejected.contains(&item.id),
             _ => item.constant(),
         };
         let wins = match path {
@@ -420,9 +583,18 @@ impl<'a> Engine<'a, '_, '_> {
                 false => self.inherits(&item.id, id),
             }
         }
+        if path == "Promise.any" && items.is_empty() {
+            // Nothing but the empty list itself fails.
+            let link = call.link.clone();
+            if let Some(step) = self.emit(cx, "error", "proven", REJECTED, link) {
+                step.caught = false;
+                step.promises.insert(id.to_owned(), Carry::Open);
+            }
+            self.rejected.insert(id.to_owned());
+        }
         let all = |known: &[Fate]| items.iter().all(|item| known.contains(&item.fate()));
         use Fate::{Fulfills, Never, Open, Rejects};
-        match path {
+        Ok(match path {
             "Promise.all" if any(Rejects) => Rejects,
             "Promise.all" if all(&[Fulfills]) => Fulfills,
             "Promise.all" if all(&[Fulfills, Never]) => Never,
@@ -432,13 +604,21 @@ impl<'a> Engine<'a, '_, '_> {
             "Promise.any" if any(Fulfills) => Fulfills,
             "Promise.any" if all(&[Rejects]) => Rejects,
             "Promise.any" if all(&[Rejects, Never]) => Never,
-            "Promise.race" if wins == Some(0) => Fulfills,
+            "Promise.race" if wins == Some(0) => items[0].fate(),
             // A list without promises that settle leaves it open for good.
             "Promise.race" if all(&[Never]) => Never,
             "Promise.race" if all(&[Fulfills, Never]) => Fulfills,
             "Promise.race" if all(&[Rejects, Never]) => Rejects,
             _ => Open,
-        }
+        })
+    }
+}
+
+/// What a promise fulfills with that other code settles.
+fn someday<'a>() -> Arg<'a> {
+    Arg {
+        home: Home::Unknown,
+        ..Arg::unknown()
     }
 }
 

@@ -24,7 +24,11 @@ impl<'a> Engine<'a, '_, '_> {
         cx: &Cx,
     ) -> Result<Arg<'a>> {
         let recv = call.recv.clone().unwrap_or_else(Arg::unknown);
-        let item = self.element(&recv, None);
+        let map = matches!(recv.val, Val::Object(Kind::Map(_)));
+        let (item, key) = match map {
+            true => self.entry(&recv),
+            false => (self.element(&recv, None), Arg::unknown()),
+        };
         let reduces = matches!(call.name.as_str(), "reduce" | "reduceRight");
         if reduces && call.args.len() == 1 && !matches!(call.args[0].val, Val::Rest) {
             // Without a start value an empty list is an error.
@@ -52,7 +56,7 @@ impl<'a> Engine<'a, '_, '_> {
         if let Some((at, required)) = callback {
             let args = match reduces {
                 true => vec![Arg::unknown(), item.clone()],
-                false => vec![item.clone(), Arg::unknown(), recv.clone()],
+                false => vec![item.clone(), key, recv.clone()],
             };
             let this = call.arg(at + 1).filter(|_| !reduces);
             let runs = fewest >= least;
@@ -104,10 +108,18 @@ impl<'a> Engine<'a, '_, '_> {
                 call.name.as_str(),
                 "set" | "add" | "push" | "unshift" | "splice" | "fill"
             );
+            let entry = match (map, &call.args[..]) {
+                (true, [key, value]) => Some(self.pair(key.clone(), value.clone())),
+                _ => None,
+            };
+            let held = match &entry {
+                Some(entry) => std::slice::from_ref(entry),
+                None => &call.args[..],
+            };
+            if let Some(items) = recv.items().filter(|_| keeps) {
+                held.iter().for_each(|a| self.hold(items, a));
+            }
             for a in call.args.iter().filter(|_| keeps) {
-                if let Some(items) = recv.items() {
-                    self.hold(items, a);
-                }
                 if recv.home != Home::Local {
                     self.release(a, "stored_callback", cx, 0)?;
                 }
@@ -119,16 +131,57 @@ impl<'a> Engine<'a, '_, '_> {
         }
         let mut out = match builtin::result(&call.name) {
             // There may be no such item.
+            builtin::Shape::Item if map => item.join(Arg::new(Val::Undefined)),
             builtin::Shape::Item => self.element(&recv, Some(&Arg::unknown())),
             builtin::Shape::Array => {
                 let at = call.link.at();
-                let items = self.items();
+                let known = self.every_item(&recv).filter(|_| call.name == "map");
+                let items = match &known {
+                    // It has one result for each item.
+                    Some(all) if all.len() == fewest => self.shape(),
+                    _ => self.items(),
+                };
                 match (&returned, call.name.as_str()) {
+                    (Some(value), "map") if !items.is_open() => {
+                        (0..fewest).for_each(|_| self.hold(&items, value));
+                    }
                     (Some(value), "map" | "flatMap") => {
                         self.hold(&items, value);
                         self.hold_items(&items, value);
                     }
                     (_, "split" | "matchAll" | "keys") => {}
+                    // The array has them under their positions.
+                    (_, "entries") if !map => match self.every_item(&recv) {
+                        Some(all) => {
+                            for (i, item) in all.into_iter().enumerate() {
+                                let at = Arg::new(Val::Num(i as f64));
+                                let entry = self.pair(at, item);
+                                self.hold(&items, &entry);
+                            }
+                        }
+                        None => {
+                            items.publish();
+                            let entry = self.pair(Arg::unknown(), item.clone());
+                            self.hold(&items, &entry);
+                        }
+                    },
+                    (_, "values") if map => {
+                        match self.every_item(&recv) {
+                            Some(all) => {
+                                for entry in all {
+                                    let value = match entry.items() {
+                                        Some(_) => self.element_at(&entry, 1),
+                                        None => Arg::unknown(),
+                                    };
+                                    self.hold(&items, &value);
+                                }
+                            }
+                            None => {
+                                items.publish();
+                                self.hold(&items, &item);
+                            }
+                        };
+                    }
                     _ => {
                         self.hold_items(&items, &recv);
                         for a in call.args.iter().filter(|_| call.name != "filter") {
@@ -349,11 +402,11 @@ impl<'a> Engine<'a, '_, '_> {
                             Some(_) => &cx.guarded("the replacer keeps this part"),
                             None => cx,
                         };
-                        let written = self.serialize(call, value, true, cx, &mut vec![])?;
+                        let written = self.serialize(call, value, (true, ""), cx, &mut vec![])?;
                         out.fresh.extend(written);
                     }
                     ("structuredClone", Some(value)) => {
-                        let copied = self.serialize(call, value, false, cx, &mut vec![])?;
+                        let copied = self.serialize(call, value, (false, ""), cx, &mut vec![])?;
                         out.fresh.extend(copied);
                     }
                     _ => {}
@@ -365,29 +418,38 @@ impl<'a> Engine<'a, '_, '_> {
                     "Object.keys" | "Object.values" | "Object.entries" | "Array.from"
                     | "Array.of" => {
                         let label = format!("{}:{}::{path}", call.link.at(), call.link.column);
-                        let items = self.items();
+                        let items = self.shape();
                         let first = call.arg(0).cloned().unwrap_or_else(Arg::unknown);
                         match (path, &first.val) {
-                            ("Object.keys", _) => {}
                             ("Array.of", _) => {
+                                if call.args.iter().any(|a| matches!(a.val, Val::Rest)) {
+                                    items.publish();
+                                }
                                 call.args.iter().for_each(|a| self.hold(&items, a));
                             }
                             (_, Val::Object(Kind::Literal(shape))) => {
-                                for (_, value) in shape.entries() {
+                                let doubted = |name: &Rc<str>| shape.is_doubted(name);
+                                let doubted = shape.names().iter().any(doubted);
+                                let getters = !shape.any_getter().is_empty();
+                                if shape.is_open() || !first.exact || doubted || getters {
+                                    items.publish();
+                                }
+                                for (name, value) in shape.entries() {
+                                    let value = match path {
+                                        "Object.keys" => Arg::new(Val::Str(name)),
+                                        "Object.entries" => {
+                                            self.pair(Arg::new(Val::Str(name)), value)
+                                        }
+                                        _ => value,
+                                    };
                                     self.hold(&items, &value);
                                 }
                             }
-                            _ => self.hold_items(&items, &first),
-                        }
-                        if path == "Array.from" {
-                            let args = [self.element(&first, None), Arg::unknown()];
-                            let each = (call.arg(1), call.arg(2));
-                            let runs = self.every_item(&first).is_some_and(|all| !all.is_empty());
-                            if let Some(value) =
-                                self.each_item(call, each, &args, false, runs, cx)?
-                            {
-                                self.hold(&items, &value);
+                            ("Array.from", _) if call.arg(1).is_some_and(Arg::callable) => {
+                                self.mapped(call, &first, &items, cx)?;
                             }
+                            ("Object.keys" | "Object.entries", _) => items.publish(),
+                            _ => self.hold_items(&items, &first),
                         }
                         out = Arg {
                             fresh: out.fresh,
@@ -430,6 +492,7 @@ impl<'a> Engine<'a, '_, '_> {
                         let none = || Arg::new(Val::Undefined);
                         out = call.arg(0).cloned().unwrap_or_else(none);
                         // A promise is its own result.
+                        out = self.adopted(call, out, cx)?;
                         if !matches!(out.val, Val::Object(Kind::Promise(..))) {
                             let fate = out.fate();
                             out = promise_of(out, fate);
@@ -445,7 +508,8 @@ impl<'a> Engine<'a, '_, '_> {
                         out = promise_of(Arg::unknown(), Fate::Rejects);
                         if let (false, Some(step)) = (awaited, self.steps[first..].last_mut()) {
                             out.id = call.promise();
-                            step.promises.insert(out.id.clone());
+                            step.promises.insert(out.id.clone(), Carry::Open);
+                            self.rejected.insert(out.id.clone());
                         }
                     }
                     _ if path.starts_with("Promise.") => {
@@ -454,21 +518,41 @@ impl<'a> Engine<'a, '_, '_> {
                             ..Arg::unknown()
                         };
                         let id = call.promise();
-                        let fate = self.settled_list(call, path, &id);
+                        let fate = self.settled_list(call, path, &id, cx)?;
                         out = Arg {
                             id,
                             ..promise_of(inner, fate)
                         };
                     }
-                    "structuredClone" => {
+                    "Object.groupBy" | "Map.groupBy" => {
+                        let first = call.arg(0).cloned().unwrap_or_else(Arg::unknown);
+                        let args = [self.element(&first, None), Arg::unknown()];
+                        let (fewest, most) = self.visited(&first, "find");
+                        if most > 0 {
+                            let each = (call.arg(1), None);
+                            let runs = fewest > 0;
+                            let group = self.each_item(call, each, &args, true, runs, cx)?;
+                            // The names of the groups come from it.
+                            out.fresh.extend(group.iter().flat_map(Arg::sources));
+                        }
                         out.val = Val::Unknown;
                     }
+                    "Reflect.apply" | "Reflect.construct" => {
+                        return self.reflect(call, cx).map(Some)
+                    }
+                    _ if builtin::hands_back(path) => {
+                        // It can run or return anything that it was given.
+                        self.escape(call, cx)?;
+                        out.val = Val::Unknown;
+                    }
+                    "structuredClone" => out.val = Val::Unknown,
                     _ => {}
                 }
                 Ok(Some(out))
             }
             "assign" => {
-                let target = call.arg(0).cloned().unwrap_or_else(Arg::unknown);
+                let none = || Arg::new(Val::Undefined);
+                let target = call.arg(0).cloned().unwrap_or_else(none);
                 if target.nullish() == Some(true) {
                     // It fails before it reads any source.
                     let link = call.link.clone();
@@ -526,9 +610,31 @@ impl<'a> Engine<'a, '_, '_> {
                 }
                 self.effect(call, cx, "network", "inferred", "call spelling model");
                 self.escape(call, cx)?;
+                if path == "navigator.sendBeacon" {
+                    // It only tells whether the browser has taken the data.
+                    return Ok(Some(call.plain()));
+                }
                 let mut reply = call.opaque();
                 reply.val = Val::Object(Kind::Builtin);
                 Ok(Some(promise_of(reply, Fate::Open)))
+            }
+            "environment" => {
+                let id = format!("{path}()");
+                let source = Source::Environment;
+                let (name, home, site) = (id.clone(), Home::Global, call.link.clone());
+                let mut out = Arg::object(Kind::Builtin, id.clone(), home);
+                out.fresh = call.fresh();
+                self.read(
+                    cx,
+                    Input {
+                        id,
+                        name,
+                        home,
+                        site,
+                        source,
+                    },
+                );
+                Ok(Some(out))
             }
             "log" | "timer" | "process" => {
                 self.effect(call, cx, &kind, "inferred", "built-in");
@@ -538,6 +644,67 @@ impl<'a> Engine<'a, '_, '_> {
                 .effectful(call, kind, "call spelling model", cx)
                 .map(Some),
         }
+    }
+
+    /// The results of `Array.from` with a function for every item.
+    fn mapped(
+        &mut self,
+        call: &Call<'a>,
+        from: &Arg<'a>,
+        items: &Rc<Shape<'a>>,
+        cx: &Cx,
+    ) -> Result<()> {
+        let all = self.every_item(from);
+        let count = all.as_ref().map(Vec::len);
+        if count == Some(0) {
+            return Ok(());
+        }
+        let args = [self.element(from, None), Arg::unknown()];
+        let each = (call.arg(1), call.arg(2));
+        let value = self.each_item(call, each, &args, false, count.is_some(), cx)?;
+        match (value, count) {
+            (Some(value), Some(count)) => {
+                (0..count).for_each(|_| self.hold(items, &value));
+            }
+            (value, _) => {
+                items.publish();
+                self.hold(items, &value.unwrap_or_else(Arg::unknown));
+            }
+        }
+        Ok(())
+    }
+
+    /// `Reflect.apply` and `Reflect.construct` call their first argument.
+    fn reflect(&mut self, call: &Call<'a>, cx: &Cx) -> Result<Arg<'a>> {
+        let new = call.name == "construct";
+        let none = || Arg::new(Val::Undefined);
+        let target = call.arg(0).cloned().unwrap_or_else(none);
+        let mut args = vec![];
+        if let Some(list) = call.arg(if new { 1 } else { 2 }).cloned() {
+            self.unpack(&list, cx, &mut args)?;
+        }
+        let this = call.arg(1).cloned().unwrap_or_else(none);
+        let known = |c: &Rc<Closure<'a>>| {
+            let mut next = Closure::new(c.def.clone(), c.scope.clone(), c.with(Some(this.clone())));
+            (next.bind, next.bound) = (Bind::Fixed, c.bound.clone());
+            Rc::new(next)
+        };
+        let val = match &target.val {
+            Val::Func(c) if !new => Val::Func(known(c)),
+            Val::Any(all) if !new => Val::Any(Rc::new(Choice {
+                functions: all.functions.iter().map(known).collect(),
+                ..(**all).clone()
+            })),
+            other => other.clone(),
+        };
+        let inner = Call {
+            recv: None,
+            name: String::new(),
+            args,
+            new,
+            ..call.clone()
+        };
+        self.dispatch(&inner, Arg { val, ..target }, cx, false)
     }
 
     /// Items of a new array. A single number is its length.

@@ -415,16 +415,24 @@ impl<'a> Engine<'a, '_, '_> {
             // The handler of the caller is gone when a later callback fails.
             let now = matches!(step.timing, None | Some("iteration"));
             let carried = !step.promises.is_empty();
-            if !carried || step.promises.contains(&promised) {
+            let own = step.promises.remove(&promised);
+            if !carried || own.is_some() {
                 let rejects = is_async || carried;
                 let seen = awaited || !rejects;
-                let caught = cx.caught && seen || rejects && usage == Use::Settled;
-                // An earlier handler does not help whoever waits again.
-                step.caught = now && caught || step.caught && !(now && carried && awaited);
-                if now && rejects || carried {
-                    step.promises.remove(&promised);
-                    step.promises
-                        .extend(Some(promise.clone()).filter(|p| !p.is_empty()));
+                let inside = own == Some(Carry::Inside) || step.caught && !carried;
+                if (now && rejects || carried) && !promise.is_empty() {
+                    let next = match inside {
+                        true => Carry::Inside,
+                        false => own.unwrap_or(Carry::Open),
+                    };
+                    step.promises.insert(promise.clone(), next);
+                } else if now && !inside {
+                    step.caught = cx.caught && seen || rejects && usage == Use::Settled;
+                    match step.caught {
+                        true => step.caught = !step.unhandled(),
+                        // An earlier handler does not help whoever waits again.
+                        false => step.promises.clear(),
+                    }
                 }
             }
             step.timing = cx.timing.or(step.timing);
@@ -494,6 +502,11 @@ impl<'a> Engine<'a, '_, '_> {
             let mut value = Arg::object(Kind::Unknown, String::new(), Home::Local);
             value.fresh.clone_from(&outcome.value.fresh);
             return Ok(value);
+        }
+        if self.rejected.contains(&promised)
+            || is_async && !suspended && fails == Some(Fate::Rejects)
+        {
+            self.rejected.insert(promise.clone());
         }
         Ok(match is_async {
             true => {

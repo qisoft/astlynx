@@ -102,11 +102,7 @@ impl<'a> Engine<'a, '_, '_> {
         }
         // An absent object of an optional link ends the whole chain, and
         // neither a key nor a getter behind it runs.
-        let gate = match m.optional() {
-            true => Some(m.object()),
-            false => calls::optional(m.object()),
-        };
-        if let Some(gate) = gate.filter(|g| self.gated(f, g.span()).is_none()) {
+        if let Some(gate) = calls::before(m).filter(|g| self.gated(f, g.span()).is_none()) {
             let target = self.chain(f, gate, cx)?;
             return self.behind(f, gate, target, cx, |e, cx| e.member_expr(f, m, cx));
         }
@@ -119,6 +115,10 @@ impl<'a> Engine<'a, '_, '_> {
             }
             if self.absent(f, object, m.span(), cx) {
                 return Ok(Arg::unknown());
+            }
+            if environment(object) {
+                let text = compact(f.unit.slice(c.expression.span()), 40);
+                self.surroundings(f, format!("{}[{text}]", object.id), m.span(), cx);
             }
             let mut out = match &object.val {
                 Val::Object(Kind::Literal(shape)) => self.choices(object, shape),
@@ -258,25 +258,10 @@ impl<'a> Engine<'a, '_, '_> {
         if matches!(id.as_str(), "process.env" | "import.meta.env") {
             return;
         }
-        if object.home == Home::Global
-            && (matches!(object.id.as_str(), "process.env" | "import.meta.env")
-                || matches!(
-                    object.id.as_str(),
-                    "window" | "document" | "navigator" | "location" | "screen"
-                ))
-        {
-            let site = self.link(&f.unit, span);
-            self.read(
-                cx,
-                Input {
-                    name: id.clone(),
-                    id,
-                    home: Home::Global,
-                    site,
-                    source: Source::Environment,
-                },
-            );
-            return;
+        let page = ["window", "document", "navigator", "location", "screen"];
+        let page = object.home == Home::Global && page.contains(&object.id.as_str());
+        if page || environment(object) {
+            return self.surroundings(f, id, span, cx);
         }
         if let Val::Class(class) = &object.val {
             let member = self.static_member(class, name, false);
@@ -322,6 +307,65 @@ impl<'a> Engine<'a, '_, '_> {
                 source: Source::Member(class.clone(), name.into(), false),
             },
         );
+    }
+
+    /// A value of the platform that differs between processes.
+    fn surroundings(&mut self, f: &Rc<Frame<'a>>, id: String, span: Span, cx: &Cx) {
+        let site = self.link(&f.unit, span);
+        let input = Input {
+            name: id.clone(),
+            id,
+            home: Home::Global,
+            site,
+            source: Source::Environment,
+        };
+        self.read(cx, input);
+    }
+
+    /// `delete object.name`. The property itself is not read.
+    pub(super) fn unset(
+        &mut self,
+        f: &Rc<Frame<'a>>,
+        m: &'a MemberExpression<'a>,
+        span: Span,
+        cx: &Cx,
+    ) -> Result<Arg<'a>> {
+        if let Some(gate) = calls::before(m).filter(|g| self.gated(f, g.span()).is_none()) {
+            let target = self.chain(f, gate, cx)?;
+            return self.behind(f, gate, target, cx, |e, cx| e.unset(f, m, span, cx));
+        }
+        let object = self.expr(f, m.object(), cx)?;
+        let mut name = member_name(m);
+        if let MemberExpression::ComputedMemberExpression(c) = m {
+            if let Val::Str(key) = self.expr(f, &c.expression, cx)?.val {
+                name = Some(key.to_string());
+            }
+        }
+        if self.absent(f, &object, m.span(), cx) {
+            return Ok(Arg::unknown());
+        }
+        let kind = "mutation.delete";
+        self.mutation(f, cx, kind, span, m.span(), &object, name.clone());
+        let shape = match &object.val {
+            Val::Object(Kind::Literal(shape)) => Some(shape),
+            _ => object.items(),
+        };
+        if let Some(parts) = object.either() {
+            let inner = cx.guarded("this object is the target");
+            for part in parts.iter() {
+                self.unset_field(part, name.as_deref(), &inner);
+            }
+        } else {
+            self.unset_field(&object, name.as_deref(), cx);
+        }
+        if let Some(shape) = shape {
+            self.epoch += 1;
+            match name.filter(|_| object.items().is_none()) {
+                Some(name) => shape.remove(&name, self.certain(shape, cx)),
+                None => shape.blur(),
+            }
+        }
+        Ok(Arg::unknown())
     }
 
     /// Evaluate the target of an assignment without writing it.
@@ -728,6 +772,11 @@ impl<'a> Engine<'a, '_, '_> {
             _ => None,
         }
     }
+}
+
+/// Settings of the process that runs the code.
+fn environment(object: &Arg) -> bool {
+    object.home == Home::Global && matches!(object.id.as_str(), "process.env" | "import.meta.env")
 }
 
 /// The value belongs to the module or to a function around. Functions,
