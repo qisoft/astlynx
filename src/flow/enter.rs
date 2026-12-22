@@ -190,6 +190,7 @@ impl<'a> Engine<'a, '_, '_> {
             Some(known) => {
                 shift = self.activations + 1 - known.ids.start;
                 self.activations += known.ids.len();
+                self.recall(&known);
                 known
             }
             None => {
@@ -201,6 +202,7 @@ impl<'a> Engine<'a, '_, '_> {
                 self.frames += 1;
                 let first = self.activations + 1;
                 let frame = self.enter(def, scope, this);
+                let before = self.visited.len();
                 self.visited.push(def.clone());
                 let steps = std::mem::take(&mut self.steps);
                 let inputs = std::mem::take(&mut self.inputs);
@@ -239,6 +241,8 @@ impl<'a> Engine<'a, '_, '_> {
                     diverges: path.dead == Some(Exit::Throw),
                     ids: first..self.activations + 1,
                     keep: (frame, args.to_vec()),
+                    visited: self.visited[before..].to_vec(),
+                    quiet: Cell::new(self.silent > 0),
                 });
                 self.memo.insert(key, outcome.clone());
                 outcome

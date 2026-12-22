@@ -1,7 +1,7 @@
 //! Assembles the sections of an inspect card from one walk.
 use super::{
     resolve::Item,
-    source::{choose, extent, outline, surroundings, typings, Excerpt, WHOLE_BODY},
+    source::{choose, extent, outline, surroundings, typings, writers, Excerpt, WHOLE_BODY},
     state::Uses,
     *,
 };
@@ -125,6 +125,7 @@ pub(crate) fn card(
                 coverage["effects"] = json!(if engine.limited { "bounded" } else { "checked" });
                 if wants(&["source"]) {
                     choose(&mut engine, def, !changing, &mut source);
+                    writers(&mut engine, &v["inputs"], &mut source)?;
                 }
             } else {
                 coverage["effects"] = json!("not checked");

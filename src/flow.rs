@@ -641,6 +641,10 @@ struct Outcome<'a> {
     /// The memo key compares addresses. Keep what they point to.
     #[allow(dead_code)]
     keep: (Rc<Frame<'a>>, Vec<Arg<'a>>),
+    /// Definitions entered on the way.
+    visited: Vec<Rc<Def<'a>>>,
+    /// Set while no recorded walk has reached them.
+    quiet: Cell<bool>,
 }
 
 pub(crate) struct Engine<'a, 'g, 'db> {
@@ -883,6 +887,19 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
         self.path = path;
         self.handed = handed;
         result
+    }
+
+    /// A call first evaluated quietly left no trace of the code it reached.
+    fn recall(&mut self, known: &Outcome<'a>) {
+        if !known.quiet.get() {
+            return;
+        }
+        for def in &known.visited {
+            if !self.visited.iter().any(|d| Rc::ptr_eq(d, def)) {
+                self.visited.push(def.clone());
+            }
+        }
+        known.quiet.set(self.silent > 0);
     }
 
     fn contract(&mut self, name: &str, cx: &Cx, link: Link) {

@@ -446,6 +446,36 @@ fn source_has_a_ceiling() {
     );
 }
 
+/// The code behind a constant receiver is evaluated once without a record.
+#[test]
+fn the_card_shows_the_code_that_answers_the_next_question() {
+    let s = Sandbox::new();
+    s.write(
+        "store.ts",
+        "const rows = new Map<string, string[]>()\nexport const db = {\n  async insert(name: string, row: string) {\n    rows.get(name)?.push(row)\n  },\n}\n// pad\n",
+    );
+    let bookkeeping = "  this.a = 1\n".repeat(12);
+    s.write(
+        "a.ts",
+        &format!(
+            "import {{ db }} from './store'\nlet rate = 1\nexport function setRate(next: number) {{\n  rate = next\n}}\n{}export class Box {{\n a = 0\n tidy() {{\n{bookkeeping} }}\n step() {{ this.tidy() }}\n async run(id: string) {{\n  this.step()\n  await db.insert('x', id)\n  return rate\n }}\n}}\n",
+            "// filler\n".repeat(40)
+        ),
+    );
+    let v = s.query_with(&s.root, "inspect", "run", &[]);
+    let shown = v["source"].to_string();
+    for text in [
+        "rows.get(name)?.push(row)",
+        "rate = next",
+        "step() { this.tidy() }",
+    ] {
+        assert!(shown.contains(text), "{text}: {v}");
+    }
+    // Long indirect bookkeeping is named instead.
+    assert!(!shown.contains("this.a = 1"), "{v}");
+    assert_eq!(v["source"]["omitted"], json!(["Box.tidy"]), "{v}");
+}
+
 #[test]
 fn comparison_sees_order_gaps_and_assigned_functions() {
     let s = Sandbox::new();

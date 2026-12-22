@@ -3,7 +3,7 @@ use super::{state::Uses, *};
 use std::collections::BTreeMap;
 
 /// Source budget of one card in bytes, line heads included.
-const SOURCE: usize = 9_000;
+const SOURCE: usize = 7_000;
 /// Ceiling for code that is shown in any case.
 const CEILING: usize = 16_000;
 /// Longer lines are generated or minified.
@@ -13,6 +13,10 @@ const WHOLE_FILE: usize = 30;
 const WHOLE_REACHED: usize = 30;
 pub(super) const WHOLE_BODY: usize = 170;
 const CALLEE_BODY: usize = 45;
+/// Indirect bookkeeping beyond this size is only named.
+const BOOKKEEPING: usize = 10;
+const USE_BODY: usize = 30;
+const WRITER_BODY: usize = 12;
 const IMPORTS: usize = 14;
 const TYPE_BODY: usize = 20;
 
@@ -138,6 +142,12 @@ impl<'a> Excerpt<'a> {
         self.pieces.is_empty()
     }
 
+    fn omit(&mut self, name: &str) {
+        if !self.omitted.iter().any(|n| n == name) {
+            self.omitted.push(name.to_owned());
+        }
+    }
+
     fn shown(&self, path: &str, line: usize) -> bool {
         self.pieces
             .iter()
@@ -180,9 +190,7 @@ impl<'a> Excerpt<'a> {
             }
         }
         if cost > self.left && !force {
-            if !self.omitted.iter().any(|n| n == name) {
-                self.omitted.push(name.to_owned());
-            }
+            self.omit(name);
             return false;
         }
         self.left = self.left.saturating_sub(cost);
@@ -260,6 +268,52 @@ impl<'a> Excerpt<'a> {
     }
 }
 
+/// The function around a line, or its module statement.
+fn around(unit: &Unit, line: usize, most: usize) -> Option<Span> {
+    unit.sem
+        .nodes()
+        .iter()
+        .filter(|n| {
+            matches!(
+                n.kind(),
+                AstKind::Function(_)
+                    | AstKind::MethodDefinition(_)
+                    | AstKind::VariableDeclaration(_)
+                    | AstKind::ExpressionStatement(_)
+            )
+        })
+        .map(|n| n.kind().span())
+        .filter(|s| {
+            let (a, b) = (unit.line(s.start), unit.line(s.end));
+            (a..=b).contains(&line) && b - a < most
+        })
+        .max_by_key(|s| s.size())
+}
+
+/// Short functions that change what the declaration reads. The methods of its
+/// own class are too many to show, the inputs name them.
+pub(super) fn writers<'a>(
+    engine: &mut Engine<'a, '_, '_>,
+    inputs: &Value,
+    out: &mut Excerpt<'a>,
+) -> Result<()> {
+    let changing = inputs["items"].as_array().into_iter().flatten();
+    let before = out.omitted.len();
+    for row in changing.filter(|r| r["stable"] == "no" && r["scope"] != "receiver") {
+        for w in row["writers"].as_array().into_iter().flatten().take(3) {
+            let line = w["line"].as_u64().unwrap_or(0) as usize;
+            let Some(unit) = engine.units.get(strv(w, "path"))? else {
+                continue;
+            };
+            if let Some(span) = around(&unit, line, WRITER_BODY) {
+                out.declaration(&unit, span, "writer", strv(w, "owner"));
+            }
+        }
+    }
+    out.omitted.truncate(before);
+    Ok(())
+}
+
 /// Code that has to change or be checked together with the declaration.
 pub(super) fn surroundings<'a>(
     engine: &mut Engine<'a, '_, '_>,
@@ -283,27 +337,7 @@ pub(super) fn surroundings<'a>(
         let mut lines: BTreeSet<_> =
             (u.line.saturating_sub(1).max(1)..=(u.line + 1).min(count)).collect();
         if bodies {
-            // The function around the use, or the module statement.
-            let around = unit
-                .sem
-                .nodes()
-                .iter()
-                .filter(|n| {
-                    matches!(
-                        n.kind(),
-                        AstKind::Function(_)
-                            | AstKind::MethodDefinition(_)
-                            | AstKind::VariableDeclaration(_)
-                            | AstKind::ExpressionStatement(_)
-                    )
-                })
-                .map(|n| n.kind().span())
-                .filter(|s| {
-                    let (a, b) = (unit.line(s.start), unit.line(s.end));
-                    (a..=b).contains(&u.line) && b - a < 30
-                })
-                .max_by_key(|s| s.size());
-            if let Some(span) = around {
+            if let Some(span) = around(&unit, u.line, USE_BODY) {
                 types(&unit, span, out);
                 let (a, b) = extent(&unit, span);
                 lines.extend(a..=b);
@@ -371,6 +405,8 @@ pub(super) fn choose<'a>(
         return;
     }
     let mut depth: BTreeMap<(String, u32), usize> = BTreeMap::new();
+    // Definitions on the way to more than a change of memory or an open call.
+    let mut decisive: HashSet<(String, u32)> = HashSet::new();
     for step in &engine.steps {
         for (i, link) in step.chain.iter().enumerate() {
             if let Some(t) = &link.target {
@@ -378,6 +414,10 @@ pub(super) fn choose<'a>(
                     strv(t, "path").to_owned(),
                     t["line"].as_u64().unwrap_or(0) as u32,
                 );
+                let memory = step.kind.starts_with("mutation.") || step.kind == "dispatch";
+                if !memory && !step.quiet() {
+                    decisive.insert(key.clone());
+                }
                 let at = depth.entry(key).or_insert(i);
                 *at = (*at).min(i);
             }
@@ -407,7 +447,13 @@ pub(super) fn choose<'a>(
         // The body of a thin wrapper is the code in question.
         let key = (d.unit.path.clone(), d.unit.line(d.at) as u32);
         let wrapped = last - first < 14 && depth.get(&key) == Some(&0);
-        if wrapped && b - a < WHOLE_BODY {
+        let near = depth.get(&key).is_none_or(|&i| i == 0);
+        if !near && !decisive.contains(&key) && b - a >= BOOKKEEPING {
+            out.omit(&name);
+            continue;
+        }
+        let short = d.unit.text.lines().count() <= WHOLE_REACHED;
+        if wrapped && b - a < WHOLE_BODY && !short {
             out.add(&d.unit, (a..=b).collect(), "callee", &name, None, true);
         } else if b - a < CALLEE_BODY {
             out.reached(&d.unit, (a..=b).collect(), "callee", &name, None);

@@ -164,7 +164,7 @@ fn source(v: &Value, out: &mut Vec<String>) {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|p| matches!(strv(p, "role"), "target" | "callee"))
+            .filter(|p| matches!(strv(p, "role"), "target" | "callee" | "writer"))
             .map(|p| {
                 if p["partial"] == true {
                     format!("{} (key lines of {})", strv(p, "name"), p["body_lines"])
@@ -293,6 +293,14 @@ fn uses(v: &Value, key: &str, out: &mut Vec<String>) {
     }
 }
 
+/// Whether the source section already contains the line of a site.
+fn shown(v: &Value, site: &Value) -> bool {
+    let head = format!("{}|", site["line"]);
+    rows(v, "source").iter().any(|f| {
+        f["path"] == site["path"] && names(&f["lines"]).iter().any(|l| l.starts_with(&head))
+    })
+}
+
 fn inputs(v: &Value, out: &mut Vec<String>) {
     if v.get("inputs").is_none() {
         return;
@@ -302,14 +310,6 @@ fn inputs(v: &Value, out: &mut Vec<String>) {
         return;
     }
     out.push(heading(v, "inputs", "nonlocal inputs"));
-    let shown = |r: &Value| {
-        rows(v, "source").iter().any(|f| {
-            f["path"] == r["path"]
-                && names(&f["lines"])
-                    .iter()
-                    .any(|l| l.starts_with(&format!("{}|", r["line"])))
-        })
-    };
     let fixed: Vec<_> = rows(v, "inputs")
         .iter()
         .filter(|r| r["stable"] == "yes")
@@ -349,7 +349,7 @@ fn inputs(v: &Value, out: &mut Vec<String>) {
             "unknown" => line.push_str(&format!(" may change · {}", strv(r, "reason"))),
             other => line.push_str(&format!(" {other}")),
         }
-        if r["declared"].is_object() && !shown(&r["declared"]) {
+        if r["declared"].is_object() && !shown(v, &r["declared"]) {
             line.push_str(&format!(" · {}", at(&r["declared"])));
             line.push_str(&format!(" `{}`", strv(r, "text")));
         }
@@ -457,7 +457,11 @@ fn parsed(v: &Value) -> String {
         }
         out.push(heading(v, key, key));
         for r in rows(v, key) {
-            out.push(format!("  {} · {}", step(r), strv(r, "expr")));
+            let expr = match shown(v, &r["site"]) {
+                true => String::new(),
+                false => format!(" · {}", strv(r, "expr")),
+            };
+            out.push(format!("  {}{expr}", step(r)));
         }
     }
     if v.get("paths").is_some() {
@@ -534,8 +538,15 @@ fn parsed(v: &Value) -> String {
         for r in rows(v, key) {
             let mut line = format!("  {}", at(r));
             for field in ["match", "owner", "name", "detail"] {
-                if let Some(x) = r[field].as_str() {
-                    line.push_str(&format!(" {}", x.split('@').next().unwrap().escape_debug()));
+                // The heading and the previous column already say it.
+                let known = match field {
+                    "owner" if key == "callees" => strv(v, "name"),
+                    "detail" => strv(r, "name"),
+                    _ => "",
+                };
+                let text = r[field].as_str().map(|x| x.split('@').next().unwrap());
+                if let Some(x) = text.filter(|x| *x != known) {
+                    line.push_str(&format!(" {}", x.escape_debug()));
                 }
             }
             if let Some(depth) = r["depth"].as_u64() {
@@ -601,6 +612,9 @@ fn parsed(v: &Value) -> String {
     }
     if v.get("refresh").is_some() {
         out.push(format!("refresh {}", v["refresh"]));
+    }
+    if !rows(v, "source").is_empty() {
+        out.push("Numbered lines are the exact current file. An edit can quote them without another read.".into());
     }
     out.push("Static analysis. ~ inferred from a name or model, ? unresolved. Not found does not prove absence.".into());
     out.join("\n")
