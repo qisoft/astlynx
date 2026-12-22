@@ -215,6 +215,29 @@ impl graph::Graph<'_> {
                 format!("{name} read before an await and written after it{again}")
             })
             .collect();
+        // What each failure can leave behind.
+        let named: BTreeMap<_, _> = card["sequence"]["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| (r["step"].as_u64(), plain(r, &["kind", "owner", "expr"])))
+            .collect();
+        let name = |step: &Value| named.get(&step.as_u64()).cloned().unwrap_or_default();
+        let failures = card["after_failure"]["items"].as_array().into_iter();
+        let failures: Vec<_> = failures
+            .flatten()
+            .flat_map(|f| {
+                let left = f["after"].as_array().into_iter().flatten();
+                left.map(|d| {
+                    let how = plain(d, &["certain", "why", "may_roll_back"]);
+                    short(format!(
+                        "{} fails after {} {how}",
+                        name(&f["step"]),
+                        name(&d["step"])
+                    ))
+                })
+            })
+            .collect();
         let seen = card["dependencies_seen"]
             .as_array()
             .cloned()
@@ -227,7 +250,10 @@ impl graph::Graph<'_> {
         if card["truncated"] == true || card["incomplete"] == true {
             gaps.insert("the analysis was incomplete".into());
         }
-        for key in FACTS {
+        if self.partial(strv(d, "path"))? {
+            gaps.insert("the file was not extracted completely".into());
+        }
+        for key in FACTS.iter().chain(&["after_failure"]) {
             if card[*key]["more"] == true || card[*key]["same_name_unresolved"].as_u64() > Some(0) {
                 gaps.insert(format!("{key} were not listed completely"));
             }
@@ -248,6 +274,7 @@ impl graph::Graph<'_> {
             "inputs":inputs,
             "properties":properties,
             "state":races,
+            "after_failure":failures,
             "uses":list("uses",&["owner","access","via"]),
             "files":files,
         }))
@@ -336,6 +363,7 @@ impl graph::Graph<'_> {
             "properties",
             "state",
             "sequence",
+            "after_failure",
             "inputs",
             "uses",
         ] {

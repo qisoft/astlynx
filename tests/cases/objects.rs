@@ -286,6 +286,120 @@ const CASES: &[Case] = &[
         ONE,
         "export function run(){ if (`${1e-7} ${1e21} ${123456789012345680000} ${0.5}` === '1e-7 1e+21 123456789012345680000 0.5') db.insert(1) }",
     ),
+    case(
+        "two decisions that start at the same place",
+        "db.write",
+        Some((0, Some(2))),
+        "export function run(x){ if (x && check()) { } else db.insert(2) }\nfunction check(){ db.insert(1); return globalThis.flag }",
+    ),
+    case(
+        "an inherited method of a literal",
+        "db.write",
+        MAYBE,
+        "export function run(){ const o = { x: 1 }; if (o.hasOwnProperty('x')) db.insert(1) }",
+    ),
+    case(
+        "a literal with a prototype of its own",
+        "db.write",
+        MAYBE,
+        "const base = { ready: true }\nexport function run(){ const o = { __proto__: base }; if (o.ready) db.insert(1) }",
+    ),
+    case(
+        "a generator that nobody iterates changes nothing",
+        "db.write",
+        MAYBE,
+        "function* set(o){ o.ready = true }\nexport function run(){ const o = { ready: false }; set(o); if (!o.ready) db.insert(1) }",
+    ),
+    case(
+        "a callback that throws for the first item",
+        "db.write",
+        None,
+        "export function run(){ [1].forEach(() => { throw new Error() }); db.insert(1) }",
+    ),
+    case(
+        "unless its list may be empty",
+        "db.write",
+        ONE,
+        "export function run(list: number[]){ list.forEach(() => { throw new Error() }); db.insert(1) }",
+    ),
+    case(
+        "sorting one item compares nothing",
+        "db.write",
+        ONE,
+        "export function run(){ [1].sort(() => { throw new Error() }); db.insert(1) }",
+    ),
+    case(
+        "both implementations throw",
+        "db.write",
+        None,
+        "class Base { stop(){ throw new Error() }\n go(){ this.stop(); db.insert(1) } }\nclass Sub extends Base { stop(){ throw new Error() } }\nexport function run(b: Base){ b.go() }",
+    ),
+    case(
+        "a list that never settles as a whole",
+        "db.write",
+        None,
+        "export async function run(){ await Promise.allSettled([Promise.race([])]); db.insert(1) }",
+    ),
+    case(
+        "settled results never reject",
+        "db.write",
+        None,
+        "export function run(){ return Promise.allSettled([Promise.reject(1)]).catch(() => db.insert(1)) }",
+    ),
+    case(
+        "one that fulfills is enough",
+        "db.write",
+        None,
+        "export function run(){ return Promise.any([1, Promise.reject(1)]).catch(() => db.insert(1)) }",
+    ),
+    case(
+        "nothing in an empty list",
+        "db.write",
+        None,
+        "export function run(){ for (const x of []) db.insert(x) }",
+    ),
+    case(
+        "an argument of a later callback is no callback",
+        "db.write",
+        None,
+        "export function run(){ setTimeout(() => {}, 0, () => db.insert(1)) }",
+    ),
+    case(
+        "unless the callback calls it",
+        "db.write",
+        MAYBE,
+        "export function run(){ setTimeout((f) => f(), 0, () => db.insert(1)) }",
+    ),
+    case(
+        "a list in a new array",
+        "db.write",
+        ONE,
+        "export function run(){ const xs = new Array([false]); if (xs[0]) db.insert(1) }",
+    ),
+    case(
+        "the items of a new array",
+        "db.write",
+        None,
+        "export function run(){ const xs = new Array(1, false); if (xs[1]) db.insert(1) }",
+    ),
+    case(
+        "no source is read for an absent target",
+        "db.write",
+        None,
+        "export function run(){ Object.assign(null, { get x(){ return db.insert(1) } }) }",
+    ),
+    case(
+        "and nothing follows it",
+        "event",
+        None,
+        "export function run(){ Object.assign(null, {}); bus.emit(1) }",
+    ),
+    case(
+        "absent values have no rest",
+        "db.write",
+        None,
+        "export function run(){ let rest; ({ ...rest } = null); db.insert(1) }",
+    ),
 ];
 
 #[test]
@@ -405,4 +519,174 @@ fn comparison_includes_who_changes_an_input() {
     s.write("a.ts", &code("update", ""));
     let v = super::edit::mcp(&s, json!({"op":"inspect","compare":id}), false);
     assert!(v["changed"]["inputs"].to_string().contains("update"), "{v}");
+}
+
+#[test]
+fn a_stored_promise_goes_on_behind_the_code_around_it() {
+    let save = "async function save(){ await 0; db.insert(1) }\n";
+    let run = |body: &str| {
+        let (v, mut kinds) = steps(
+            &format!("{save}export async function run(list){{ {body} }}"),
+            "retry",
+        );
+        kinds.retain(|k| k != "await");
+        (v["after_failure"].to_string(), kinds)
+    };
+    let (_, kinds) = run("const p = save(); bus.emit(1); await p");
+    assert_eq!(kinds, ["event", "db.write"]);
+    // The request can fail before and after the write.
+    let (left, _) = run("const p = save(); await fetch('/x', { method: 'POST' }); await p");
+    assert!(left.contains("same time"), "{left}");
+    for wait in [
+        "await p",
+        "await Promise.all([p])",
+        "await Promise.allSettled([p])",
+    ] {
+        let (left, kinds) = run(&format!("const p = save(); {wait}; await fetch('/x')"));
+        assert_eq!(kinds, ["db.write", "network"]);
+        assert!(!left.contains("same time"), "{wait}: {left}");
+    }
+    let (left, _) = run("await Promise.all(list.map(() => save())); await fetch('/x')");
+    assert!(!left.contains("same time"), "{left}");
+    let (left, _) =
+        run("const start = () => save(); const p = start(); await fetch('/x'); await p");
+    assert!(left.contains("same time"), "{left}");
+}
+
+#[test]
+fn a_wait_without_end_is_no_failure() {
+    let (_, all) = steps(
+        "async function wait(){ await Promise.race([]) }\nexport async function run(){ db.insert(1); try { await wait() } catch { bus.emit(1) } }",
+        "retry",
+    );
+    assert!(!all.iter().any(|kind| kind == "event"), "{all:?}");
+}
+
+#[test]
+fn a_resolved_promise_is_the_same_promise() {
+    let (v, _) = steps(
+        "export async function run(){ const p = Promise.reject(1); try { await Promise.resolve(p) } catch {} }",
+        "retry",
+    );
+    let error = &v["sequence"]["items"][0];
+    assert_eq!(
+        (&error["kind"], &error["caught"]),
+        (&json!("error"), &json!(true))
+    );
+}
+
+#[test]
+fn only_headers_of_the_platform_request_identify_it() {
+    let identity = |code: &str| {
+        let (v, _) = steps(code, "retry");
+        v["protection"]["idempotency_keys"]
+            .as_array()
+            .map_or(0, Vec::len)
+    };
+    let send = "export function run(){ const send = fetch; return send('/pay', ";
+    assert_eq!(
+        identity(&format!(
+            "{send}{{ method: 'POST', idempotencyKey: 'fixed' }}) }}"
+        )),
+        0
+    );
+    assert_eq!(
+        identity(&format!(
+            "{send}{{ headers: {{ 'idempotency-key': 'fixed' }} }}) }}"
+        )),
+        1
+    );
+    assert_eq!(
+        identity(&format!(
+            "{send}{{ headers: {{ meta: {{ 'idempotency-key': 'fixed' }} }} }}) }}"
+        )),
+        0
+    );
+}
+
+#[test]
+fn a_transaction_covers_only_the_database() {
+    let (v, _) = steps(
+        "export function run(){ return db.transaction(async () => { await db.insert(1); await fetch('/charge', { method: 'POST' }); bus.emit('charged') }) }",
+        "retry",
+    );
+    assert_eq!(v["protection"]["effects_outside_transactions"], 2, "{v}");
+}
+
+#[test]
+fn bound_functions_do_not_exhaust_memory() {
+    let chain: String = (1..4000)
+        .map(|i| format!("const f{i} = f{}.bind(null, {i})\n", i - 1))
+        .collect();
+    let (v, _) = steps(
+        &format!("export function run(){{ const f0 = () => db.insert(1)\n{chain} f3999() }}"),
+        "retry",
+    );
+    assert_eq!(v["incomplete"], true);
+}
+
+#[test]
+fn assigned_functions_are_found_in_every_file() {
+    let s = Sandbox::new();
+    s.write("a.ts", "export function go(){}\n");
+    s.write(
+        "b.ts",
+        "export const box: any = {}\nbox.go = () => helper()\nfunction helper(){ db.insert(1) }\n",
+    );
+    let v = s.query_with(&s.root, "inspect", "go", &[]);
+    assert_eq!(v["status"], "ambiguous", "{v}");
+    let q = json!({"op":"inspect","name":"go","file":"b.ts","select":["callees"]});
+    let v = super::edit::mcp(&s, q, false);
+    assert_eq!(v["incomplete"], true, "{v}");
+    assert!(v.get("callees").is_none(), "{v}");
+}
+
+#[test]
+fn comparison_sees_calls_that_begin_to_overlap() {
+    let s = Sandbox::new();
+    let code = |body: &str| {
+        format!("async function a(){{ await db.insert(1) }}\nasync function b(){{ await db.insert(2) }}\nexport async function run(){{ {body} }}\n")
+    };
+    s.write("a.ts", &code("await a(); await b()"));
+    let q = json!({"op":"inspect","name":"run","file":"a.ts","save_result":true});
+    let id = super::edit::mcp(&s, q, false)["handle"].clone();
+    s.write("a.ts", &code("await Promise.all([a(), b()])"));
+    let v = super::edit::mcp(&s, json!({"op":"inspect","compare":id}), false);
+    let changed = v["changed"]["after_failure"].to_string();
+    assert!(changed.contains("same time"), "{v}");
+}
+
+#[test]
+fn comparison_names_a_file_that_was_not_extracted_completely() {
+    let s = Sandbox::new();
+    s.write(
+        "a.ts",
+        "export function run(){ return 1 }\nfunction broken( {\n",
+    );
+    let q = json!({"op":"inspect","name":"run","file":"a.ts","save_result":true});
+    let v = super::edit::mcp(&s, q, false);
+    assert_eq!(v["partial_extraction"], true, "{v}");
+    s.write("a.ts", "export function run(){ return 1 }\n");
+    let v = super::edit::mcp(&s, json!({"op":"inspect","compare":v["handle"]}), false);
+    assert!(v["gaps"].to_string().contains("extracted"), "{v}");
+}
+
+#[test]
+fn a_promise_that_is_awaited_twice_fails_twice() {
+    let caught = |body: &str| {
+        let code = "async function save(){ await 0; throw new Error() }\nexport async function run(){ const p = save(); ";
+        let (v, _) = steps(&format!("{code}{body} }}"), "retry");
+        let all = v["sequence"]["items"].as_array().unwrap().clone();
+        let error = all.iter().find(|s| s["kind"] == "error").unwrap();
+        error["caught"] == true
+    };
+    assert!(caught("try { await p } catch {}"));
+    assert!(!caught("try { await p } catch {} await p"));
+    assert!(!caught(
+        "try { await p } catch {} if (globalThis.x) bus.emit(1); await p"
+    ));
+    assert!(!caught(
+        "try { await Promise.race([p, 1]) } catch {} await Promise.all([p])"
+    ));
+    assert!(caught("const q = p.catch(() => 1); await q"));
 }

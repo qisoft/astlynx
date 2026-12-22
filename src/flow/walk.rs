@@ -16,6 +16,17 @@ pub(super) enum Use {
 }
 
 impl<'a> Engine<'a, '_, '_> {
+    /// Both sides of one evaluation of a condition.
+    pub(super) fn decision(&mut self, text: &str) -> [Guard; 2] {
+        let at = Some((self.activation(), 0));
+        [(text.to_owned(), 0), (negate(text), 1)].map(|(text, branch)| Guard {
+            text,
+            at,
+            branch,
+            of: 2,
+        })
+    }
+
     pub(super) fn body(
         &mut self,
         f: &Rc<Frame<'a>>,
@@ -370,53 +381,113 @@ pub(super) fn condition(unit: &Unit, e: &Expression) -> String {
     compact(unit.slice(e.without_parentheses().span()), 90)
 }
 
-/// Both sides of one evaluation of a condition.
-pub(super) fn decision(f: &Frame, test: Span, text: &str) -> [Guard; 2] {
-    let at = (f.id > 0).then_some((f.id, test.start));
-    [(text.to_owned(), 0), (negate(text), 1)].map(|(text, branch)| Guard {
-        text,
-        at,
-        branch,
-        of: 2,
-    })
+/// The part of a condition outside of brackets and quotes. An optional link and
+/// an arrow in it are no operators of their own.
+fn outline(text: &str) -> String {
+    let (mut out, mut depth, mut quote) = (String::new(), 0usize, None);
+    for c in text.chars() {
+        match (quote, c) {
+            (Some(q), _) => {
+                if c == q {
+                    quote = None;
+                }
+                continue;
+            }
+            (None, '"' | '\'' | '`') => quote = Some(c),
+            (None, '(' | '[' | '{') => depth += 1,
+            (None, ')' | ']' | '}') => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out.replace("?.", ".")
+}
+
+/// Conditions that all hold.
+pub(super) fn all_of(texts: &[&str]) -> String {
+    let loose = |text: &str| {
+        let own = outline(text);
+        let own = own.replace("===", "").replace("!==", "").replace("==", "");
+        let own = own.replace("!=", "").replace("<=", "").replace(">=", "");
+        own.contains("||") || own.contains(['?', '=', ',', '…'])
+    };
+    let parts = texts
+        .iter()
+        .map(|text| match loose(text) && texts.len() > 1 {
+            true => format!("({text})"),
+            false => text.to_string(),
+        });
+    parts.collect::<Vec<_>>().join(" && ")
 }
 
 /// The opposite condition. Applying it twice gives the original text.
 fn negate(guard: &str) -> String {
-    let simple = |g: &str| !g.contains("&&") && !g.contains("||") && !g.contains(['?', '{']);
-    if simple(guard) {
-        for (a, b) in [
-            (" !== ", " === "),
-            (" === ", " !== "),
-            (" != ", " == "),
-            (" == ", " != "),
-        ] {
-            if guard.matches(a).count() == 1 {
-                return guard.replacen(a, b, 1);
-            }
-        }
-        if let Some(rest) = guard
-            .strip_prefix('!')
-            .filter(|r| !r.starts_with(['(', '!']))
+    let own = outline(guard);
+    for (a, b) in [
+        (" !== ", " === "),
+        (" === ", " !== "),
+        (" != ", " == "),
+        (" == ", " != "),
+    ] {
+        // Nothing around it binds weaker, and it is the only comparison.
+        let rest = own.replacen(a, "", 1);
+        if rest.len() < own.len()
+            && guard.matches(a).count() == 1
+            && !rest.contains(['=', '&', '|', '^', '?', ',', '…'])
         {
-            if !rest.contains(' ') {
-                return rest.to_owned();
+            return guard.replacen(a, b, 1);
+        }
+    }
+    let name = |own: &str| {
+        let plain = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | '#');
+        !own.is_empty() && own.chars().all(plain)
+    };
+    if let Some(rest) = guard.strip_prefix('!') {
+        if name(&outline(rest)) {
+            return rest.to_owned();
+        }
+        let inner = rest.strip_prefix('(').and_then(|g| g.strip_suffix(')'));
+        if let Some(inner) = inner.filter(|_| outline(rest).is_empty()) {
+            let mut depth = 0i32;
+            let balanced = inner.chars().all(|c| {
+                depth += i32::from(c == '(') - i32::from(c == ')');
+                depth >= 0
+            });
+            if balanced {
+                return inner.to_owned();
             }
         }
     }
-    if let Some(inner) = guard.strip_prefix("!(").and_then(|g| g.strip_suffix(')')) {
-        let mut depth = 0i32;
-        let balanced = inner.chars().all(|c| {
-            depth += i32::from(c == '(') - i32::from(c == ')');
-            depth >= 0
-        });
-        if balanced {
-            return inner.to_owned();
-        }
+    match name(&own) {
+        true => format!("!{guard}"),
+        false => format!("!({guard})"),
     }
-    if simple(guard) && !guard.contains(' ') && !guard.starts_with('!') {
-        format!("!{guard}")
-    } else {
-        format!("!({guard})")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{all_of, negate};
+
+    #[test]
+    fn conditions_keep_their_meaning() {
+        for (guard, other) in [
+            ("a", "!a"),
+            ("a.b?.c(d === e)", "!a.b?.c(d === e)"),
+            ("a<b", "!(a<b)"),
+            ("a === b", "a !== b"),
+            ("typeof a === 'x || y'", "typeof a !== 'x || y'"),
+            ("a & b === c", "!(a & b === c)"),
+            ("(x = a) === b", "(x = a) !== b"),
+            ("x = a === b", "!(x = a === b)"),
+            ("a || b", "!(a || b)"),
+            ("(a) || (b)", "!((a) || (b))"),
+            ("await a()", "!(await a())"),
+        ] {
+            assert_eq!(negate(guard), other);
+            assert_eq!(negate(other), guard);
+        }
+        assert_eq!(all_of(&["a || b", "c"]), "(a || b) && c");
+        assert_eq!(all_of(&["a || b"]), "a || b");
+        assert_eq!(all_of(&["a === 1", "f(b || c)"]), "a === 1 && f(b || c)");
     }
 }

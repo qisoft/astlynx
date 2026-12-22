@@ -3,7 +3,7 @@ use super::{
     calls::Site,
     names::member_name,
     promise::flat,
-    walk::{condition, decision, Use},
+    walk::{condition, Use},
     *,
 };
 
@@ -173,7 +173,13 @@ impl<'a> Engine<'a, '_, '_> {
                                 None => self.expr(f, &p.value, cx)?,
                             };
                             fresh.extend(value.sources());
+                            let plain = !(p.computed || p.shorthand || p.method);
                             match name {
+                                // It is no property. The object inherits from it.
+                                Some(name) if plain && name == "__proto__" => {
+                                    self.release(&value, "stored_callback", cx, 0)?;
+                                    shape.blur()
+                                }
                                 Some(name) => self.define(&shape, name.into(), value),
                                 // It may replace any property before it.
                                 None => {
@@ -376,7 +382,7 @@ impl<'a> Engine<'a, '_, '_> {
                     Some(true) => self.used(f, &l.right, cx, usage)?,
                     None => {
                         let text = condition(&f.unit, &l.left);
-                        let [yes, no] = decision(f, l.left.span(), &text);
+                        let [yes, no] = self.decision(&text);
                         let guard = match l.operator {
                             LogicalOperator::And => yes,
                             LogicalOperator::Or => no,
@@ -402,7 +408,7 @@ impl<'a> Engine<'a, '_, '_> {
                     }
                     None => {
                         let guard = condition(&f.unit, &c.test);
-                        let [taken, other] = decision(f, c.test.span(), &guard);
+                        let [taken, other] = self.decision(&guard);
                         let fresh = test.sources();
                         let before = self.path.clone();
                         let mut both = vec![];
@@ -446,6 +452,7 @@ impl<'a> Engine<'a, '_, '_> {
                 let value = self.used(f, &a.argument, cx, Use::Awaited)?;
                 if matches!(value.val, Val::Object(Kind::Promise(..))) {
                     self.handled(&value.id, cx.caught);
+                    self.waited(&value.id);
                 }
                 let link = self.link(&f.unit, a.span);
                 self.emit(cx, "await", "proven", "suspends", link);

@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 mod compare;
 pub(crate) mod edge;
 mod text;
+mod texts;
 pub use text::render;
 
 pub(crate) const PROPERTIES: &[&str] = &[
@@ -313,6 +314,7 @@ impl graph::Graph<'_> {
         let scope = file.map(|p| (p, ""));
         let pool = flow::Pool::new();
         let mut lookup = flow::card::Lookup::new(self, &pool);
+        let mut texts = texts::Texts::default();
         // The filters apply before the window, so no match is lost behind it.
         let mut matching = |kind: &str,
                             scope: Option<(&str, &str)>,
@@ -325,7 +327,10 @@ impl graph::Graph<'_> {
                     return Ok(true);
                 }
                 if let Some(known) = known {
-                    if row["detail"] != "property_identifier" || !self.parsed(&row) {
+                    if row["detail"] != "property_identifier"
+                        || !self.parsed(&row)
+                        || !texts.written(self, &row)?
+                    {
                         return Ok(true);
                     }
                     let Some((line, column)) = lookup.literal(&row)? else {
@@ -357,10 +362,12 @@ impl graph::Graph<'_> {
         };
         let (mut rows, mut more) = matching("definitions", scope, None)?;
         let mut field = rows.is_empty();
-        // The same file can assign another function of this name to a property.
-        let paths: BTreeSet<_> = rows.iter().map(|r| strv(r, "path").to_owned()).collect();
-        for path in paths.iter().take(8) {
-            let (extra, cut) = matching("references", Some((path, "")), Some(&rows))?;
+        // Any file can assign another function of this name to a property. That
+        // matters only as long as one declaration seems to be the answer.
+        let mut own = rows.clone();
+        merged(&mut own);
+        if own.len() == 1 {
+            let (extra, cut) = matching("references", scope, Some(&rows))?;
             rows.extend(extra);
             more |= cut;
         }
@@ -375,7 +382,7 @@ impl graph::Graph<'_> {
             rows.extend(extra);
             more |= cut;
         }
-        Ok((rows, field, more || lookup.limited()))
+        Ok((rows, field, more || lookup.limited() || texts.limited))
     }
 
     /// Name of the class or object literal around a declaration.
@@ -393,6 +400,16 @@ impl graph::Graph<'_> {
         let pool = flow::Pool::new();
         let mut lookup = flow::card::Lookup::new(self, &pool);
         self.holder(&mut lookup, row)
+    }
+
+    /// The index does not hold every fact of the file.
+    fn partial(&self, path: &str) -> Result<bool> {
+        for kind in ["coverage", "diagnostics"] {
+            if !self.rows(kind, "", Some((path, "")), 1)?.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn parsed(&self, row: &Value) -> bool {
@@ -475,12 +492,7 @@ impl graph::Graph<'_> {
             row["snapshot"] = self.snapshot(d)?;
             v["items"] = json!([row]);
         }
-        let gaps = self.rows("coverage", "", Some((path, "")), 1)?;
-        if !gaps.is_empty()
-            || !self
-                .rows("diagnostics", "", Some((path, "")), 1)?
-                .is_empty()
-        {
+        if self.partial(path)? {
             v["incomplete"] = json!(true);
             v["partial_extraction"] = json!(true);
         }
@@ -508,6 +520,15 @@ impl graph::Graph<'_> {
                 v["warning"] =
                     json!("Field access is lexical. Use intent state for read/write candidates.");
                 continue;
+            }
+            if dependencies || key == "callees" {
+                // The index has no calls of a function that is only assigned.
+                let known = self.rows("definitions", name, Some((path, "")), 500)?;
+                if !known.iter().any(|r| loc(r) == loc(d)) {
+                    v["incomplete"] = json!(true);
+                    v["warning"] = json!("The index does not list the calls of an assigned function. Use intent effects or paths.");
+                    continue;
+                }
             }
             let mut query = json!({"op":key,"name":name});
             if key != "references" {

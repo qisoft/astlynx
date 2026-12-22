@@ -183,13 +183,34 @@ impl<'a> Engine<'a, '_, '_> {
         scope: Option<Rc<Frame<'a>>>,
         this: Option<Arg<'a>>,
         args: &[Arg<'a>],
-        mut link: Link,
+        link: Link,
         cx: &Cx,
         usage: Use,
     ) -> Result<Arg<'a>> {
         if self.path.dead {
             return Ok(Arg::unknown());
         }
+        if def.call.generator() {
+            // Its body runs with the iteration, if there is one.
+            let around = std::mem::replace(&mut self.overlaps, true);
+            let out = self.again(|e| e.follow_call(def, scope, this, args, link, cx, usage));
+            self.overlaps = around;
+            return out;
+        }
+        self.follow_call(def, scope, this, args, link, cx, usage)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn follow_call(
+        &mut self,
+        def: &Rc<Def<'a>>,
+        scope: Option<Rc<Frame<'a>>>,
+        this: Option<Arg<'a>>,
+        args: &[Arg<'a>],
+        mut link: Link,
+        cx: &Cx,
+        usage: Use,
+    ) -> Result<Arg<'a>> {
         let scope = scope.or_else(|| def.class.as_ref()?.scope.clone());
         let id = (def.unit.path.clone(), def.at);
         let (line, column) = def.unit.pos(def.at);
@@ -257,9 +278,19 @@ impl<'a> Engine<'a, '_, '_> {
                 self.stack.push(id.clone());
                 self.owner.push(def.name.clone());
                 let gates = std::mem::take(&mut self.gates);
+                let pending = std::mem::take(&mut self.pending);
                 let result = self
                     .parameters(&frame, def, Some(args), &[], &Cx::default())
                     .and_then(|()| self.body(&frame, &def.call, body, &Cx::default()));
+                let diverges = self.path.fails().then(|| {
+                    let end = self.path.clone();
+                    match self.stuck(&end, 0, 0) {
+                        true => Fate::Never,
+                        false => Fate::Rejects,
+                    }
+                });
+                self.meanwhile(|_| true);
+                let pending = std::mem::replace(&mut self.pending, pending);
                 self.gates = gates;
                 self.here = here;
                 self.owner.pop();
@@ -275,10 +306,6 @@ impl<'a> Engine<'a, '_, '_> {
                 self.handed = handed;
                 let risks = std::mem::replace(&mut self.risks, risks);
                 result?;
-                let diverges = path.fails().then(|| match self.stuck(&path, 0, 0) {
-                    true => Fate::Never,
-                    false => Fate::Rejects,
-                });
                 let mut returns = frame.returns.take();
                 let bare = def.call.arrow() && expression_body(&def.call);
                 if !(path.dead || bare) {
@@ -297,6 +324,7 @@ impl<'a> Engine<'a, '_, '_> {
                     keep: (frame, args.to_vec()),
                     visited: self.visited[before..].to_vec(),
                     risks,
+                    pending: pending.into_iter().map(|p| (p.promises, p.group)).collect(),
                     quiet: Cell::new(self.silent > 0),
                 });
                 if let Some(key) = key {
@@ -333,6 +361,11 @@ impl<'a> Engine<'a, '_, '_> {
         };
         let first = self.steps.len();
         let risk = outcome.risks.first().copied();
+        // What follows its first suspension runs in turn with the code after
+        // the call until somebody waits for the promise.
+        let given_promise = matches!(outcome.value.val, Val::Object(Kind::Promise(..)));
+        let stored = usage == Use::Value && !later && (is_async || given_promise);
+        let mut late = vec![];
         for (i, step) in outcome.steps.iter().enumerate() {
             if self.steps.len() >= MAX_STEPS {
                 self.limited = true;
@@ -374,13 +407,17 @@ impl<'a> Engine<'a, '_, '_> {
             }
             // The handler of the caller is gone when a later callback fails.
             let now = matches!(step.timing, None | Some("iteration"));
-            let carried = !step.promise.is_empty();
-            if !carried || step.promise == promised {
+            let carried = !step.promises.is_empty();
+            if !carried || step.promises.contains(&promised) {
                 let rejects = is_async || carried;
                 let seen = awaited || !rejects;
-                step.caught |= now && (cx.caught && seen || rejects && usage == Use::Settled);
+                let caught = cx.caught && seen || rejects && usage == Use::Settled;
+                // An earlier handler does not help whoever waits again.
+                step.caught = now && caught || step.caught && !(now && carried && awaited);
                 if now && rejects {
-                    step.promise.clone_from(&promise);
+                    step.promises.remove(&promised);
+                    step.promises
+                        .extend(Some(promise.clone()).filter(|p| !p.is_empty()));
                 }
             }
             step.timing = cx.timing.or(step.timing);
@@ -397,6 +434,9 @@ impl<'a> Engine<'a, '_, '_> {
                     step.timing = step.timing.or(Some("not awaited"));
                 }
             }
+            if stored && if is_async { after } else { step.late } {
+                late.push(self.steps.len());
+            }
             step.late |= is_async && suspended;
             suspended |= step.kind == "await" && step.chain.len() == 2;
             failing |= step.timing.is_none() && summary::can_fail(&step.kind);
@@ -408,6 +448,21 @@ impl<'a> Engine<'a, '_, '_> {
         if !(swallowed || later) {
             let risks = outcome.risks.iter().map(|r| first + r);
             self.risks.extend(risks);
+        }
+        if !late.is_empty() {
+            let group = self.activation();
+            for i in late {
+                self.steps[i].groups.push((group, control::LATE));
+            }
+            self.wait_for(vec![promise.clone()], group);
+        }
+        for (ids, group) in &outcome.pending {
+            // An await of the call waits for the promise that it returns.
+            let own = ids.contains(&promised);
+            if !(own && (awaited || usage == Use::Settled)) {
+                let named = |id: &String| if *id == promised { &promise } else { id }.clone();
+                self.wait_for(ids.iter().map(named).collect(), group + shift);
+            }
         }
         for input in &outcome.inputs {
             self.influence(input);

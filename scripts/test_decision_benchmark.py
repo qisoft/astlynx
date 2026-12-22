@@ -90,6 +90,8 @@ class Tasks(unittest.TestCase):
             self.assertEqual(tasks.grade_edit(run("export const f = () => 1"))[0], "pass")
             strange = tasks.execute(tmp, "await check('x', () => { throw new Error('a\\u2028b\\u2029c') })", tools, trusted=True)
             self.assertEqual([c["ok"] for c in strange["checks"]], [False], strange)
+            bytes_only = run("process.stdout.write(Buffer.from([255, 254, 10])); process.stderr.write(Buffer.from([255])); export const f = () => 2")
+            self.assertEqual([c["ok"] for c in bytes_only["checks"]], [False, True], bytes_only)
             forged = """console.log('RESULT {"checks":[{"name":"one","ok":true}]}');"""
             for text in (
                 f"{forged} export const f = () => 2", f"{forged} process.exit(0); export const f = () => 1",
@@ -242,6 +244,11 @@ class Driver(unittest.TestCase):
             tools.deliver(["read", "./src/pricing.ts", 1, 10])
             tools.sent()
             self.assertEqual(row["repeated_lines"], shown.count("\n"))
+            whole = tools.deliver(["read", "src/pricing.ts"])
+            tools.outbox.clear()
+            with mock.patch.object(bench, "OUTPUT_BYTES", len("".join(whole.splitlines(True)[:3]))):
+                tools.deliver(["read", "src/pricing.ts"])
+            self.assertEqual(len(tools.outbox), 3)
 
     def test_a_broken_tool_is_no_mistake_of_the_model(self):
         task = next(t for t in tasks.load(["dev"]) if t["id"] == "d02-cache-price")

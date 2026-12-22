@@ -4,6 +4,10 @@ use super::{calls::Call, walk::Use, *};
 /// Properties of the object that stands for the state of a new promise.
 const FATE: &str = "fate";
 
+/// Marks the identity of a promise that settles after another one, without its
+/// failure.
+const HANDLED: &str = "'";
+
 impl<'a> Engine<'a, '_, '_> {
     /// `then`, `catch` and `finally`.
     pub(super) fn promise(&mut self, call: &Call<'a>, cx: &Cx) -> Result<Arg<'a>> {
@@ -27,9 +31,9 @@ impl<'a> Engine<'a, '_, '_> {
             Fate::Never => return Ok(promise_of(value, fate)),
         };
         let handler = usize::from(call.name == "then");
-        if matches!(call.name.as_str(), "then" | "catch")
-            && call.arg(handler).is_some_and(Arg::callable)
-        {
+        let handles = matches!(call.name.as_str(), "then" | "catch")
+            && call.arg(handler).is_some_and(Arg::callable);
+        if handles {
             self.handled(&id, true);
         }
         // One promise either fulfills or rejects.
@@ -118,19 +122,54 @@ impl<'a> Engine<'a, '_, '_> {
             fate.unwrap_or(Fate::Open),
         );
         // A failure that nobody has handled goes on with it.
-        next.id = id;
+        next.id = match handles && !id.is_empty() {
+            true => id + HANDLED,
+            false => id,
+        };
         Ok(next)
     }
 
+    /// Steps of a stored promise can still run from here on.
+    pub(super) fn wait_for(&mut self, promises: Vec<String>, group: usize) {
+        let since = self.steps.len();
+        self.pending.push(Pending {
+            promises,
+            group,
+            since,
+        });
+    }
+
+    /// Note which steps have run while these promises were pending.
+    pub(super) fn meanwhile(&mut self, over: impl Fn(&Pending) -> bool) {
+        for p in self.pending.iter().filter(|p| over(p)) {
+            let since = p.since.min(self.steps.len());
+            for step in &mut self.steps[since..] {
+                step.groups.push((p.group, control::MEANWHILE));
+            }
+        }
+    }
+
+    /// The code goes on after the promise has settled.
+    pub(super) fn waited(&mut self, id: &str) {
+        let id = id.trim_end_matches(HANDLED);
+        if !id.is_empty() {
+            let settles = |p: &Pending| p.promises.iter().any(|p| p == id);
+            self.meanwhile(settles);
+            self.pending.retain(|p| !settles(p));
+        }
+    }
+
     /// Somebody waits for the promise and sees its failure. The flag tells that
-    /// it ends there.
+    /// it ends there. Whoever waits for the promise once more sees it again.
     pub(super) fn handled(&mut self, id: &str, caught: bool) {
         if id.is_empty() {
             return;
         }
-        for step in self.steps.iter_mut().filter(|s| s.promise == id) {
-            step.caught |= caught;
-            step.promise.clear();
+        for step in self.steps.iter_mut().filter(|s| s.promises.contains(id)) {
+            step.caught = caught;
+            if !caught {
+                step.promises.clear();
+            }
         }
     }
 
@@ -244,6 +283,19 @@ impl<'a> Engine<'a, '_, '_> {
     /// How `Promise.all` and its relatives settle for a list. The new promise
     /// takes over what those of the list fail with.
     pub(super) fn settled_list(&mut self, call: &Call<'a>, path: &str, id: &str) -> Fate {
+        if matches!(path, "Promise.all" | "Promise.allSettled") {
+            let list = call.arg(0).and_then(Arg::items);
+            let list = list.map(|items| items.entries()).unwrap_or_default();
+            let given = |p: &String| {
+                let mut ids = list.iter().map(|(_, a)| a.id.trim_end_matches(HANDLED));
+                !p.is_empty() && ids.any(|known| known == p)
+            };
+            for p in &mut self.pending {
+                if p.promises.iter().any(given) {
+                    p.promises.push(id.to_owned());
+                }
+            }
+        }
         let Some(items) = call.arg(0).and_then(|list| self.every_item(list)) else {
             return Fate::Open;
         };
@@ -252,18 +304,30 @@ impl<'a> Engine<'a, '_, '_> {
                 self.handled(&item.id, true);
                 continue;
             }
-            let own = self.steps.iter_mut().filter(|s| s.promise == item.id);
-            own.for_each(|s| id.clone_into(&mut s.promise));
+            let mut own = self.steps.iter_mut().map(|s| &mut s.promises);
+            let own = own.by_ref().filter(|all| all.contains(&item.id));
+            for all in own {
+                all.insert(id.to_owned());
+            }
         }
-        let rejects = |all: bool| match all {
-            true => items.iter().all(Arg::rejects),
-            false => items.iter().any(Arg::rejects),
-        };
+        let any = |fate| items.iter().any(|item| item.fate() == fate);
+        let all = |known: &[Fate]| items.iter().all(|item| known.contains(&item.fate()));
+        use Fate::{Fulfills, Never, Open, Rejects};
         match path {
-            "Promise.race" if items.is_empty() => Fate::Never,
-            "Promise.race" | "Promise.any" if rejects(true) => Fate::Rejects,
-            "Promise.all" if rejects(false) => Fate::Rejects,
-            _ => Fate::Open,
+            "Promise.all" if any(Rejects) => Rejects,
+            "Promise.all" if all(&[Fulfills]) => Fulfills,
+            "Promise.all" if all(&[Fulfills, Never]) => Never,
+            // No failure of its list reaches it.
+            "Promise.allSettled" if any(Never) => Never,
+            "Promise.allSettled" => Fulfills,
+            "Promise.any" if any(Fulfills) => Fulfills,
+            "Promise.any" if all(&[Rejects]) => Rejects,
+            "Promise.any" if all(&[Rejects, Never]) => Never,
+            // A list without promises that settle leaves it open for good.
+            "Promise.race" if all(&[Never]) => Never,
+            "Promise.race" if all(&[Fulfills, Never]) => Fulfills,
+            "Promise.race" if all(&[Rejects, Never]) => Rejects,
+            _ => Open,
         }
     }
 }

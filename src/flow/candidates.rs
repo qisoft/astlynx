@@ -30,7 +30,10 @@ impl<'a> Engine<'a, '_, '_> {
                     open: more,
                     ..Choice::default()
                 };
-                let (out, _) = self.alternatives(call, &choice, cx, more)?;
+                let (out, throws) = self.alternatives(call, &choice, cx, more)?;
+                if throws {
+                    self.path.leave(Exit::Throw);
+                }
                 return Ok(out);
             }
         }

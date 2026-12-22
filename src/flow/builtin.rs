@@ -33,6 +33,21 @@ pub(super) const ARRAY_WRITES: &[&str] = &[
     "fill",
     "copyWithin",
 ];
+/// What an object has without a declaration of its own.
+pub(super) const INHERITED: &[&str] = &[
+    "constructor",
+    "hasOwnProperty",
+    "isPrototypeOf",
+    "propertyIsEnumerable",
+    "toLocaleString",
+    "toString",
+    "valueOf",
+    "__proto__",
+    "__defineGetter__",
+    "__defineSetter__",
+    "__lookupGetter__",
+    "__lookupSetter__",
+];
 const ITEMS: &[&str] = &["at", "find", "findLast", "pop", "shift", "get", "next"];
 const ARRAYS: &[&str] = &[
     "map",

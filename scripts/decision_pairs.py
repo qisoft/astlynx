@@ -100,7 +100,7 @@ def truth(variant, runs):
                           else "error-only" if shapes == {(False, True)} else "write-only")
         elif key == "random_write":
             values = [e[1] for r in runs for e in r["log"] if e[0] == "write"]
-            found[key] = len(set(values)) > 1
+            found[key] = len(set(values)) > 1 if values else "no write"
         elif key == "factor":
             found[key] = round(runs[0]["result"] / 100, 6)
         elif key in ("writer", "effects", "unknown"):
@@ -196,10 +196,11 @@ def claims(card, limited, expect):
                 out[key] = "error-write"
         elif key == "random_write":
             writes = [r for r in items(card, "effects") if r["kind"] == "db.write"]
-            if kinds is None:
-                out[key] = None
-            else:
-                out[key] = any("random" in r.get("varies_with", []) for r in writes)
+            fresh = any("random" in r.get("varies_with", []) for r in writes)
+            # A write that is not listed says nothing about its input.
+            gap = card.get("incomplete") or (card.get("effects") or {}).get("more")
+            listed = writes and not gap
+            out[key] = True if fresh else False if listed else None
         elif key == "factor":
             text = "\n".join(line for f in items(card, "source") for line in f["lines"])
             text = text or str(card.get("signature"))

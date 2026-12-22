@@ -400,6 +400,9 @@ impl<'a> Engine<'a, '_, '_> {
                 }
             }
             AssignmentTarget::ObjectAssignmentTarget(t) => {
+                if self.absent(f, &value, t.span, cx) {
+                    return Ok(());
+                }
                 let mut taken = vec![];
                 for item in &t.properties {
                     match item {

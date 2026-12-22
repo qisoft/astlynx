@@ -19,6 +19,7 @@ mod calls;
 mod candidates;
 pub(crate) mod card;
 mod control;
+mod copies;
 mod either;
 mod enter;
 mod expr;
@@ -212,8 +213,8 @@ pub(crate) struct Step {
     pub late: bool,
     /// Runs before a promise settles that the inspected function returns.
     pub returned: bool,
-    /// The promise that carries its failure as long as nobody awaits it.
-    pub promise: String,
+    /// The promises that carry its failure to whoever awaits them.
+    pub promises: BTreeSet<String>,
     /// Groups of steps without a fixed order, with the member it belongs to:
     /// the calls of a promise list, or the rounds of a loop.
     pub groups: Vec<(usize, usize)>,
@@ -338,6 +339,16 @@ struct Target<'a> {
 type Handed<'a> = (Rc<Closure<'a>>, &'static str, std::ops::Range<usize>);
 type Memo<'a> = HashMap<(String, u32, String), Rc<Outcome<'a>>>;
 
+/// A promise that the code has not waited for yet.
+struct Pending {
+    /// It has settled as soon as one of these has.
+    promises: Vec<String>,
+    /// Group of its steps after the first suspension.
+    group: usize,
+    /// Number of steps when it was stored.
+    since: usize,
+}
+
 struct Outcome<'a> {
     steps: Vec<Step>,
     inputs: Vec<Input<'a>>,
@@ -352,6 +363,8 @@ struct Outcome<'a> {
     /// Definitions entered on the way.
     visited: Vec<Rc<Def<'a>>>,
     risks: Vec<usize>,
+    /// Promises and groups of steps that nobody has waited for.
+    pending: Vec<(Vec<String>, usize)>,
     /// Set while no recorded walk has reached them.
     quiet: Cell<bool>,
 }
@@ -396,6 +409,7 @@ pub(crate) struct Engine<'a, 'g, 'db> {
     /// Expressions that may throw without a step of their own, as the number
     /// of steps before each of them.
     risks: Vec<usize>,
+    pending: Vec<Pending>,
     /// Functions that replace members of an object, by its identity.
     replaced: HashMap<(String, String), Arg<'a>>,
     /// Literals of the walk. They can refer to each other.
@@ -464,6 +478,7 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
             here: Point::default(),
             overlaps: false,
             risks: vec![],
+            pending: vec![],
             replaced: HashMap::new(),
             shapes: vec![],
             building: vec![],
@@ -502,6 +517,10 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
         if let Some(body) = def.call.body() {
             self.body(&frame, &def.call, body, &cx)?;
         }
+        self.meanwhile(|_| true);
+        self.pending.clear();
+        summary::settle_late(&mut self.steps);
+        self.handed.clear();
         if !self.recursive.is_empty() {
             self.steps.iter_mut().for_each(|s| s.many = true);
         }
@@ -681,7 +700,7 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
             callee: None,
             late: false,
             returned: false,
-            promise: String::new(),
+            promises: BTreeSet::new(),
             groups: vec![],
             data: Map::new(),
         });
@@ -701,6 +720,7 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
         let path = std::mem::take(&mut self.path);
         let handed = std::mem::take(&mut self.handed);
         let risks = std::mem::take(&mut self.risks);
+        let pending = std::mem::take(&mut self.pending);
         self.silent += 1;
         let result = work(self);
         self.silent -= 1;
@@ -711,6 +731,7 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
         self.path = path;
         self.handed = handed;
         self.risks = risks;
+        self.pending = pending;
         result
     }
 

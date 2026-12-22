@@ -1,8 +1,5 @@
 //! Where control goes on: branches, loops, switches, labels and failures.
-use super::{
-    walk::{condition, decision},
-    *,
-};
+use super::{walk::condition, *};
 
 /// A way to leave the code that is walked.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -121,6 +118,10 @@ pub(super) const ROUND: usize = usize::MAX;
 /// Members of the group that a handler or a finalizer forms with its block.
 pub(super) const TRIED: usize = usize::MAX - 1;
 const FINAL: usize = usize::MAX - 2;
+/// Members of the group that the rest of a stored promise forms with the code
+/// that goes on without waiting for it.
+pub(super) const LATE: usize = usize::MAX - 3;
+pub(super) const MEANWHILE: usize = usize::MAX - 4;
 
 impl<'a> Engine<'a, '_, '_> {
     /// Run one alternative and return the reachability at its end. The sources
@@ -296,7 +297,7 @@ impl<'a> Engine<'a, '_, '_> {
                 let before = self.path.clone();
                 let fresh = test.sources();
                 let binds = self.snapshot(f);
-                let [taken, other] = decision(f, s.test.span(), &guard);
+                let [taken, other] = self.decision(&guard);
                 let yes = self.arm(&before, &fresh, |e| {
                     e.statement(f, &s.consequent, &cx.under(taken.clone()))
                 })?;
@@ -386,6 +387,9 @@ impl<'a> Engine<'a, '_, '_> {
                     self.suspend();
                 }
                 if self.absent(f, &right, s.right.span(), cx) {
+                    return Ok(());
+                }
+                if self.vacant(&right) {
                     return Ok(());
                 }
                 let item = self.element(&right, None);

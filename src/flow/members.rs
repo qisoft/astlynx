@@ -263,7 +263,11 @@ impl<'a> Engine<'a, '_, '_> {
                 let changed = self.stale(shape, name);
                 let known = !shape.is_open() && !getter && !changed;
                 if object.home == Home::Local && object.exact && known {
-                    return Arg::new(Val::Undefined);
+                    return match builtin::INHERITED.contains(&name) {
+                        // Every literal has it from Object.prototype.
+                        true => Arg::stored(format!("Object.prototype.{name}"), Home::Global),
+                        false => Arg::new(Val::Undefined),
+                    };
                 }
                 part
             }

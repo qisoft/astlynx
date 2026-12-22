@@ -302,6 +302,26 @@ impl<'a> Arg<'a> {
             ..Self::new(Val::Unknown)
         }
     }
+    /// The same functions with these leading arguments.
+    pub fn given(&self, args: &[Self]) -> Self {
+        let bound = |c: &Rc<Closure<'a>>| {
+            let mut next = Closure::new(c.def.clone(), c.scope.clone(), c.this.clone());
+            (next.bind, next.bound) = (c.bind, c.given(args));
+            Rc::new(next)
+        };
+        let val = match &self.val {
+            Val::Func(c) if !args.is_empty() => Val::Func(bound(c)),
+            Val::Any(all) if !args.is_empty() => Val::Any(Rc::new(Choice {
+                functions: all.functions.iter().map(bound).collect(),
+                ..(**all).clone()
+            })),
+            other => other.clone(),
+        };
+        Self {
+            val,
+            ..self.clone()
+        }
+    }
     /// The objects that the value may be.
     pub fn either(&self) -> Option<Rc<Vec<Self>>> {
         match &self.val {
@@ -349,9 +369,6 @@ impl<'a> Arg<'a> {
             _ if self.constant() => Fate::Fulfills,
             _ => Fate::Open,
         }
-    }
-    pub fn rejects(&self) -> bool {
-        self.fate() == Fate::Rejects
     }
     /// Reading a property of it can throw.
     pub fn doubtful(&self) -> bool {
@@ -657,6 +674,9 @@ impl<'a> Arg<'a> {
             (Val::Num(a), Val::Num(b)) => a == b,
             (Val::Str(a), Val::Str(b)) => a == b,
             (Val::Func(a), Val::Func(b)) => a.same(b),
+            (Val::Object(Kind::Promise(a, x)), Val::Object(Kind::Promise(b, y))) => {
+                Rc::ptr_eq(a, b) && x == y && self.id == other.id
+            }
             (Val::Object(Kind::Promise(..)), _) | (_, Val::Object(Kind::Promise(..))) => false,
             (Val::Object(_), Val::Object(_)) => match (self.state(), other.state()) {
                 (Some(a), Some(b)) => Rc::ptr_eq(a, b),

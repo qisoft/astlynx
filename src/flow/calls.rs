@@ -65,6 +65,8 @@ pub(super) struct Call<'a> {
     pub usage: Use,
     /// The receivers with their functions if there are several.
     pub each: Callees<'a>,
+    /// It goes to the request function of the platform.
+    pub fetch: bool,
 }
 impl<'a> Call<'a> {
     /// Argument at a position. After a spread nothing is known.
@@ -408,6 +410,7 @@ impl<'a> Engine<'a, '_, '_> {
             new: site.new,
             usage,
             each,
+            fetch: false,
         };
         if matches!(inner, Expression::Super(_)) {
             return self.construct_parent(f, call, site.span, cx);
@@ -498,6 +501,12 @@ impl<'a> Engine<'a, '_, '_> {
         if let Some(Val::Func(c)) = call.recv.as_ref().map(|r| &r.val) {
             match call.name.as_str() {
                 "bind" => {
+                    // Each function keeps its own list of arguments.
+                    self.work += 1 + c.bound.len();
+                    if self.work > MAX_WORK {
+                        self.limited = true;
+                        return Ok(call.opaque());
+                    }
                     let mut next = Closure::new(c.def.clone(), c.scope.clone(), c.this.clone());
                     next.this = c.with(call.arg(0).cloned());
                     next.bind = Bind::Fixed;

@@ -164,6 +164,23 @@ const UNFINISHED: &str = "the block may have ended before";
 /// Members of one promise list run at the same time.
 pub(super) const TOGETHER: &str = "same time";
 
+/// Steps of a stored promise come after those that ran without waiting for it.
+/// The first ones of them never run before the code around is suspended.
+pub(super) fn settle_late(steps: &mut Vec<Step>) {
+    let groups: BTreeSet<_> = steps.iter().flat_map(|s| &s.groups).collect();
+    let groups = groups.into_iter().filter(|g| g.1 == control::LATE);
+    for &(group, _) in groups.copied().collect::<Vec<_>>().iter() {
+        // Later callbacks tell their time on their own.
+        let within = |s: &Step, member| s.timing.is_none() && s.groups.contains(&(group, member));
+        let last = steps.iter().rposition(|s| within(s, control::MEANWHILE));
+        let Some(last) = last else { continue };
+        let after = steps.split_off(last + 1);
+        let all = std::mem::take(steps).into_iter();
+        let (late, first): (Vec<_>, Vec<_>) = all.partition(|s| within(s, control::LATE));
+        steps.extend(first.into_iter().chain(late).chain(after));
+    }
+}
+
 /// Why a step can be done although it is listed after another one, or the
 /// other way round.
 pub(super) fn overlap(a: &Step, b: &Step) -> Option<&'static str> {
@@ -374,7 +391,7 @@ pub(crate) fn item(step: &Step) -> Value {
         let mut texts: Vec<&str> = step.guards.iter().map(|g| g.text.as_str()).collect();
         let mut seen = HashSet::new();
         texts.retain(|t| seen.insert(*t));
-        set(&mut out, "condition", json!(texts.join(" && ")));
+        set(&mut out, "condition", json!(walk::all_of(&texts)));
     }
     if let Some(timing) = step.timing {
         set(&mut out, "timing", json!(timing));
@@ -473,6 +490,7 @@ pub(crate) fn protection(steps: &[Step]) -> Value {
         "status":"unknown",
         "idempotency_keys":keys,
         "transactions":boundaries,
-        "writes_outside_transactions":sent.iter().filter(|s| s.transaction.is_none() && s.kind != "event").count(),
+        // Only writes to the database roll back with it.
+        "effects_outside_transactions":sent.iter().filter(|s| s.transaction.is_none() || s.kind != "db.write").count(),
     })
 }

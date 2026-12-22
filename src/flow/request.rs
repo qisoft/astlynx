@@ -30,12 +30,16 @@ impl<'a> Engine<'a, '_, '_> {
             _ => call.args.clone(),
         };
         let mut keys = vec![];
-        match self.platform(call) {
-            // Only its headers leave the process.
+        match call.fetch {
+            // Only its headers leave the process, each as a text.
             true => {
-                let mut options = args.iter().filter_map(sent);
-                if let Some(headers) = options.find_map(|shape| shape.prop("headers")) {
-                    identities(&headers, true, &mut vec![], &mut keys);
+                let options = args.iter().filter_map(|a| Some((a.exact, sent(a)?)));
+                let mut options = options.filter_map(|(e, s)| Some((e, s.prop("headers")?)));
+                if let Some((exact, headers)) = options.next() {
+                    let all = sent(&headers).map(|shape| shape.entries());
+                    let all = all.into_iter().flatten();
+                    let all = all.filter(|(name, _)| builtin::identity(name));
+                    keys.extend(all.map(|(name, v)| (name, v, exact && headers.exact)));
                 }
             }
             false => {
@@ -48,7 +52,10 @@ impl<'a> Engine<'a, '_, '_> {
         let plain = |key: &str| !key.to_ascii_lowercase().contains("idempoten");
         keys.sort_by_key(|(key, ..)| plain(key));
         if kind == "network" {
-            out.insert("method".into(), json!(verb(&call.name, &args)));
+            out.insert(
+                "method".into(),
+                json!(verb(if call.fetch { "fetch" } else { &call.name }, &args)),
+            );
             let url = match args.first().map(|a| &a.val) {
                 Some(Val::Object(Kind::Request(request))) => request.prop("url").map(|u| u.val),
                 known => known.cloned(),
@@ -89,20 +96,13 @@ impl<'a> Engine<'a, '_, '_> {
         out
     }
 
-    /// The call goes to the request function of the platform.
-    fn platform(&self, call: &Call<'a>) -> bool {
-        call.name == "fetch"
-            && call.recv.as_ref().is_none_or(|r| r.home == Home::Global)
-            && matches!(
-                call.text.as_str(),
-                "fetch" | "globalThis.fetch" | "window.fetch" | "self.fetch"
-            )
-    }
-
     /// The options as the platform reads them, which runs their getters. It
     /// ignores properties that it does not know.
     pub(super) fn options(&mut self, call: &Call<'a>, cx: &Cx) -> Result<Call<'a>> {
-        let mut call = call.clone();
+        let mut call = Call {
+            fetch: true,
+            ..call.clone()
+        };
         let Some(given) = call.args.get(1).cloned() else {
             return Ok(call);
         };

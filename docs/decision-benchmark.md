@@ -93,6 +93,9 @@ All of these were made after the development baseline and before any confirmatio
 - A pair counts as silent when an incomplete or missing summary says nothing about an effect. It used to be read as a claim of none.
 - d09 now looks for a stored row of the losing call. An edit that stores first and checks later had passed. h12 checks keys that differ only in type, as its prompt demands, again without showing a candidate. Both have a mutant that proves the check.
 - Results are split at line feeds only, and one that cannot be read counts as a crash of the edited code.
+- d07 now repeats a charge whose first request ended in a timeout. An edit that remembers its key only after a success had passed, although it charges twice. A mutant proves the check.
+- Output of edited code that is no text no longer counts as a broken tool. A source line behind a cut that falls between two lines is not counted.
+- A semantic pair about the input of a write needs a write, in the execution and in the card. Without one it counts as silent.
 
 ## Semantic pairs
 

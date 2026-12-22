@@ -252,14 +252,16 @@ def execute(root, code, tools, trusted=False):
         try:
             ran = subprocess.run(
                 sandbox([shutil.which("node"), str(out)], tmp, trusted), cwd=tmp, capture_output=True,
-                input=nonce, text=True, timeout=40, env={"PATH": "/usr/bin:/bin", "HOME": str(tmp), "NODE_ENV": "test"},
+                input=nonce.encode(), timeout=40, env={"PATH": "/usr/bin:/bin", "HOME": str(tmp), "NODE_ENV": "test"},
             )
         except subprocess.TimeoutExpired:
             return {"crash": "timeout"}
+    # The program can print anything, also bytes that are no text.
+    stdout, stderr = (data.decode(errors="replace") for data in (ran.stdout, ran.stderr))
     # An error text can hold other line separators than this one.
-    found = [line.partition(nonce)[2] for line in ran.stdout.split("\n") if line.startswith(f"RESULT {nonce} ")]
+    found = [line.partition(nonce)[2] for line in stdout.split("\n") if line.startswith(f"RESULT {nonce} ")]
     if len(found) != 1:
-        return {"crash": ran.stderr[-600:] or "the program ended before its checks"}
+        return {"crash": stderr[-600:] or "the program ended before its checks"}
     try:
         result = json.loads(found[0])
     except json.JSONDecodeError as error:

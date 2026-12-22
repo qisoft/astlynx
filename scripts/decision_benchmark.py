@@ -264,7 +264,8 @@ class Tools:
         data = result.encode()
         if len(data) > OUTPUT_BYTES:
             result = data[:OUTPUT_BYTES].decode(errors="ignore")
-            kept = result.count("\n") + 1
+            # Nothing of the next line has arrived if the cut follows a line feed.
+            kept = result.count("\n") + (not result.endswith("\n"))
             result += "\n... output cut"
         self.outbox += [line for row, *line in self.pending if kept is None or row < kept]
         return result
