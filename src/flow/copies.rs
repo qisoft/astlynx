@@ -103,6 +103,7 @@ impl<'a> Engine<'a, '_, '_> {
         let shape = match &value.val {
             Val::Object(Kind::Literal(shape) | Kind::Array(shape)) => shape.clone(),
             Val::Object(Kind::Map(shape) | Kind::Set(shape)) if !text => shape.clone(),
+            Val::Object(Kind::Instance(_, _, Some(fields))) => fields.clone(),
             _ => return Ok(fresh),
         };
         if around.contains(&Rc::as_ptr(&shape)) {
@@ -117,7 +118,8 @@ impl<'a> Engine<'a, '_, '_> {
             true => &cx.repeated(false),
             false => cx,
         };
-        for name in shape.names() {
+        // Private fields are no properties.
+        for name in shape.names().into_iter().filter(|n| !n.starts_with('#')) {
             let getters = shape.getters(&name);
             let known = value.exact && !shape.is_loose(&name) && getters.len() == 1;
             for c in &getters {
@@ -210,19 +212,20 @@ impl<'a> Engine<'a, '_, '_> {
             return Ok(());
         }
         if let Some(parts) = target.either() {
-            for part in parts.iter() {
-                let inner = cx.guarded("this object is the target");
-                self.receive(call, part, name, value.clone(), &inner)?;
-            }
+            self.each_part((target, &parts), "the target", cx, |e, part, cx| {
+                e.receive(call, part, name, value.clone(), cx)?;
+                Ok(Arg::new(Val::Undefined))
+            })?;
             return Ok(());
         }
         let link = call.link.clone();
-        let class = match &target.val {
-            Val::Object(Kind::Instance(class, ..)) => Some(class.clone()),
+        let member = match &target.val {
+            Val::Object(Kind::Instance(class, ..)) => self.class_member(class, name, true),
+            Val::Class(class) => self.static_member(class, name, true),
             _ => None,
         };
-        if let Some(class) = class {
-            if let Some(Member::Method(def, _)) = self.class_member(&class, name, true) {
+        if let Some(Member::Method(def, kind)) = member {
+            if self.sets(target, name, kind) {
                 let this = Some(target.clone());
                 self.enter_call(&def, None, this, &[value], link, cx, Use::Discarded)?;
                 return Ok(());
@@ -271,6 +274,13 @@ impl<'a> Engine<'a, '_, '_> {
         source: &Arg<'a>,
         cx: &Cx,
     ) -> Result<()> {
+        if let Some(parts) = target.either() {
+            self.each_part((target, &parts), "the target", cx, |e, part, cx| {
+                e.receive_any(call, part, source, cx)?;
+                Ok(Arg::new(Val::Undefined))
+            })?;
+            return Ok(());
+        }
         if let Val::Object(Kind::Literal(shape)) = &target.val {
             let inner = cx.guarded("the source has this property");
             for c in shape.any_setter() {
@@ -279,6 +289,20 @@ impl<'a> Engine<'a, '_, '_> {
                     e.accessor(&c, target, &[Arg::unknown()], link, &inner)
                 })?;
             }
+        }
+        let (class, statics) = match &target.val {
+            Val::Object(Kind::Instance(class, ..)) => (Some(class.clone()), false),
+            Val::Class(class) => (Some(class.clone()), true),
+            _ => (None, false),
+        };
+        for def in class.map_or_else(Vec::new, |class| self.class_setters(class, statics)) {
+            let inner = cx.guarded("the source has this property");
+            self.aside(&source.sources(), |e| {
+                let this = Some(target.clone());
+                let link = call.link.clone();
+                let given = [Arg::unknown()];
+                e.enter_call(&def, None, this, &given, link, &inner, Use::Discarded)
+            })?;
         }
         if let Some(state) = target.state() {
             self.epoch += 1;

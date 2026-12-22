@@ -5,7 +5,12 @@ impl<'a> Engine<'a, '_, '_> {
     /// Method, address, identity and changing inputs of an outgoing effect.
     pub(super) fn request(&self, call: &Call<'a>, kind: &str) -> Map<String, Value> {
         let mut out = Map::new();
-        let all: BTreeSet<_> = call.args.iter().flat_map(Arg::sources).collect();
+        // The platform ignores everything behind the options.
+        let given = match call.fetch {
+            true => &call.args[..call.args.len().min(2)],
+            false => &call.args[..],
+        };
+        let all: BTreeSet<_> = given.iter().flat_map(Arg::sources).collect();
         let (unsure, fresh): (Vec<_>, Vec<_>) = all.into_iter().partition(|s| s.starts_with(MAYBE));
         for (key, list) in [("varies_with", fresh), ("may_vary_with", unsure)] {
             if !list.is_empty() {
@@ -27,7 +32,7 @@ impl<'a> Engine<'a, '_, '_> {
                     ..first.clone()
                 }]
             }
-            _ => call.args.clone(),
+            _ => given.to_vec(),
         };
         let mut keys = vec![];
         match call.fetch {

@@ -96,6 +96,8 @@ All of these were made after the development baseline and before any confirmatio
 - d07 now repeats a charge whose first request ended in a timeout. An edit that remembers its key only after a success had passed, although it charges twice. A mutant proves the check.
 - Output of edited code that is no text no longer counts as a broken tool. A source line behind a cut that falls between two lines is not counted.
 - A semantic pair about the input of a write needs a write, in the execution and in the card. Without one it counts as silent.
+- An attempt only counts if every request was answered by the configured model. The driver runs it again otherwise, and the report rejects a journal that holds one. All earlier journals meet this.
+- d07 now charges two fractional amounts of one order. A key made of the rounded amount had passed. A mutant proves the check.
 
 ## Semantic pairs
 

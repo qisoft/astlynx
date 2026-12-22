@@ -279,16 +279,12 @@ impl<'a> Engine<'a, '_, '_> {
                 self.owner.push(def.name.clone());
                 let gates = std::mem::take(&mut self.gates);
                 let pending = std::mem::take(&mut self.pending);
-                let result = self
-                    .parameters(&frame, def, Some(args), &[], &Cx::default())
-                    .and_then(|()| self.body(&frame, &def.call, body, &Cx::default()));
-                let diverges = self.path.fails().then(|| {
-                    let end = self.path.clone();
-                    match self.stuck(&end, 0, 0) {
-                        true => Fate::Never,
-                        false => Fate::Rejects,
-                    }
-                });
+                let result = self.parameters(&frame, def, Some(args), &[], &Cx::default());
+                let begun = self.steps.len();
+                let refuses = (!self.risks.is_empty(), self.ends());
+                let result =
+                    result.and_then(|()| self.body(&frame, &def.call, body, &Cx::default()));
+                let diverges = self.ends();
                 self.meanwhile(|_| true);
                 let pending = std::mem::replace(&mut self.pending, pending);
                 self.gates = gates;
@@ -323,7 +319,9 @@ impl<'a> Engine<'a, '_, '_> {
                     ids: first..self.activations + 1,
                     keep: (frame, args.to_vec()),
                     visited: self.visited[before..].to_vec(),
-                    risks,
+                    risk: risks.first().copied(),
+                    begun,
+                    refuses,
                     pending: pending.into_iter().map(|p| (p.promises, p.group)).collect(),
                     quiet: Cell::new(self.silent > 0),
                 });
@@ -334,9 +332,10 @@ impl<'a> Engine<'a, '_, '_> {
             }
         };
         self.overlaps = around;
-        let is_async = def.call.is_async();
         let sure = self.sure(cx);
-        let later = def.call.generator();
+        let generator = def.call.generator();
+        // Its parameters fail in the call itself.
+        let is_async = def.call.is_async() && !generator;
         let mut suspended = false;
         // Only an await in the surrounding code sees a rejection.
         let awaited = matches!(usage, Use::Awaited | Use::Joined);
@@ -360,11 +359,11 @@ impl<'a> Engine<'a, '_, '_> {
             _ => value.id.clone(),
         };
         let first = self.steps.len();
-        let risk = outcome.risks.first().copied();
+        let risk = outcome.risk;
         // What follows its first suspension runs in turn with the code after
         // the call until somebody waits for the promise.
         let given_promise = matches!(outcome.value.val, Val::Object(Kind::Promise(..)));
-        let stored = usage == Use::Value && !later && (is_async || given_promise);
+        let stored = usage == Use::Value && !generator && (is_async || given_promise);
         let mut late = vec![];
         for (i, step) in outcome.steps.iter().enumerate() {
             if self.steps.len() >= MAX_STEPS {
@@ -372,6 +371,14 @@ impl<'a> Engine<'a, '_, '_> {
                 break;
             }
             let mut step = step.clone();
+            let later = generator && i >= outcome.begun;
+            // Whether it is over when the call is. A promise that the call
+            // returns counts as a part of it.
+            let within = (step.timing.is_none() || step.returned)
+                && !later
+                && !outcome.pending.iter().any(|(ids, group)| {
+                    !ids.contains(&promised) && step.groups.contains(&(*group, control::LATE))
+                });
             step.chain.insert(0, link.clone());
             let mut guards = cx.guards.clone();
             step.once &= cx.once && !self.path.vague && !later;
@@ -414,7 +421,7 @@ impl<'a> Engine<'a, '_, '_> {
                 let caught = cx.caught && seen || rejects && usage == Use::Settled;
                 // An earlier handler does not help whoever waits again.
                 step.caught = now && caught || step.caught && !(now && carried && awaited);
-                if now && rejects {
+                if now && rejects || carried {
                     step.promises.remove(&promised);
                     step.promises
                         .extend(Some(promise.clone()).filter(|p| !p.is_empty()));
@@ -438,42 +445,50 @@ impl<'a> Engine<'a, '_, '_> {
                 late.push(self.steps.len());
             }
             step.late |= is_async && suspended;
-            suspended |= step.kind == "await" && step.chain.len() == 2;
+            if step.kind == "await" && step.chain.len() == 2 && !later {
+                if awaited && !suspended {
+                    self.give_way(self.steps.len() + 1);
+                }
+                suspended = true;
+            }
             failing |= step.timing.is_none() && summary::can_fail(&step.kind);
-            if !is_async || usage != Use::Discarded {
+            if within && (!is_async || usage != Use::Discarded) {
                 step.transaction = step.transaction.or_else(|| cx.transaction.clone());
             }
             self.steps.push(step);
         }
-        if !(swallowed || later) {
-            let risks = outcome.risks.iter().map(|r| first + r);
-            self.risks.extend(risks);
+        if !swallowed && (!generator || outcome.refuses.0) {
+            self.risks.extend(risk.map(|r| first + r));
         }
         if !late.is_empty() {
             let group = self.activation();
             for i in late {
                 self.steps[i].groups.push((group, control::LATE));
             }
-            self.wait_for(vec![promise.clone()], group);
+            self.wait_for(vec![promise.clone()], group, false);
         }
         for (ids, group) in &outcome.pending {
             // An await of the call waits for the promise that it returns.
             let own = ids.contains(&promised);
             if !(own && (awaited || usage == Use::Settled)) {
                 let named = |id: &String| if *id == promised { &promise } else { id }.clone();
-                self.wait_for(ids.iter().map(named).collect(), group + shift);
+                let ids = ids.iter().map(named).collect();
+                self.wait_for(ids, group + shift, awaited && suspended);
             }
         }
         for input in &outcome.inputs {
             self.influence(input);
         }
-        let fails = outcome.diverges.filter(|_| !later);
+        let fails = match generator {
+            true => outcome.refuses.1,
+            false => outcome.diverges,
+        };
         match fails.filter(|_| !is_async) {
             Some(Fate::Never) => self.path.dead = true,
             Some(_) => self.path.leave(Exit::Throw),
             None => {}
         }
-        if later {
+        if generator {
             // The call only gives an iterator. Its return value ends the last
             // round.
             let mut value = Arg::object(Kind::Unknown, String::new(), Home::Local);

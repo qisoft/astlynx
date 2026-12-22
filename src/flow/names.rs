@@ -188,7 +188,7 @@ impl<'a> Engine<'a, '_, '_> {
         }
         if let Some(parts) = object.either() {
             let text = compact(f.unit.slice(span), 60);
-            return self.each_part(&parts, &text, cx, |e, part, cx| {
+            return self.each_part((object, &parts), &text, cx, |e, part, cx| {
                 e.get(f, part, name, span, cx)
             });
         }
@@ -199,9 +199,7 @@ impl<'a> Engine<'a, '_, '_> {
                 if let Some(Member::Method(def, MethodDefinitionKind::Get)) =
                     self.class_member(class, name, false)
                 {
-                    let link = self.link(&f.unit, span);
-                    let this = Some(object.clone());
-                    return self.enter_call(&def, None, this, &[], link, cx, Use::Value);
+                    return self.property(f, object, def, None, span, cx);
                 }
             }
             Val::Object(Kind::Literal(shape)) => {
@@ -396,7 +394,9 @@ impl<'a> Engine<'a, '_, '_> {
                     self.assign_default(f, item, part, kind, cx)?;
                 }
                 if let Some(rest) = &t.rest {
-                    self.assign(f, &rest.target, value.part("[]"), kind, cx)?;
+                    let at = format!("{}::rest", self.link(&f.unit, rest.span).at());
+                    let tail = self.tail(&value, t.elements.len(), at);
+                    self.assign(f, &rest.target, tail, kind, cx)?;
                 }
             }
             AssignmentTarget::ObjectAssignmentTarget(t) => {
@@ -517,7 +517,7 @@ impl<'a> Engine<'a, '_, '_> {
         }
         if let Some(parts) = object.either() {
             let text = compact(f.unit.slice(m.span()), 60);
-            self.each_part(&parts, &text, cx, |e, part, cx| {
+            self.each_part((&object, &parts), &text, cx, |e, part, cx| {
                 let place = Place::Member(m, part.clone(), name.clone());
                 e.store(f, place, value.clone(), kind, span, cx)?;
                 Ok(Arg::new(Val::Undefined))
@@ -574,17 +574,19 @@ impl<'a> Engine<'a, '_, '_> {
             }
         }
         if let (Val::Class(class), Some(name)) = (&object.val, &name) {
-            if let Some(Member::Method(def, _)) = self.static_member(class, name, true) {
-                let link = self.link(&f.unit, span);
-                self.enter_call(&def, None, Some(object), &[value], link, cx, Use::Discarded)?;
-                return Ok(());
+            if let Some(Member::Method(def, kind)) = self.static_member(class, name, true) {
+                if self.sets(&object, name, kind) {
+                    self.property(f, &object, def, Some(value), span, cx)?;
+                    return Ok(());
+                }
             }
         }
         if let (Val::Object(Kind::Instance(class, ..)), Some(name)) = (&object.val, &name) {
-            if let Some(Member::Method(def, _)) = self.class_member(class, name, true) {
-                let link = self.link(&f.unit, span);
-                self.enter_call(&def, None, Some(object), &[value], link, cx, Use::Discarded)?;
-                return Ok(());
+            if let Some(Member::Method(def, kind)) = self.class_member(class, name, true) {
+                if self.sets(&object, name, kind) {
+                    self.property(f, &object, def, Some(value), span, cx)?;
+                    return Ok(());
+                }
             }
         }
         if let Some(name) = &name {
@@ -597,6 +599,21 @@ impl<'a> Engine<'a, '_, '_> {
         }
         self.mutation(f, cx, kind, span, m.span(), &object, name);
         Ok(())
+    }
+
+    /// A write runs the setter. An accessor without one lets it throw.
+    pub(super) fn sets(
+        &mut self,
+        object: &Arg<'a>,
+        name: &str,
+        kind: MethodDefinitionKind,
+    ) -> bool {
+        let id = members::bare(&object.id);
+        let replaced = self.replaced.contains_key(&(id, name.to_owned()));
+        if kind == MethodDefinitionKind::Get && !replaced {
+            self.risk();
+        }
+        kind == MethodDefinitionKind::Set
     }
 
     fn write_name(

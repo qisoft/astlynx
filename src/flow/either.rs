@@ -7,10 +7,10 @@ pub(super) type Callees<'a> = Vec<(Arg<'a>, Arg<'a>)>;
 
 impl<'a> Engine<'a, '_, '_> {
     /// Run something for every object that the value may be. Exactly one of
-    /// them is the value.
+    /// them is the value, and what selects it decides about the result as well.
     pub(super) fn each_part(
         &mut self,
-        parts: &[Arg<'a>],
+        (whole, parts): (&Arg<'a>, &[Arg<'a>]),
         text: &str,
         cx: &Cx,
         mut run: impl FnMut(&mut Self, &Arg<'a>, &Cx) -> Result<Arg<'a>>,
@@ -24,6 +24,8 @@ impl<'a> Engine<'a, '_, '_> {
         let (step, risk) = (self.steps.len(), self.risks.len());
         let mut out: Option<Arg> = None;
         let mut ends = vec![];
+        let fresh = whole.choosing();
+        let mut same = true;
         for (branch, part) in parts.iter().enumerate() {
             let guard = Guard {
                 text: format!("{text} is {}", name(part, branch)),
@@ -35,18 +37,25 @@ impl<'a> Engine<'a, '_, '_> {
                 self.limited = true;
             }
             let mut value = Arg::unknown();
-            let end = self.arm(&before, &BTreeSet::new(), |e| {
+            let end = self.arm(&before, &fresh, |e| {
                 value = run(e, part, &cx.under(guard))?;
                 Ok(())
             })?;
             ends.push(end);
             out = Some(match out {
-                Some(old) => old.join(value),
+                Some(old) => {
+                    same &= old.identical(&value);
+                    old.join(value)
+                }
                 None => value,
             });
         }
         self.end_all(&ends, step, risk);
-        Ok(out.unwrap_or_else(Arg::unknown))
+        let mut out = out.unwrap_or_else(Arg::unknown);
+        if !same {
+            out.fresh.extend(fresh);
+        }
+        Ok(out)
     }
 
     /// Instances of one class count once unless the walk knows a difference.
@@ -94,14 +103,14 @@ impl<'a> Engine<'a, '_, '_> {
     pub(super) fn callees(
         &mut self,
         f: &Rc<Frame<'a>>,
-        parts: &[Arg<'a>],
+        given: (&Arg<'a>, &[Arg<'a>]),
         name: &str,
         span: Span,
         cx: &Cx,
     ) -> Result<(Arg<'a>, Callees<'a>)> {
         let text = compact(f.unit.slice(span), 60);
         let mut each = vec![];
-        let value = self.each_part(parts, &text, cx, |e, part, cx| {
+        let value = self.each_part(given, &text, cx, |e, part, cx| {
             let value = e.get(f, part, name, span, cx)?;
             each.push((part.clone(), value.clone()));
             Ok(value)
@@ -113,12 +122,12 @@ impl<'a> Engine<'a, '_, '_> {
     pub(super) fn dispatch_each(
         &mut self,
         call: &Call<'a>,
-        parts: &[Arg<'a>],
+        given: (&Arg<'a>, &[Arg<'a>]),
         cx: &Cx,
         named: bool,
     ) -> Result<Arg<'a>> {
         let object = call.text.rsplit_once('.').map_or("the object", |x| x.0);
-        self.each_part(parts, object, cx, |e, part, cx| {
+        self.each_part(given, object, cx, |e, part, cx| {
             let call = Call {
                 recv: Some(part.clone()),
                 ..call.clone()

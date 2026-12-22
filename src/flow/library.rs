@@ -28,34 +28,34 @@ impl<'a> Engine<'a, '_, '_> {
         let reduces = matches!(call.name.as_str(), "reduce" | "reduceRight");
         if reduces && call.args.len() == 1 && !matches!(call.args[0].val, Val::Rest) {
             // Without a start value an empty list is an error.
-            if self.vacant(&recv) {
+            if self.visited(&recv, &call.name).1 == 0 {
                 let link = call.link.clone();
                 let reason = "reduce of an empty list without a start value";
                 self.emit(cx, "error", "inferred", reason, link);
                 self.path.leave(Exit::Throw);
                 return Ok(Arg::unknown());
             }
-            if self.every_item(&recv).is_none() {
+            if self.visited(&recv, &call.name).0 == 0 {
                 self.risk();
             }
         }
         let mut returned = None;
-        // The callback of an empty list never runs.
-        let callback = builtin::callback(&call.name).filter(|_| !self.vacant(&recv));
+        // Sorting one item, or folding it without a start value, compares
+        // nothing.
+        let least = match call.name.as_str() {
+            "sort" | "toSorted" => 2,
+            _ if reduces && call.args.len() == 1 => 2,
+            _ => 1,
+        };
+        let (fewest, most) = self.visited(&recv, &call.name);
+        let callback = builtin::callback(&call.name).filter(|_| most >= least);
         if let Some((at, required)) = callback {
             let args = match reduces {
                 true => vec![Arg::unknown(), item.clone()],
                 false => vec![item.clone(), Arg::unknown(), recv.clone()],
             };
             let this = call.arg(at + 1).filter(|_| !reduces);
-            // Sorting one item, or folding it without a start value, compares
-            // nothing.
-            let least = match call.name.as_str() {
-                "sort" | "toSorted" => 2,
-                _ if reduces && call.args.len() == 1 => 2,
-                _ => 1,
-            };
-            let runs = self.every_item(&recv).is_some_and(|all| all.len() >= least);
+            let runs = fewest >= least;
             let each = (call.arg(at), this);
             returned = self.each_item(call, each, &args, required, runs, cx)?;
             if self.path.dead {
@@ -229,7 +229,7 @@ impl<'a> Engine<'a, '_, '_> {
         };
         match &a.val {
             Val::Any(all) => {
-                self.alternatives(&inner, &all.clone(), cx, false)?;
+                self.alternatives(&inner, (all, &a.sources()), cx, false)?;
             }
             _ if a.home == Home::Global => {
                 if self.global(&inner, &a.id, cx)?.is_none() {
@@ -413,7 +413,8 @@ impl<'a> Engine<'a, '_, '_> {
                             out = a.clone();
                         }
                     }
-                    "String" | "Number" | "Boolean" => {
+                    // With new they are objects.
+                    "String" | "Number" | "Boolean" if !call.new => {
                         if let Some(a) = call.arg(0) {
                             out.val = match (&a.val, path) {
                                 (Val::Str(s), "String") => Val::Str(s.clone()),
@@ -440,7 +441,7 @@ impl<'a> Engine<'a, '_, '_> {
                             caught: cx.caught && awaited,
                             ..cx.clone()
                         };
-                        self.effect(call, &inner, "error", "proven", "rejected promise");
+                        self.effect(call, &inner, "error", "proven", promise::REJECTED);
                         out = promise_of(Arg::unknown(), Fate::Rejects);
                         if let (false, Some(step)) = (awaited, self.steps[first..].last_mut()) {
                             out.id = call.promise();

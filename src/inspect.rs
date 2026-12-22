@@ -337,7 +337,9 @@ impl graph::Graph<'_> {
                         return Ok(true);
                     };
                     // A named function expression is a declaration already.
-                    let listed = |d: &Value| d["line"] == line && d["column"] == column;
+                    let at = &row["path"];
+                    let listed =
+                        |d: &Value| d["path"] == *at && d["line"] == line && d["column"] == column;
                     if known.iter().any(listed) {
                         return Ok(true);
                     }
@@ -525,12 +527,13 @@ impl graph::Graph<'_> {
                     json!("Field access is lexical. Use intent state for read/write candidates.");
                 continue;
             }
-            if dependencies || key == "callees" {
-                // The index has no calls of a function that is only assigned.
+            if key != "references" {
+                // The index has no calls of or from a function that is only
+                // assigned.
                 let known = self.rows("definitions", name, Some((path, "")), 500)?;
                 if !known.iter().any(|r| loc(r) == loc(d)) {
                     v["incomplete"] = json!(true);
-                    v["warning"] = json!("The index does not list the calls of an assigned function. Use intent effects or paths.");
+                    v["warning"] = json!("The index does not know the calls of an assigned function. Use intent effects or paths for what it calls, and references for its callers.");
                     continue;
                 }
             }

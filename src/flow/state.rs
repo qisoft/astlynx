@@ -521,7 +521,8 @@ impl<'a> Engine<'a, '_, '_> {
                     }
                 }
                 Some(Kind::Interface(u, ty)) => {
-                    let (found, more) = self.implementers(&u, &ty, name)?;
+                    let (found, more) =
+                        self.implementers(&u, &ty, name, MethodDefinitionKind::Method)?;
                     let hit = found.iter().any(|d| {
                         d.class.as_ref().is_some_and(|c| {
                             c.unit.path == class.unit.path && c.class.span == class.class.span

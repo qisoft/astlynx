@@ -106,6 +106,9 @@ impl<'a> Engine<'a, '_, '_> {
                     Some(e) => self.used(f, e, cx, Use::Returned)?,
                     None => Arg::new(Val::Undefined),
                 };
+                if matches!(value.val, Val::Object(Kind::Promise(..))) {
+                    self.surfaces(&value.id);
+                }
                 if !self.path.dead {
                     let control = self.path.control();
                     f.returns.borrow_mut().push((value, control));
@@ -292,7 +295,9 @@ impl<'a> Engine<'a, '_, '_> {
                     self.bind(f, item, Some(part), cx)?;
                 }
                 if let Some(rest) = &p.rest {
-                    self.bind(f, &rest.argument, Some(value.part("[]")), cx)?;
+                    let at = format!("{}::rest", self.link(&f.unit, rest.span).at());
+                    let tail = self.tail(&value, p.elements.len(), at);
+                    self.bind(f, &rest.argument, Some(tail), cx)?;
                 }
             }
         }

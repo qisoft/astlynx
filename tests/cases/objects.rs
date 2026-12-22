@@ -400,6 +400,186 @@ const CASES: &[Case] = &[
         None,
         "export function run(){ let rest; ({ ...rest } = null); db.insert(1) }",
     ),
+    case(
+        "a function assigned to an instance is gone after a delete",
+        "db.write",
+        ONE,
+        "class C { save(){ db.insert(1) } }\nexport function run(){ const c: any = new C(); c.save = () => {}; delete c.save; c.save() }",
+    ),
+    case(
+        "a delete that may not happen keeps both",
+        "db.write",
+        MAYBE,
+        "class C { save(){ db.insert(1) } }\nexport function run(flag){ const c: any = new C(); c.save = () => {}; if (flag) delete c.save; c.save() }",
+    ),
+    case(
+        "a deleted field may be absent",
+        "db.write",
+        MAYBE,
+        "class C { on = true }\nexport function run(){ const c: any = new C(); delete c.on; if (c.on) db.insert(1) }",
+    ),
+    case(
+        "a setter alone hides the getter of the base",
+        "db.write",
+        None,
+        "class A { get x(){ return db.insert(1) } }\nclass B extends A { set x(v){} }\nexport function run(){ return new B().x }",
+    ),
+    case(
+        "a getter alone hides the setter of the base",
+        "db.write",
+        None,
+        "class A { set x(v){ db.insert(v) } }\nclass B extends A { get x(){ return 1 } }\nexport function run(){ (new B() as any).x = 1 }",
+    ),
+    case(
+        "a static accessor hides the one of the base too",
+        "db.write",
+        None,
+        "class A { static get x(){ return db.insert(1) } }\nclass B extends A { static set x(v){} }\nexport function run(){ return B.x }",
+    ),
+    case(
+        "both accessors of one class",
+        "db.write",
+        ONE,
+        "class A { set x(v){} get x(){ return db.insert(1) } }\nexport function run(){ return new A().x }",
+    ),
+    case(
+        "one of two targets of a copy throws",
+        "event",
+        ONE,
+        "class A { set x(v){ throw new Error() } }\nclass B { set x(v){ db.insert(v) } }\nexport function run(flag){ Object.assign(flag ? new A() : new B(), { x: 1 }); bus.emit(1) }",
+    ),
+    case(
+        "and the other one still runs its setter",
+        "db.write",
+        MAYBE,
+        "class A { set x(v){ throw new Error() } }\nclass B { set x(v){ db.insert(v) } }\nexport function run(flag){ Object.assign(flag ? new A() : new B(), { x: 1 }); bus.emit(1) }",
+    ),
+    case(
+        "a copy runs static setters",
+        "db.write",
+        ONE,
+        "class C { static set x(v){ db.insert(v) } }\nexport function run(){ Object.assign(C, { x: 1 }) }",
+    ),
+    case(
+        "and inherited ones",
+        "db.write",
+        ONE,
+        "class A { static set x(v){ db.insert(v) } }\nclass C extends A {}\nexport function run(){ Object.assign(C, { x: 1 }) }",
+    ),
+    case(
+        "an unknown source can run any setter of a class",
+        "db.write",
+        MAYBE,
+        "class C { set x(v){ db.insert(v) } }\nexport function run(from){ Object.assign(new C(), from) }",
+    ),
+    case(
+        "a text includes the fields of an instance",
+        "db.write",
+        ONE,
+        "class C { payload = { get x(){ db.insert(1); return 1 } } }\nexport function run(){ return JSON.stringify(new C()) }",
+    ),
+    case(
+        "but not the private ones",
+        "db.write",
+        None,
+        "class C { #payload = { get x(){ db.insert(1); return 1 } } }\nexport function run(){ return JSON.stringify(new C()) }",
+    ),
+    case(
+        "an awaited loop unpacks the promises of a list",
+        "db.write",
+        Some((1, None)),
+        "export async function run(){ for await (const x of [Promise.resolve(false)]) { if (!x) db.insert(1) } }",
+    ),
+    case(
+        "and a rejected one never reaches the body",
+        "db.write",
+        None,
+        "export async function run(){ for await (const x of [Promise.reject(1)]) db.insert(1) }",
+    ),
+    case(
+        "a list with an item has a first round",
+        "db.write",
+        None,
+        "export function run(){ for (const x of [1]) { return } db.insert(1) }",
+    ),
+    case(
+        "one item is no reason to fold",
+        "db.write",
+        None,
+        "export function run(){ [1].reduce((a, b) => db.insert(1)) }",
+    ),
+    case(
+        "nor to compare",
+        "db.write",
+        None,
+        "export function run(){ [1].sort(() => db.insert(1)) }",
+    ),
+    case(
+        "undefined items are not compared",
+        "db.write",
+        None,
+        "export function run(){ [undefined, 1].sort(() => db.insert(1)) }",
+    ),
+    case(
+        "two items are",
+        "db.write",
+        ANY,
+        "export function run(){ [2, 1].sort(() => db.insert(1)) }",
+    ),
+    case(
+        "a hole has no round",
+        "db.write",
+        ONE,
+        "export function run(){ [,].forEach(() => { throw new Error() }); db.insert(1) }",
+    ),
+    case(
+        "but a loop sees it",
+        "db.write",
+        None,
+        "export function run(){ for (const x of [,]) { if (x === undefined) return } db.insert(1) }",
+    ),
+    case(
+        "default values of a generator run with the call",
+        "db.write",
+        ONE,
+        "function* gen(x = db.insert(1)){ yield x }\nexport function run(){ gen() }",
+    ),
+    case(
+        "and can end it",
+        "db.write",
+        None,
+        "function fail(): any { throw new Error() }\nfunction* gen(x = fail()){ yield x }\nexport function run(){ gen(); db.insert(1) }",
+    ),
+    case(
+        "the body of a generator ends nothing",
+        "db.write",
+        ONE,
+        "function* gen(){ throw new Error() }\nexport function run(){ gen(); db.insert(1) }",
+    ),
+    case(
+        "a boxed value is an object",
+        "db.write",
+        MAYBE,
+        "export function run(){ if (new Boolean(false)) db.insert(1) }",
+    ),
+    case(
+        "the rest of a list is a list",
+        "db.write",
+        ONE,
+        "export function run(){ const [, ...xs]: any[] = [0, () => db.insert(1)]; xs[0]() }",
+    ),
+    case(
+        "also in an assignment",
+        "db.write",
+        ONE,
+        "export function run(){ let xs: any; [, ...xs] = [0, () => db.insert(1)]; xs[0]() }",
+    ),
+    case(
+        "a function that a module can replace",
+        "db.write",
+        MAYBE,
+        "let save = () => db.insert(1)\nexport function set(f){ save = f }\nexport function run(){ save() }",
+    ),
 ];
 
 #[test]
@@ -427,26 +607,6 @@ fn only_headers_identify_a_platform_request() {
     assert!(repeat(both).contains("unknown"));
     let getter = "export function run(){ return fetch('/pay', { get method(){ return 'POST' } }) }";
     assert_eq!(network(getter)["method"], "POST");
-}
-
-#[test]
-fn a_rejection_is_caught_where_it_is_awaited() {
-    let caught = |code: &str| {
-        let (v, _) = steps(code, "retry");
-        let rows = v["sequence"]["items"].as_array().unwrap();
-        let row = rows.iter().find(|r| r["kind"] == "error");
-        row.unwrap_or_else(|| panic!("{v}"))["caught"] == true
-    };
-    let fail = "function fail(){ return Promise.reject(1) }\nasync function late(){ await 0; throw new Error() }\n";
-    let run = |body: &str| caught(&format!("{fail}export async function run(){{ {body} }}"));
-    assert!(!run("try { fail() } catch {}"));
-    assert!(run("try { await fail() } catch {}"));
-    assert!(run("const p = fail(); try { await p } catch {}"));
-    assert!(run("const p = Promise.reject(1); try { await p } catch {}"));
-    assert!(run("const p = late(); try { await p } catch {}"));
-    assert!(!run("const p = late(); try { p } catch {}"));
-    assert!(run("fail().catch(() => 1)"));
-    assert!(!run("const p = fail(); await p"));
 }
 
 #[test]
@@ -522,60 +682,6 @@ fn comparison_includes_who_changes_an_input() {
 }
 
 #[test]
-fn a_stored_promise_goes_on_behind_the_code_around_it() {
-    let save = "async function save(){ await 0; db.insert(1) }\n";
-    let run = |body: &str| {
-        let (v, mut kinds) = steps(
-            &format!("{save}export async function run(list){{ {body} }}"),
-            "retry",
-        );
-        kinds.retain(|k| k != "await");
-        (v["after_failure"].to_string(), kinds)
-    };
-    let (_, kinds) = run("const p = save(); bus.emit(1); await p");
-    assert_eq!(kinds, ["event", "db.write"]);
-    // The request can fail before and after the write.
-    let (left, _) = run("const p = save(); await fetch('/x', { method: 'POST' }); await p");
-    assert!(left.contains("same time"), "{left}");
-    for wait in [
-        "await p",
-        "await Promise.all([p])",
-        "await Promise.allSettled([p])",
-    ] {
-        let (left, kinds) = run(&format!("const p = save(); {wait}; await fetch('/x')"));
-        assert_eq!(kinds, ["db.write", "network"]);
-        assert!(!left.contains("same time"), "{wait}: {left}");
-    }
-    let (left, _) = run("await Promise.all(list.map(() => save())); await fetch('/x')");
-    assert!(!left.contains("same time"), "{left}");
-    let (left, _) =
-        run("const start = () => save(); const p = start(); await fetch('/x'); await p");
-    assert!(left.contains("same time"), "{left}");
-}
-
-#[test]
-fn a_wait_without_end_is_no_failure() {
-    let (_, all) = steps(
-        "async function wait(){ await Promise.race([]) }\nexport async function run(){ db.insert(1); try { await wait() } catch { bus.emit(1) } }",
-        "retry",
-    );
-    assert!(!all.iter().any(|kind| kind == "event"), "{all:?}");
-}
-
-#[test]
-fn a_resolved_promise_is_the_same_promise() {
-    let (v, _) = steps(
-        "export async function run(){ const p = Promise.reject(1); try { await Promise.resolve(p) } catch {} }",
-        "retry",
-    );
-    let error = &v["sequence"]["items"][0];
-    assert_eq!(
-        (&error["kind"], &error["caught"]),
-        (&json!("error"), &json!(true))
-    );
-}
-
-#[test]
 fn only_headers_of_the_platform_request_identify_it() {
     let identity = |code: &str| {
         let (v, _) = steps(code, "retry");
@@ -605,12 +711,19 @@ fn only_headers_of_the_platform_request_identify_it() {
 }
 
 #[test]
-fn a_transaction_covers_only_the_database() {
-    let (v, _) = steps(
-        "export function run(){ return db.transaction(async () => { await db.insert(1); await fetch('/charge', { method: 'POST' }); bus.emit('charged') }) }",
-        "retry",
-    );
-    assert_eq!(v["protection"]["effects_outside_transactions"], 2, "{v}");
+fn an_assigned_function_is_found_beside_a_declaration_at_its_place() {
+    let s = Sandbox::new();
+    s.write("a.ts", "function go(){}\n");
+    s.write("b.ts", "const box: any = {}\n/*   */ go.x; box.go = () => db.insert(1)\nfunction run(){ box.go() }\n");
+    s.write("c.ts", "box.     go = () => db.insert(1)\n");
+    let v = s.query_with(&s.root, "inspect", "go", &[]);
+    assert_eq!(v["candidates"]["observed"], 3, "{v}");
+    for key in ["callers", "impact"] {
+        let q = json!({"op":"inspect","name":"go","file":"b.ts","select":[key]});
+        let v = super::edit::mcp(&s, q, false);
+        assert_eq!(v["incomplete"], true, "{v}");
+        assert!(v.get(key).is_none(), "{v}");
+    }
 }
 
 #[test]
@@ -672,21 +785,66 @@ fn comparison_names_a_file_that_was_not_extracted_completely() {
 }
 
 #[test]
-fn a_promise_that_is_awaited_twice_fails_twice() {
-    let caught = |body: &str| {
-        let code = "async function save(){ await 0; throw new Error() }\nexport async function run(){ const p = save(); ";
-        let (v, _) = steps(&format!("{code}{body} }}"), "retry");
-        let all = v["sequence"]["items"].as_array().unwrap().clone();
-        let error = all.iter().find(|s| s["kind"] == "error").unwrap();
-        error["caught"] == true
+fn a_choice_between_objects_reaches_their_properties() {
+    let repeat = |value: &str, key: &str| {
+        let code = format!("class A {{ k = 'a' }}\nclass B {{ k = 'b' }}\nexport function run(flag){{ const o: any = {value}; return fetch('/pay', {{ method: 'POST', headers: {{ 'Idempotency-Key': {key} }} }}) }}");
+        network(&code)["identity"]["repeat"].to_string()
     };
-    assert!(caught("try { await p } catch {}"));
-    assert!(!caught("try { await p } catch {} await p"));
-    assert!(!caught(
-        "try { await p } catch {} if (globalThis.x) bus.emit(1); await p"
-    ));
-    assert!(!caught(
-        "try { await Promise.race([p, 1]) } catch {} await Promise.all([p])"
-    ));
-    assert!(caught("const q = p.catch(() => 1); await q"));
+    for value in [
+        "Math.random() < .5 ? { k: 'a' } : { k: 'b' }",
+        "Math.random() < .5 ? new A() : new B()",
+        "Math.random() < .5 ? { k: 'a', t: Math.random() } : { k: 'b' }",
+    ] {
+        let said = repeat(value, "o.k");
+        assert!(
+            !said.starts_with("\"a repeated call sends"),
+            "{value}: {said}"
+        );
+    }
+    let items = repeat("Math.random() < .5 ? ['a'] : ['b']", "o[0]");
+    assert!(!items.starts_with("\"a repeated call sends"), "{items}");
+    let equal = repeat("Math.random() < .5 ? { k: 'a' } : { k: 'a' }", "o.k");
+    assert!(equal.starts_with("\"a repeated call sends"), "{equal}");
+    let given = repeat("flag ? { k: 'a' } : { k: 'b' }", "o.k");
+    assert!(given.starts_with("\"a repeated call sends"), "{given}");
+    let other = repeat("flag ? { k: 'a', t: Math.random() } : { k: 'b' }", "o.k");
+    assert!(!other.contains("can send another key"), "{other}");
+    let extra = "export function run(){ return fetch('/pay', { method: 'POST' }, { headers: { 'idempotency-key': 'fixed' } }) }";
+    assert_eq!(network(extra)["identity"], Value::Null);
+}
+
+#[test]
+fn a_method_of_a_literal_has_its_object() {
+    for code in [
+        "export const box = { run(){ this.save() }, save(){ db.insert(1) } }",
+        "export const all = { box: { run(){ this.save() }, save(){ db.insert(1) } } }",
+        "export default { run(){ this.save() }, save(){ db.insert(1) } }",
+        "export function make(){ return { run(){ this.save() }, save(){ db.insert(1) } } }",
+    ] {
+        let (v, kinds) = steps(code, "retry");
+        assert!(kinds.contains(&"db.write".to_owned()), "{code}: {v}");
+    }
+}
+
+#[test]
+fn an_accessor_may_be_overridden() {
+    let base = "class Base { get value(){ return 1 } set value(v){} run(){ return this.value } put(){ this.value = 1 } }\nclass Sub extends Base { get value(){ return db.insert(1) } set value(v){ bus.emit(v) } }\n";
+    let (v, kinds) = steps(base, "retry");
+    assert!(kinds.contains(&"db.write".to_owned()), "{v}");
+    let s = Sandbox::new();
+    s.write("a.ts", base);
+    let v = s.query_with(&s.root, "inspect", "put", &["--intent", "retry"]);
+    assert!(v["effect_kinds"].to_string().contains("event"), "{v}");
+}
+
+#[test]
+fn repeated_risks_do_not_add_up() {
+    let mut code = String::from("function f0(){ JSON.parse('0') }\n");
+    for i in 1..8 {
+        let calls = format!("f{}(); ", i - 1).repeat(30);
+        code.push_str(&format!("function f{i}(){{ {calls} }}\n"));
+    }
+    code.push_str("export function run(){ f7(); db.insert(1) }");
+    let (_, kinds) = steps(&code, "retry");
+    assert_eq!(kinds, ["db.write"]);
 }

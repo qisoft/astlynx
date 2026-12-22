@@ -347,6 +347,9 @@ struct Pending {
     group: usize,
     /// Number of steps when it was stored.
     since: usize,
+    /// Number of steps when the code first gave way to it. Nothing of the
+    /// group runs before.
+    paused: Option<usize>,
 }
 
 struct Outcome<'a> {
@@ -362,7 +365,14 @@ struct Outcome<'a> {
     keep: (Rc<Frame<'a>>, Vec<Arg<'a>>),
     /// Definitions entered on the way.
     visited: Vec<Rc<Def<'a>>>,
-    risks: Vec<usize>,
+    /// The first expression that may throw without a step of its own. Whoever
+    /// calls the function cannot tell the others apart from it.
+    risk: Option<usize>,
+    /// Number of steps that the parameters took. Only the rest of a generator
+    /// waits for the iteration.
+    begun: usize,
+    /// A default value of a parameter may throw, or always does.
+    refuses: (bool, Option<Fate>),
     /// Promises and groups of steps that nobody has waited for.
     pending: Vec<(Vec<String>, usize)>,
     /// Set while no recorded walk has reached them.

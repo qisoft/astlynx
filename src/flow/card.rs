@@ -111,7 +111,10 @@ pub(crate) fn card(
         }
     }
     let code = match &item {
-        Item::Callable(def) => Some(Rc::new(Closure::new(def.clone(), None, None))),
+        Item::Callable(def) => {
+            let this = engine.literal_of(def)?;
+            Some(Rc::new(Closure::new(def.clone(), None, this)))
+        }
         Item::Made(_, _, c) => Some(c.clone()),
         _ => None,
     };

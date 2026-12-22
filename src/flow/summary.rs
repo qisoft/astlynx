@@ -164,15 +164,15 @@ const UNFINISHED: &str = "the block may have ended before";
 /// Members of one promise list run at the same time.
 pub(super) const TOGETHER: &str = "same time";
 
-/// Steps of a stored promise come after those that ran without waiting for it.
-/// The first ones of them never run before the code around is suspended.
+/// The rest of a stored promise never runs before the code around is suspended.
+/// From there on both go on in turn, in an order that nothing here tells.
 pub(super) fn settle_late(steps: &mut Vec<Step>) {
     let groups: BTreeSet<_> = steps.iter().flat_map(|s| &s.groups).collect();
     let groups = groups.into_iter().filter(|g| g.1 == control::LATE);
     for &(group, _) in groups.copied().collect::<Vec<_>>().iter() {
         // Later callbacks tell their time on their own.
         let within = |s: &Step, member| s.timing.is_none() && s.groups.contains(&(group, member));
-        let last = steps.iter().rposition(|s| within(s, control::MEANWHILE));
+        let last = steps.iter().rposition(|s| within(s, control::AHEAD));
         let Some(last) = last else { continue };
         let after = steps.split_off(last + 1);
         let all = std::mem::take(steps).into_iter();
@@ -181,8 +181,8 @@ pub(super) fn settle_late(steps: &mut Vec<Step>) {
     }
 }
 
-/// Why a step can be done although it is listed after another one, or the
-/// other way round.
+/// Why the first step can be done although it is listed after the second one,
+/// or not be done although it is listed before.
 pub(super) fn overlap(a: &Step, b: &Step) -> Option<&'static str> {
     let mut found = None;
     for (group, member) in &a.groups {
@@ -191,6 +191,9 @@ pub(super) fn overlap(a: &Step, b: &Step) -> Option<&'static str> {
         };
         if *member == control::TRIED && member != other {
             found = Some(UNFINISHED);
+            continue;
+        }
+        if *member == control::AHEAD && matches!(*other, control::LATE | control::UNSEEN) {
             continue;
         }
         if member != other {

@@ -145,6 +145,16 @@ def identity(project):
     return total.hexdigest()
 
 
+def another_model(row):
+    """The first model that answered a request in place of the configured one.
+    A release date behind the name is no other model."""
+    known = re.compile(re.escape(row["model"]) + r"(-\d{8})?")
+    for request in row["requests"]:
+        if not known.fullmatch(str(request.get("model"))):
+            return str(request.get("model"))
+    return None
+
+
 def instrument(selected):
     """Everything of this repository that a result depends on: tasks, projects and driver."""
     here = Path(__file__).resolve().parent

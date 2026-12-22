@@ -325,7 +325,10 @@ impl<'a> Engine<'a, '_, '_> {
                 // A record annotation hides nothing, but other keys may appear.
                 if unit.mutated(id) {
                     value.exact = false;
-                    if !matches!(value.val, Val::Object(_)) {
+                    if matches!(value.val, Val::Func(_) | Val::Any(_)) {
+                        // The first one runs until another takes its place.
+                        value = value.join(Arg::stored(label.clone(), home));
+                    } else if !matches!(value.val, Val::Object(_)) {
                         value.val = Val::Unknown;
                     }
                 }
@@ -369,6 +372,44 @@ impl<'a> Engine<'a, '_, '_> {
         }
         self.globals.insert(key, value.clone());
         Ok(value)
+    }
+
+    /// The object that a method of a literal belongs to, for a walk that starts
+    /// with the method.
+    pub(super) fn literal_of(&mut self, def: &Def<'a>) -> Result<Option<Arg<'a>>> {
+        let unit = def.unit.clone();
+        let nodes = unit.sem.nodes();
+        let mut all = nodes.iter();
+        let method = all.find(
+            |n| matches!(n.kind(), AstKind::ObjectProperty(p) if p.key.span().start == def.at),
+        );
+        let Some(method) = method.filter(|_| def.class.is_none() && !def.call.arrow()) else {
+            return Ok(None);
+        };
+        let around = nodes.parent_id(method.id());
+        let span = nodes.kind(around).span();
+        let (_, holder) = unwrap_parent(&unit, around);
+        let value = match holder {
+            AstKind::VariableDeclarator(v) => {
+                let id = v.id.get_binding_identifier();
+                let id = id.and_then(|id| id.symbol_id.get());
+                if let Some(id) = id.filter(|id| unit.is_module(*id)) {
+                    return self.symbol(&unit, id).map(Some);
+                }
+                v.init.as_ref()
+            }
+            AstKind::ObjectProperty(p) => Some(&p.value),
+            AstKind::AssignmentExpression(a) => Some(&a.right),
+            AstKind::ReturnStatement(r) => r.argument.as_ref(),
+            AstKind::ExportDefaultDeclaration(d) => d.declaration.as_expression(),
+            _ => None,
+        };
+        let value = value.filter(|v| v.get_inner_expression().span() == span);
+        let Some(value) = value else { return Ok(None) };
+        let mut this = self.initializer(&unit, value, false, None)?;
+        (this.id, this.home) = ("this".into(), Home::Receiver);
+        self.settle_parts(&this, 0);
+        Ok(Some(this))
     }
 
     pub(super) fn initializer(

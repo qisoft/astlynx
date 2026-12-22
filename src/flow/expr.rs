@@ -325,6 +325,14 @@ impl<'a> Engine<'a, '_, '_> {
                             Val::Object(Kind::Literal(shape)) => Some(shape),
                             _ => object.items(),
                         };
+                        if let Some(parts) = object.either() {
+                            let inner = cx.guarded("this object is the target");
+                            for part in parts.iter() {
+                                self.unset_field(part, name.as_deref(), &inner);
+                            }
+                        } else {
+                            self.unset_field(&object, name.as_deref(), cx);
+                        }
                         if let Some(shape) = shape {
                             self.epoch += 1;
                             match name.filter(|_| object.items().is_none()) {
@@ -451,11 +459,12 @@ impl<'a> Engine<'a, '_, '_> {
             Expression::AwaitExpression(a) => {
                 let value = self.used(f, &a.argument, cx, Use::Awaited)?;
                 if matches!(value.val, Val::Object(Kind::Promise(..))) {
-                    self.handled(&value.id, cx.caught);
                     self.waited(&value.id);
+                    self.handled(&value.id, cx.caught);
                 }
                 let link = self.link(&f.unit, a.span);
                 self.emit(cx, "await", "proven", "suspends", link);
+                self.give_way(self.steps.len());
                 self.suspend();
                 match value.fate() {
                     Fate::Rejects => self.path.leave(Exit::Throw),
@@ -530,6 +539,7 @@ impl<'a> Engine<'a, '_, '_> {
                 }
                 ArrayExpressionElement::Elision(_) => {
                     self.hold(&items, &Arg::new(Val::Undefined));
+                    items.hole();
                     continue;
                 }
                 _ => {

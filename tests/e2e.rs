@@ -35,6 +35,8 @@ mod outcomes;
 mod route;
 #[path = "cases/semantics.rs"]
 mod semantics;
+#[path = "cases/settling.rs"]
+mod settling;
 
 struct Sandbox {
     dir: TempDir,

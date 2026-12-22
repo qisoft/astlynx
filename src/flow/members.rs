@@ -48,6 +48,39 @@ impl<'a> Engine<'a, '_, '_> {
         None
     }
 
+    /// Every setter of a class and its bases that no other member hides.
+    pub(super) fn class_setters(
+        &mut self,
+        class: Rc<ClassRef<'a>>,
+        statics: bool,
+    ) -> Vec<Rc<Def<'a>>> {
+        let mut out: Vec<Rc<Def<'a>>> = vec![];
+        let mut seen = HashSet::new();
+        let mut class = class;
+        for _ in 0..8 {
+            for item in &class.class.body.body {
+                let ClassElement::MethodDefinition(m) = item else {
+                    continue;
+                };
+                let name = class.unit.key(&m.key);
+                let own = m.kind == MethodDefinitionKind::Set && m.r#static == statics;
+                if !own || name.starts_with('#') || !seen.insert(name.clone()) {
+                    continue;
+                }
+                if let Some(Member::Method(def, MethodDefinitionKind::Set)) =
+                    own_member(&class, &name, statics, true)
+                {
+                    out.push(def);
+                }
+            }
+            match self.superclass(&class).map(|b| b.val) {
+                Some(Val::Class(next)) => class = next,
+                _ => break,
+            }
+        }
+        out
+    }
+
     /// Static member by name. A class inherits those of its base.
     pub(super) fn static_member(
         &mut self,
@@ -121,7 +154,7 @@ impl<'a> Engine<'a, '_, '_> {
                 let link = self.link(&f.unit, span);
                 self.enter_call(&def, None, Some(this), &[], link, cx, walk::Use::Value)?
             }
-            Some(Member::Method(def, _)) => closure_of(def, Some(this)),
+            Some(Member::Method(def, MethodDefinitionKind::Method)) => closure_of(def, Some(this)),
             _ => part,
         })
     }
@@ -129,7 +162,11 @@ impl<'a> Engine<'a, '_, '_> {
     pub(super) fn member(&mut self, object: &Arg<'a>, name: &str) -> Arg<'a> {
         if let Some(parts) = object.either() {
             let all = parts.iter().map(|part| self.member(part, name));
-            return all.reduce(Arg::join).unwrap_or_else(Arg::unknown);
+            let mut out = all.reduce(Arg::join).unwrap_or_else(Arg::unknown);
+            if !out.exact {
+                out.fresh.extend(object.choosing());
+            }
+            return out;
         }
         let value = self.declared_member(object, name);
         let replaced = self.replaced.get(&(bare(&object.id), name.to_owned()));
@@ -183,6 +220,40 @@ impl<'a> Engine<'a, '_, '_> {
             state.put(name.into(), old);
         }
         state.write(name.into(), value.clone(), certain);
+    }
+
+    /// Delete a field of an instance that this walk has created. What the
+    /// class declares for all of them shows again.
+    pub(super) fn unset_field(&mut self, object: &Arg<'a>, name: Option<&str>, cx: &Cx) {
+        let (Val::Object(Kind::Instance(class, ..)), Some(state)) = (&object.val, object.state())
+        else {
+            return;
+        };
+        let (class, state) = (class.clone(), state.clone());
+        self.epoch += 1;
+        let Some(name) = name else {
+            return state.blur();
+        };
+        let certain = object.exact && self.certain(&state, cx);
+        let old = match certain {
+            true => None,
+            false => Some(self.member(object, name)),
+        };
+        state.forget(name);
+        let shared = matches!(
+            self.class_member(&class, name, false),
+            Some(Member::Method(..))
+        );
+        let next = match shared {
+            true => None,
+            false => Some(Arg::new(Val::Undefined)),
+        };
+        if let Some(old) = old {
+            let next = next.unwrap_or_else(|| self.member(object, name));
+            state.write(name.into(), old.join(next), false);
+        } else if let Some(next) = next {
+            state.put(name.into(), next);
+        }
     }
 
     /// Other code can reach the object. It may change everything in it.
@@ -241,6 +312,9 @@ impl<'a> Engine<'a, '_, '_> {
         match &object.val {
             Val::Object(Kind::Literal(shape)) => {
                 if let Some(mut value) = shape.prop(name) {
+                    if !(shape.parts().is_empty() || value.exact) {
+                        value.fresh.extend(object.choosing());
+                    }
                     if object.home != Home::Local
                         && !matches!(value.val, Val::Func(_) | Val::Any(_) | Val::Object(_))
                     {
@@ -565,6 +639,8 @@ pub(super) fn constructor<'a>(class: &Rc<ClassRef<'a>>) -> Option<Rc<Def<'a>>> {
     })
 }
 
+/// A member that a class declares itself. An accessor of the other direction
+/// hides the whole property of the base as well.
 pub(super) fn own_member<'a>(
     class: &Rc<ClassRef<'a>>,
     name: &str,
@@ -573,6 +649,7 @@ pub(super) fn own_member<'a>(
 ) -> Option<Member<'a>> {
     let unit = &class.unit;
     let mut declared = None;
+    let mut other = None;
     for item in &class.class.body.body {
         match item {
             ClassElement::MethodDefinition(m)
@@ -581,26 +658,28 @@ pub(super) fn own_member<'a>(
                 if m.kind == MethodDefinitionKind::Constructor {
                     continue;
                 }
+                let found = Member::Method(method(class, m), m.kind);
                 if (m.kind == MethodDefinitionKind::Set) != setter {
+                    other = Some(found);
                     continue;
                 }
-                let found = Member::Method(method(class, m), m.kind);
                 if m.value.body.is_some() {
                     return Some(found);
                 }
                 declared = Some(found);
             }
             ClassElement::PropertyDefinition(p)
-                if !setter && p.r#static == statics && unit.key(&p.key) == name =>
+                if p.r#static == statics && unit.key(&p.key) == name =>
             {
                 return Some(Member::Property(class.clone(), p));
             }
             _ => {}
         }
     }
-    if declared.is_none() && !statics && !setter {
-        let ctor = constructor(class)?;
-        for p in &ctor.call.params().items {
+    if declared.is_none() && other.is_none() && !statics {
+        let ctor = constructor(class);
+        let params = ctor.map(|ctor| ctor.call.params());
+        for p in params.iter().flat_map(|p| &p.items) {
             if (p.accessibility.is_some() || p.readonly)
                 && p.pattern
                     .get_binding_identifier()
@@ -610,7 +689,7 @@ pub(super) fn own_member<'a>(
             }
         }
     }
-    declared
+    declared.or(other)
 }
 
 /// The member at this position is static.

@@ -20,6 +20,9 @@ pub(crate) struct Shape<'a> {
     cut: bool,
     /// A write may throw because the object was frozen or sealed.
     frozen: Cell<bool>,
+    /// Items of an array that are missing. A loop over the array sees them as
+    /// undefined, and most of its methods leave them out.
+    holes: Cell<usize>,
     /// Stands for an object that was not found. Nothing is ever known of it.
     blind: bool,
     /// What values that no property stands for depend on.
@@ -129,6 +132,12 @@ impl<'a> Shape<'a> {
     /// The objects that this one may be.
     pub fn parts(&self) -> &[Rc<Shape<'a>>] {
         &self.either
+    }
+    pub fn hole(&self) {
+        self.holes.set(self.holes.get() + 1);
+    }
+    pub fn holes(&self) -> usize {
+        self.holes.get()
     }
     pub fn len(&self) -> usize {
         self.order.borrow().len()
@@ -255,6 +264,11 @@ impl<'a> Shape<'a> {
         } else if let (Some(old), true) = (self.prop(name), self.either.is_empty()) {
             self.put(name.into(), old.join(Arg::new(Val::Undefined)));
         }
+    }
+    /// Nothing is known of the property any more.
+    pub fn forget(&self, name: &str) {
+        self.props.borrow_mut().remove(name);
+        self.order.borrow_mut().retain(|n| &**n != name);
     }
     /// Something may have taken the place of an accessor.
     pub fn loosen(&self, name: &str) {

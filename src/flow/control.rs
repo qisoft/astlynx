@@ -122,6 +122,11 @@ const FINAL: usize = usize::MAX - 2;
 /// that goes on without waiting for it.
 pub(super) const LATE: usize = usize::MAX - 3;
 pub(super) const MEANWHILE: usize = usize::MAX - 4;
+/// The same before that code first gave way to it.
+pub(super) const AHEAD: usize = usize::MAX - 5;
+/// What runs before anybody sees that a promise has failed. The steps of the
+/// promise are ahead of it.
+pub(super) const UNSEEN: usize = usize::MAX - 6;
 
 impl<'a> Engine<'a, '_, '_> {
     /// Run one alternative and return the reachability at its end. The sources
@@ -158,6 +163,17 @@ impl<'a> Engine<'a, '_, '_> {
             && end.exits.is_empty()
             && self.risks.len() <= risk
             && !self.steps[step.min(self.steps.len())..].iter().any(fails)
+    }
+
+    /// How the walked function ends if no way through it returns.
+    pub(super) fn ends(&mut self) -> Option<Fate> {
+        self.path.fails().then(|| {
+            let end = self.path.clone();
+            match self.stuck(&end, 0, 0) {
+                true => Fate::Never,
+                false => Fate::Rejects,
+            }
+        })
     }
 
     /// Nothing follows if every alternative since a step has ended.
@@ -384,6 +400,7 @@ impl<'a> Engine<'a, '_, '_> {
                 if s.r#await {
                     let link = self.link(&f.unit, s.right.span());
                     self.emit(cx, "await", "proven", "for await", link);
+                    self.give_way(self.steps.len());
                     self.suspend();
                 }
                 if self.absent(f, &right, s.right.span(), cx) {
@@ -393,11 +410,18 @@ impl<'a> Engine<'a, '_, '_> {
                     return Ok(());
                 }
                 let item = self.element(&right, None);
-                self.each(f, &s.left, (&right, item), &s.body, cx, at)
+                self.each(f, &s.left, (&right, item), (&s.body, s.r#await), cx, at)
             }
             Statement::ForInStatement(s) => {
                 let right = self.expr(f, &s.right, cx)?;
-                self.each(f, &s.left, (&right, Arg::unknown()), &s.body, cx, at)
+                self.each(
+                    f,
+                    &s.left,
+                    (&right, Arg::unknown()),
+                    (&s.body, false),
+                    cx,
+                    at,
+                )
             }
             _ => Ok(()),
         }
@@ -408,16 +432,39 @@ impl<'a> Engine<'a, '_, '_> {
         f: &Rc<Frame<'a>>,
         left: &'a ForStatementLeft<'a>,
         (list, item): (&Arg<'a>, Arg<'a>),
-        body: &'a Statement<'a>,
+        (body, waits): (&'a Statement<'a>, bool),
         cx: &Cx,
         at: u32,
     ) -> Result<()> {
+        let all = self.every_item(list).unwrap_or_default();
         let round = Round {
             at,
+            // Nothing has changed a known list yet.
+            first: !all.is_empty(),
             fresh: list.sources(),
             ..Round::default()
         };
         self.repeat(f, cx, round, |e, cx| {
+            let mut item = item;
+            if waits {
+                // The items of a plain list can be promises.
+                for one in &all {
+                    if matches!(one.val, Val::Object(Kind::Promise(..))) {
+                        e.waited(&one.id);
+                        e.handled(&one.id, cx.caught);
+                    }
+                }
+                match item.fate() {
+                    Fate::Rejects => e.path.leave(Exit::Throw),
+                    Fate::Never => e.path.dead = true,
+                    Fate::Open => e.risk(),
+                    Fate::Fulfills => {}
+                }
+                if e.path.dead {
+                    return Ok(());
+                }
+                item = promise::flat(item);
+            }
             match left {
                 ForStatementLeft::VariableDeclaration(d) => {
                     if let Some(d) = d.declarations.first() {

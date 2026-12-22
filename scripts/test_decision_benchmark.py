@@ -197,13 +197,15 @@ class Driver(unittest.TestCase):
         self.assertTrue(all(sorted(b[3]) == ["base", "new"] for b in blocks))
         self.assertEqual({b[3][0] for b in blocks}, {"base", "new"})
 
-    def session(self, replies):
+    def session(self, replies, answers="m"):
+        self.answers = answers
+
         @contextmanager
         def opened(*_, **__):
             def decide(text, record, rates):
                 self.seen.append(text)
                 record.update(input_tokens=10, output_tokens=2, total_tokens=12, cache_read_tokens=4,
-                              cache_write_tokens=0, reasoning_tokens=0)
+                              cache_write_tokens=0, reasoning_tokens=0, model=self.answers)
                 return json.dumps(next(replies))
             yield decide
         self.seen = []
@@ -228,6 +230,15 @@ class Driver(unittest.TestCase):
         self.assertEqual((row["turns"], row["reads"], row["edits"], row["tool_errors"]), (4, 2, 1, 2))
         self.assertEqual((row["source_lines"], row["repeated_lines"]), (6, 2))
         self.assertIn("no such project file", self.seen[2])
+
+    def test_an_answer_of_another_model_does_not_count(self):
+        task = next(t for t in tasks.load(["dev"]) if t["id"] == "d02-cache-price")
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            project = bench.Project(tmp, "orders", None, options())
+            for answers, counts in (("m", True), ("m-20260101", True), ("m-mini", False), (None, False)):
+                done = self.session(iter([["done", {}]]), answers)
+                row = bench.attempt(project, options(), task, "rg", "codex", 1, done)
+                self.assertEqual(row["status"] != "infrastructure", counts, row)
 
     def test_lines_behind_the_cut_are_not_counted(self):
         task = next(t for t in tasks.load(["dev"]) if t["id"] == "d02-cache-price")
@@ -372,7 +383,7 @@ class Report(unittest.TestCase):
     def test_journals_must_belong_together(self):
         head = {"driver": "d", "models": {"codex": "m"}, "arms": ["new"], "seed": 1, "tasks": {"a": "1"}, "binaries": {"new": "x"}}
         row = {"type": "attempt", "key": "a/codex/new/1", "provider": "codex", "model": "m", "arm": "new",
-               "status": "pass", "total_tokens": 1, "cache_read_tokens": 0}
+               "status": "pass", "total_tokens": 1, "cache_read_tokens": 0, "requests": [{"model": "m-20260101"}]}
         with tempfile.TemporaryDirectory() as tmp:
             def journal(name, rows, **change):
                 path = Path(tmp) / name
@@ -387,6 +398,8 @@ class Report(unittest.TestCase):
                 journal("task", [row], tasks={"a": "2"}), journal("twice", [{**row, "total_tokens": 2}]),
                 journal("arm", [{**row, "arm": "base"}]), journal("seed", [row], seed=2),
                 journal("usage", [{**row, "key": "c", "total_tokens": None}]),
+                journal("model", [{**row, "key": "c", "requests": [{"model": "m"}, {"model": "m-mini"}]}]),
+                journal("nobody", [{**row, "key": "c", "requests": []}]),
             ):
                 with self.assertRaises(report.Mismatch):
                     report.read([one, bad])

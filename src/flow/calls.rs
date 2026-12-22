@@ -299,7 +299,7 @@ impl<'a> Engine<'a, '_, '_> {
                     name.clone_from(key);
                     match object.either() {
                         Some(parts) => {
-                            let found = self.callees(f, &parts, key, m.span(), cx)?;
+                            let found = self.callees(f, (&object, &parts), key, m.span(), cx)?;
                             each = found.1;
                             found.0
                         }
@@ -425,13 +425,13 @@ impl<'a> Engine<'a, '_, '_> {
         cx: &Cx,
         named: bool,
     ) -> Result<Arg<'a>> {
-        if let Some(parts) = call.recv.as_ref().and_then(Arg::either) {
+        if let Some((recv, parts)) = call.recv.as_ref().and_then(|r| Some((r, r.either()?))) {
             if !call.name.is_empty() {
-                return self.dispatch_each(call, &parts, cx, named);
+                return self.dispatch_each(call, (recv, &parts), cx, named);
             }
         }
         if let Some(parts) = value.either() {
-            return self.each_part(&parts, &call.text, cx, |e, part, cx| {
+            return self.each_part((&value, &parts), &call.text, cx, |e, part, cx| {
                 e.dispatch(call, part.clone(), cx, named)
             });
         }
@@ -472,7 +472,8 @@ impl<'a> Engine<'a, '_, '_> {
                 return self.function(call, c, cx);
             }
             Val::Any(choice) => {
-                let (mut out, throws) = self.alternatives(call, &choice.clone(), cx, false)?;
+                let (mut out, throws) =
+                    self.alternatives(call, (choice, &value.sources()), cx, false)?;
                 if throws {
                     self.path.leave(Exit::Throw);
                 }

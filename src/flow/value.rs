@@ -329,6 +329,32 @@ impl<'a> Arg<'a> {
             _ => None,
         }
     }
+    /// What decides which of several objects the value is. A source that their
+    /// contents have as well may belong to these alone.
+    pub fn choosing(&self) -> BTreeSet<String> {
+        let mut own = BTreeSet::new();
+        if self.fresh.is_empty() {
+            return own;
+        }
+        match self.either() {
+            Some(all) => all.iter().for_each(|part| own.extend(part.sources())),
+            None => {
+                let bare = Self {
+                    fresh: BTreeSet::new(),
+                    ..self.clone()
+                };
+                own.extend(bare.sources());
+            }
+        }
+        let sources = self
+            .fresh
+            .iter()
+            .map(|s| match own.contains(s) && !s.starts_with(MAYBE) {
+                true => format!("{MAYBE}{s}"),
+                false => s.clone(),
+            });
+        sources.collect()
+    }
     /// Same storage region, unknown shape.
     pub fn part(&self, name: &str) -> Self {
         Self {

@@ -144,6 +144,7 @@ impl<'a> Engine<'a, '_, '_> {
         unit: &Rc<Unit<'a>>,
         ty: &str,
         name: &str,
+        kind: MethodDefinitionKind,
     ) -> Result<(Vec<Rc<Def<'a>>>, bool)> {
         let mut out: Vec<Rc<Def<'a>>> = vec![];
         let mut pending = vec![(unit.path.clone(), ty.to_owned())];
@@ -203,10 +204,9 @@ impl<'a> Engine<'a, '_, '_> {
                 if seen.insert((unit.path.clone(), class.name.clone())) {
                     pending.push((unit.path.clone(), class.name.clone()));
                 }
-                if let Some(Member::Method(def, MethodDefinitionKind::Method)) =
-                    own_member(&class, name, false, false)
-                {
-                    if def.call.body().is_some() {
+                let setter = kind == MethodDefinitionKind::Set;
+                if let Some(Member::Method(def, found)) = own_member(&class, name, false, setter) {
+                    if found == kind && def.call.body().is_some() {
                         if out.len() < 6 {
                             out.push(def);
                         } else {

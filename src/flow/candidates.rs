@@ -1,5 +1,5 @@
 //! Which of several implementations a call can reach.
-use super::{calls::Call, *};
+use super::{calls::Call, walk::Use, *};
 
 impl<'a> Engine<'a, '_, '_> {
     pub(super) fn function(
@@ -13,28 +13,12 @@ impl<'a> Engine<'a, '_, '_> {
             (c.def.class.is_some(), recv.map(|r| &r.val))
         {
             // A subclass may be behind the object, and behind `this` as well.
+            let kind = MethodDefinitionKind::Method;
             let (mut others, more) =
-                self.implementers(&class.unit.clone(), &class.name.clone(), &c.def.name)?;
+                self.implementers(&class.unit.clone(), &class.name.clone(), &c.def.name, kind)?;
             others.retain(|d| (&d.unit.path, d.at) != (&c.def.unit.path, c.def.at));
             if more || !others.is_empty() {
-                let mut all = vec![c.clone()];
-                all.extend(
-                    others
-                        .into_iter()
-                        .map(|def| Rc::new(Closure::new(def, None, c.this.clone()))),
-                );
-                // Those that the search did not reach stay open.
-                self.limited |= more;
-                let choice = Choice {
-                    functions: all,
-                    open: more,
-                    ..Choice::default()
-                };
-                let (out, throws) = self.alternatives(call, &choice, cx, more)?;
-                if throws {
-                    self.path.leave(Exit::Throw);
-                }
-                return Ok(out);
+                return self.overridden_by(call, c, others, more, cx);
             }
         }
         if c.def.call.body().is_none() {
@@ -49,6 +33,75 @@ impl<'a> Engine<'a, '_, '_> {
             cx,
             call.usage,
         )
+    }
+
+    /// The function or one of those that take its place in a subclass.
+    fn overridden_by(
+        &mut self,
+        call: &Call<'a>,
+        c: &Rc<Closure<'a>>,
+        others: Vec<Rc<Def<'a>>>,
+        more: bool,
+        cx: &Cx,
+    ) -> Result<Arg<'a>> {
+        let mut all = vec![c.clone()];
+        let others = others.into_iter();
+        all.extend(others.map(|def| Rc::new(Closure::new(def, None, c.this.clone()))));
+        // Those that the search did not reach stay open.
+        self.limited |= more;
+        let choice = Choice {
+            functions: all,
+            open: more,
+            ..Choice::default()
+        };
+        let (out, throws) = self.alternatives(call, (&choice, &BTreeSet::new()), cx, more)?;
+        if throws {
+            self.path.leave(Exit::Throw);
+        }
+        Ok(out)
+    }
+
+    /// Run the accessor of an instance, or one that overrides it.
+    pub(super) fn property(
+        &mut self,
+        f: &Rc<Frame<'a>>,
+        object: &Arg<'a>,
+        def: Rc<Def<'a>>,
+        given: Option<Arg<'a>>,
+        span: Span,
+        cx: &Cx,
+    ) -> Result<Arg<'a>> {
+        let (kind, usage) = match given {
+            Some(_) => (MethodDefinitionKind::Set, Use::Discarded),
+            None => (MethodDefinitionKind::Get, Use::Value),
+        };
+        let link = self.link(&f.unit, span);
+        let args: Vec<_> = given.into_iter().collect();
+        if let Val::Object(Kind::Instance(class, true, _)) = &object.val {
+            let (unit, ty) = (class.unit.clone(), class.name.clone());
+            let (mut others, more) = self.implementers(&unit, &ty, &def.name, kind)?;
+            others.retain(|d| (&d.unit.path, d.at) != (&def.unit.path, def.at));
+            if more || !others.is_empty() {
+                let text = compact(f.unit.slice(span), 80);
+                let call = Call {
+                    unit: f.unit.clone(),
+                    recv: Some(object.clone()),
+                    name: def.name.clone(),
+                    raw: text.clone(),
+                    text,
+                    args,
+                    link,
+                    new: false,
+                    usage,
+                    each: vec![],
+                    fetch: false,
+                };
+                let own = Rc::new(Closure::new(def, None, Some(object.clone())));
+                return self.overridden_by(&call, &own, others, more, cx);
+            }
+        }
+        let this = Some(object.clone());
+        self.enter_call(&def, None, this, &args, link, cx, usage)
     }
 
     fn report<'d>(
@@ -84,11 +137,12 @@ impl<'a> Engine<'a, '_, '_> {
     }
 
     /// Every candidate stays visible. None of them is certain. The flag tells
-    /// that there are no others and all of them throw.
+    /// that there are no others and all of them throw. The sources tell what
+    /// selects one.
     pub(super) fn alternatives(
         &mut self,
         call: &Call<'a>,
-        choice: &Choice<'a>,
+        (choice, fresh): (&Choice<'a>, &BTreeSet<String>),
         cx: &Cx,
         more: bool,
     ) -> Result<(Arg<'a>, bool)> {
@@ -131,7 +185,7 @@ impl<'a> Engine<'a, '_, '_> {
             };
             let before = self.path.clone();
             let mut value = Arg::unknown();
-            let end = self.arm(&before, &BTreeSet::new(), |e| {
+            let end = self.arm(&before, fresh, |e| {
                 value = e.enter_call(
                     &c.def,
                     c.scope.clone(),
@@ -188,7 +242,8 @@ impl<'a> Engine<'a, '_, '_> {
         cx: &Cx,
         named: bool,
     ) -> Result<Arg<'a>> {
-        let (found, more) = self.implementers(unit, ty, &call.name)?;
+        let (found, more) =
+            self.implementers(unit, ty, &call.name, MethodDefinitionKind::Method)?;
         if found.is_empty() {
             if named {
                 if let Some(kind) = self.spelled(call) {
@@ -213,7 +268,7 @@ impl<'a> Engine<'a, '_, '_> {
             functions: all,
             ..Choice::default()
         };
-        let (out, _) = self.alternatives(call, &choice, cx, more)?;
+        let (out, _) = self.alternatives(call, (&choice, &BTreeSet::new()), cx, more)?;
         Ok(out)
     }
 }

@@ -29,6 +29,24 @@ impl<'a> Engine<'a, '_, '_> {
         (all.len() < MAX_ITEMS).then(|| all.into_iter().map(|(_, item)| item).collect())
     }
 
+    /// Fewest and most items that a method of a list passes to its callback.
+    pub(super) fn visited(&self, object: &Arg<'a>, method: &str) -> (usize, usize) {
+        let Some(all) = self.every_item(object) else {
+            return (0, usize::MAX);
+        };
+        if matches!(method, "sort" | "toSorted") {
+            // Missing and undefined items go to the end without a comparison.
+            let count = |known: fn(Option<bool>) -> bool| {
+                all.iter().filter(|item| known(item.missing())).count()
+            };
+            return (count(|m| m == Some(false)), count(|m| m != Some(true)));
+        }
+        let holes = object.items().map_or(0, |items| items.holes());
+        let whole = method.starts_with("find");
+        let count = all.len() - if whole { 0 } else { holes.min(all.len()) };
+        (count, count)
+    }
+
     pub(super) fn element_at(&self, object: &Arg<'a>, at: usize) -> Arg<'a> {
         self.element(object, Some(&Arg::new(Val::Num(at as f64))))
     }
@@ -44,7 +62,11 @@ impl<'a> Engine<'a, '_, '_> {
             // One of several lists still has its items in their places.
             if self.listed(object, items) && *at < (MAX_ITEMS - 1) as f64 {
                 let item = items.prop(&at.to_string());
-                return item.unwrap_or_else(|| Arg::new(Val::Undefined));
+                let mut item = item.unwrap_or_else(|| Arg::new(Val::Undefined));
+                if !(items.parts().is_empty() || item.exact) {
+                    item.fresh.extend(object.choosing());
+                }
+                return item;
             }
         }
         let all = self.every_item(object);
@@ -79,6 +101,24 @@ impl<'a> Engine<'a, '_, '_> {
             None => value.clone(),
         };
         self.define(items, at.into(), value);
+    }
+
+    /// The items behind the first ones, as `...rest` of a pattern gets them.
+    pub(super) fn tail(&mut self, list: &Arg<'a>, skip: usize, at: String) -> Arg<'a> {
+        let items = self.shape();
+        match self.every_item(list) {
+            Some(all) => all.iter().skip(skip).for_each(|a| self.hold(&items, a)),
+            None => {
+                // Their positions are not known.
+                items.publish();
+                let held = list.items().map(|i| i.entries()).unwrap_or_default();
+                held.iter().for_each(|(_, a)| self.hold(&items, a));
+                self.hold(&items, &list.part("[]"));
+            }
+        }
+        let mut out = Arg::object(Kind::Array(items), at, Home::Local);
+        out.fresh = list.sources();
+        out
     }
 
     /// Put the items of another value into a container.

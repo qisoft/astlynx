@@ -506,6 +506,10 @@ def attempt(project, options, task, arm, provider, trial, open_session=session):
         # A turn without counters cannot enter a comparison of cost.
         row["error"] = f"the provider reported no usage, outcome {row['status']}"
         row["status"] = "infrastructure"
+    if row["status"] != "infrastructure" and (other := tasks.another_model(row)):
+        # The provider fell back to a model that is not part of the comparison.
+        row["error"] = f"answered by {other}, outcome {row['status']}"
+        row["status"] = "infrastructure"
     for record in row["requests"]:
         record.pop("reported_usage", None)
         record.pop("observed_usage", None)
