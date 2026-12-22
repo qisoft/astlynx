@@ -15,7 +15,7 @@ const WHOLE_REACHED: usize = 15;
 const REST: usize = 3;
 /// So few more lines settle that nothing else in the file matters. A second
 /// request would repeat all of them.
-const REST_OF_TARGET: usize = 25;
+const REST_OF_TARGET: usize = 12;
 pub(super) const WHOLE_BODY: usize = 170;
 const CALLEE_BODY: usize = 45;
 const CLASS_BODY: usize = 80;
@@ -28,7 +28,7 @@ const THIN_BODY: usize = 14;
 const USE_BODY: usize = 30;
 const WRITER_BODY: usize = 12;
 /// Lines of other methods that write the same fields.
-const PEERS: usize = 50;
+const PEERS: usize = 25;
 const PEER_FILE: usize = 150;
 /// Bytes for them, whatever the target took.
 const PEER_SOURCE: usize = 2_500;
