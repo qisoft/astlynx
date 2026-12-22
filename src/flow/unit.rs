@@ -7,7 +7,12 @@ use oxc_ast::{ast::*, AstKind};
 use oxc_semantic::{NodeId, Semantic, SemanticBuilder, SymbolId};
 use oxc_span::{GetSpan, SourceType, Span};
 use rusqlite::OptionalExtension;
-use std::{cell::OnceCell, collections::HashMap, path::Path, rc::Rc};
+use std::{
+    cell::OnceCell,
+    collections::{HashMap, HashSet},
+    path::Path,
+    rc::Rc,
+};
 
 pub(super) const MAX_UNITS: usize = 48;
 
@@ -28,6 +33,7 @@ pub(crate) struct Unit<'a> {
     shapes: OnceCell<HashMap<Span, NodeId>>,
     names: OnceCell<HashMap<u32, NodeId>>,
     statements: OnceCell<Vec<Span>>,
+    assigned: OnceCell<HashSet<&'a str>>,
 }
 
 impl<'a> Unit<'a> {
@@ -56,6 +62,7 @@ impl<'a> Unit<'a> {
             shapes: OnceCell::new(),
             names: OnceCell::new(),
             statements: OnceCell::new(),
+            assigned: OnceCell::new(),
         })
     }
 
@@ -154,6 +161,41 @@ impl<'a> Unit<'a> {
                     _ => continue,
                 };
                 out.entry(at).or_insert(n.id());
+            }
+            out
+        })
+    }
+    /// Names of properties that the file writes or deletes anywhere.
+    fn assigned(&self) -> &HashSet<&'a str> {
+        self.assigned.get_or_init(|| {
+            let nodes = self.sem.nodes();
+            let mut out = HashSet::new();
+            for n in nodes.iter() {
+                let name = match n.kind() {
+                    AstKind::StaticMemberExpression(m) => m.property.name.as_str(),
+                    AstKind::ComputedMemberExpression(m) => match &m.expression {
+                        Expression::StringLiteral(s) => s.value.as_str(),
+                        _ => continue,
+                    },
+                    _ => continue,
+                };
+                let span = n.kind().span();
+                let written = match super::unwrap_parent(self, n.id()).1 {
+                    AstKind::AssignmentExpression(a) => a.left.span().contains_inclusive(span),
+                    AstKind::ForInStatement(s) => s.left.span().contains_inclusive(span),
+                    AstKind::ForOfStatement(s) => s.left.span().contains_inclusive(span),
+                    AstKind::UnaryExpression(u) => u.operator == UnaryOperator::Delete,
+                    AstKind::UpdateExpression(_)
+                    | AstKind::ArrayAssignmentTarget(_)
+                    | AstKind::ObjectAssignmentTarget(_)
+                    | AstKind::AssignmentTargetWithDefault(_)
+                    | AstKind::AssignmentTargetPropertyProperty(_)
+                    | AstKind::AssignmentTargetRest(_) => true,
+                    _ => false,
+                };
+                if written {
+                    out.insert(name);
+                }
             }
             out
         })
@@ -288,6 +330,12 @@ impl<'a, 'g, 'db> Units<'a, 'g, 'db> {
             loaded: HashMap::new(),
             limited: false,
         }
+    }
+
+    /// Some file that was read writes a property with this name.
+    pub fn assigned(&self, name: &str) -> bool {
+        let mut units = self.loaded.values().flatten();
+        units.any(|u| u.assigned().contains(name))
     }
 
     /// Every file that contributed to the analysis.

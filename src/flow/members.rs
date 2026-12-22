@@ -134,20 +134,31 @@ impl<'a> Engine<'a, '_, '_> {
                         // Other code can assign the property of a shared object.
                         value.val = Val::Unknown;
                         if value.id.is_empty() {
-                            (value.id, value.home) = (part.id, part.home);
+                            (value.id, value.home) = (part.id.clone(), part.home);
                         }
                     }
                     if let (Val::Func(c), None) = (&value.val, name.strip_prefix('#')) {
-                        if c.this.is_none() && !c.def.call.arrow() {
+                        if !c.fixed && !c.def.call.arrow() {
                             let this = Some(object.clone());
-                            let c = Closure::new(c.def.clone(), c.scope.clone(), this);
-                            value.val = Val::Func(Rc::new(c));
+                            let mut next = Closure::new(c.def.clone(), c.scope.clone(), this);
+                            next.bound.clone_from(&c.bound);
+                            value.val = Val::Func(Rc::new(next));
                         }
+                    }
+                    if self.later > 0 && self.units.assigned(name) {
+                        // Another round or other code may have replaced it.
+                        value = value.join(Arg {
+                            id: part.id,
+                            home: part.home,
+                            ..Arg::unknown()
+                        });
                     }
                     return value;
                 }
                 let getter = shape.has_getter(name);
-                if object.home == Home::Local && object.exact && !shape.is_open() && !getter {
+                let changed = self.later > 0 && self.units.assigned(name);
+                let known = !shape.is_open() && !getter && !changed;
+                if object.home == Home::Local && object.exact && known {
                     return Arg::new(Val::Undefined);
                 }
                 part
@@ -313,6 +324,15 @@ impl<'a> Engine<'a, '_, '_> {
                 part
             }
         }
+    }
+}
+
+/// The class as a value. Its static members are state of the module.
+pub(super) fn class_value<'a>(class: &Rc<ClassRef<'a>>) -> Arg<'a> {
+    Arg {
+        id: format!("{}::{}", class.unit.path, class.name),
+        home: Home::Module,
+        ..Arg::new(Val::Class(class.clone()))
     }
 }
 

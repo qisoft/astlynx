@@ -23,11 +23,13 @@ impl<'a> Engine<'a, '_, '_> {
                 match &a.val {
                     Val::Func(c) => {
                         returned =
-                            Some(self.callback(call, c, &args, &cx.repeated(false), None)?);
+                            Some(self.rounds(|e| {
+                                e.callback(call, c, &args, &cx.repeated(false), None)
+                            })?);
                     }
                     // A text or a plain value takes the place of an optional one.
                     _ if required || a.callable() => {
-                        self.unknown_callback(call, a, &cx.repeated(false))?
+                        self.rounds(|e| e.unknown_callback(call, a, &cx.repeated(false)))?
                     }
                     _ => {}
                 }
@@ -110,6 +112,16 @@ impl<'a> Engine<'a, '_, '_> {
         Ok(out)
     }
 
+    /// Run code once for every item of a list.
+    fn rounds<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let first = self.steps.len();
+        self.later += 1;
+        let result = run(self);
+        self.later -= 1;
+        self.grouped(first, control::ROUND);
+        result
+    }
+
     /// A built-in runs a function that is not fully known.
     fn unknown_callback(&mut self, call: &Call<'a>, a: &Arg<'a>, cx: &Cx) -> Result<()> {
         let inner = Call {
@@ -181,6 +193,7 @@ impl<'a> Engine<'a, '_, '_> {
                 inner.sure = false;
                 inner.once = false;
             }
+            let first = self.steps.len();
             match &a.val {
                 Val::Func(c) => {
                     let input = if rejected || always {
@@ -188,8 +201,9 @@ impl<'a> Engine<'a, '_, '_> {
                     } else {
                         settled.clone()
                     };
-                    let value =
-                        self.aside(|e| e.callback(call, c, &[input], &inner, Some("promise")))?;
+                    let value = self.aside(&BTreeSet::new(), |e| {
+                        e.callback(call, c, &[input], &inner, Some("promise"))
+                    })?;
                     match (always, rejected) {
                         (true, _) => {}
                         (_, true) => handled = Some(flat(value)),
@@ -198,7 +212,7 @@ impl<'a> Engine<'a, '_, '_> {
                 }
                 _ if a.callable() => {
                     inner.timing = inner.timing.or(Some("promise"));
-                    self.aside(|e| {
+                    self.aside(&BTreeSet::new(), |e| {
                         e.unknown_callback(call, a, &inner)?;
                         Ok(Arg::unknown())
                     })?;
@@ -209,6 +223,9 @@ impl<'a> Engine<'a, '_, '_> {
                     }
                 }
                 _ => {}
+            }
+            for step in &mut self.steps[first..] {
+                step.late = true;
             }
         }
         Ok(promise_of(match handled {
@@ -228,9 +245,9 @@ impl<'a> Engine<'a, '_, '_> {
             .find_map(|p| path.strip_prefix(p))
             .unwrap_or(path);
         if path == "require" {
-            if let Some(Val::Str(spec)) = call.arg(0).map(|a| &a.val) {
+            if let Some(Val::Str(spec)) = call.arg(0).map(|a| a.val.clone()) {
                 let importer = call.unit.path.clone();
-                return Ok(match self.module_export(&importer, spec, "*", 0)? {
+                return Ok(match self.module_export(&importer, &spec, "*", 0)? {
                     Some(found) => Some(self.found(found)?),
                     None => None,
                 });
@@ -255,6 +272,9 @@ impl<'a> Engine<'a, '_, '_> {
             return Ok(Some(call.plain()));
         }
         if call.new {
+            if path == "Request" {
+                return Ok(Some(self.request_of(call, cx)?));
+            }
             let kind = match path {
                 "Map" | "WeakMap" => Some((Kind::Map, "map")),
                 "Set" | "WeakSet" => Some((Kind::Set, "set")),
@@ -300,6 +320,12 @@ impl<'a> Engine<'a, '_, '_> {
         };
         match kind.as_str() {
             "" => {
+                let reads = ["Object.values", "Object.entries", "JSON.stringify"];
+                if reads.contains(&path) || path == "structuredClone" {
+                    if let Some(value) = call.arg(0) {
+                        self.enumerate(call, value, cx)?;
+                    }
+                }
                 let mut out = call.plain();
                 match path {
                     "Object.keys" | "Object.values" | "Object.entries" | "Array.from"
@@ -313,11 +339,12 @@ impl<'a> Engine<'a, '_, '_> {
                             let before = self.path.clone();
                             match call.arg(1).map(|a| (a, &a.val)) {
                                 Some((_, Val::Func(c))) => {
-                                    self.callback(call, c, &[], &cx.repeated(false), None)?;
+                                    self.rounds(|e| {
+                                        e.callback(call, c, &[], &cx.repeated(false), None)
+                                    })?;
                                 }
-                                Some((a, _)) => {
-                                    self.unknown_callback(call, a, &cx.repeated(false))?
-                                }
+                                Some((a, _)) => self
+                                    .rounds(|e| e.unknown_callback(call, a, &cx.repeated(false)))?,
                                 None => {}
                             }
                             self.path = before;
@@ -356,6 +383,12 @@ impl<'a> Engine<'a, '_, '_> {
             }
             "assign" => {
                 let target = call.arg(0).cloned().unwrap_or_else(Arg::unknown);
+                if path == "Object.assign" {
+                    for source in call.args.iter().skip(1) {
+                        self.enumerate(call, source, cx)?;
+                        self.receive(call, &target, source, cx)?;
+                    }
+                }
                 if let Val::Object(Kind::Literal(shape)) = &target.val {
                     self.epoch += 1;
                     shape.blur();
@@ -393,6 +426,97 @@ impl<'a> Engine<'a, '_, '_> {
         }
     }
 
+    /// Reading every property of an object runs its getters.
+    fn enumerate(&mut self, call: &Call<'a>, value: &Arg<'a>, cx: &Cx) -> Result<()> {
+        let Val::Object(Kind::Literal(shape)) = &value.val else {
+            return Ok(());
+        };
+        for c in shape.any_getter() {
+            let link = call.link.clone();
+            if value.exact {
+                self.accessor(&c, value, &[], link, cx)?;
+            } else {
+                let inner = cx.guarded("the object has this accessor");
+                self.aside(&value.sources(), |e| {
+                    e.accessor(&c, value, &[], link, &inner)
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Copied properties run the setters of the target.
+    fn receive(
+        &mut self,
+        call: &Call<'a>,
+        target: &Arg<'a>,
+        source: &Arg<'a>,
+        cx: &Cx,
+    ) -> Result<()> {
+        let Val::Object(Kind::Literal(shape)) = &target.val else {
+            return Ok(());
+        };
+        let inner = cx.guarded("the source has this property");
+        for name in shape.names() {
+            let value = match &source.val {
+                Val::Object(Kind::Literal(from)) if !from.is_open() => match from.prop(&name) {
+                    Some(value) => value,
+                    None if from.has_getter(&name) => Arg::unknown(),
+                    None => continue,
+                },
+                Val::Undefined | Val::Null => continue,
+                _ => Arg::unknown(),
+            };
+            for c in shape.setters(&name) {
+                let args = std::slice::from_ref(&value);
+                self.aside(&source.sources(), |e| {
+                    e.accessor(&c, target, args, call.link.clone(), &inner)
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `new Request(input, options)`. Options win over those of the input.
+    fn request_of(&mut self, call: &Call<'a>, cx: &Cx) -> Result<Arg<'a>> {
+        let shape = self.shape();
+        match call.arg(0) {
+            Some(a) => match &a.val {
+                Val::Object(Kind::Request(from)) => {
+                    for (name, value) in from.entries() {
+                        shape.put(&name, value);
+                    }
+                    if from.is_open() {
+                        shape.publish();
+                    }
+                }
+                Val::Str(_) | Val::Object(Kind::Builtin) => shape.put("url", a.clone()),
+                // It can be another request.
+                _ => shape.publish(),
+            },
+            None => shape.publish(),
+        }
+        if let Some(options) = call.arg(1) {
+            match &options.val {
+                Val::Object(Kind::Literal(from)) => {
+                    self.enumerate(call, options, cx)?;
+                    for (name, value) in from.entries() {
+                        shape.put(&name, value);
+                    }
+                    if from.is_open() || !options.exact {
+                        shape.blur();
+                    }
+                }
+                Val::Undefined => {}
+                _ => shape.blur(),
+            }
+        }
+        let mut out = call.plain();
+        out.val = Val::Object(Kind::Request(shape));
+        out.exact = true;
+        Ok(out)
+    }
+
     pub(super) fn external(
         &mut self,
         call: &Call<'a>,
@@ -401,7 +525,7 @@ impl<'a> Engine<'a, '_, '_> {
         cx: &Cx,
     ) -> Result<Arg<'a>> {
         let sql = match call.arg(0).map(|a| &a.val) {
-            Some(Val::Str(s)) => Some(s.as_str()),
+            Some(Val::Str(s)) => Some(&**s),
             _ => None,
         };
         let result = |call: &Call<'a>| Arg {

@@ -3,16 +3,16 @@
 use super::*;
 
 /// `None` as the upper bound means any number.
-type Bounds = (u64, Option<u64>);
+pub(super) type Bounds = (u64, Option<u64>);
 
-struct Case {
+pub(super) struct Case {
     name: &'static str,
     source: &'static str,
     kind: &'static str,
     bounds: Option<Bounds>,
 }
 
-const fn case(
+pub(super) const fn case(
     name: &'static str,
     kind: &'static str,
     bounds: Option<Bounds>,
@@ -26,9 +26,9 @@ const fn case(
     }
 }
 
-const ONE: Option<Bounds> = Some((1, Some(1)));
-const MAYBE: Option<Bounds> = Some((0, Some(1)));
-const ANY: Option<Bounds> = Some((0, None));
+pub(super) const ONE: Option<Bounds> = Some((1, Some(1)));
+pub(super) const MAYBE: Option<Bounds> = Some((0, Some(1)));
+pub(super) const ANY: Option<Bounds> = Some((0, None));
 
 const CASES: &[Case] = &[
     case(
@@ -431,11 +431,15 @@ const CASES: &[Case] = &[
 
 #[test]
 fn bounds_follow_the_language() {
+    check(CASES);
+}
+
+pub(super) fn check(cases: &[Case]) {
     let s = Sandbox::new();
-    for (i, c) in CASES.iter().enumerate() {
+    for (i, c) in cases.iter().enumerate() {
         s.write(&format!("c{i}.ts"), c.source);
     }
-    for (i, c) in CASES.iter().enumerate() {
+    for (i, c) in cases.iter().enumerate() {
         let file = format!("c{i}.ts");
         let flags = ["--from", &file, "--intent", "retry"];
         let v = s.query_with(&s.root, "inspect", "run", &flags);
@@ -482,7 +486,7 @@ fn recursion_and_growth_are_bounded() {
     assert_eq!(v["incomplete"], true);
 }
 
-fn steps(source: &str, intent: &str) -> (Value, Vec<String>) {
+pub(super) fn steps(source: &str, intent: &str) -> (Value, Vec<String>) {
     let s = Sandbox::new();
     s.write("a.ts", source);
     let v = s.query_with(&s.root, "inspect", "run", &["--intent", intent]);

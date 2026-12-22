@@ -233,12 +233,17 @@ await check('other order', async () => equal(await key(() => charge('o', 5)) ===
 await check('other amount', async () => equal(await key(() => charge('o', 5)) === await key(() => charge('o', 6)), false), true)
 await check('no collision', async () => equal(await key(() => charge('o1', 23)) === await key(() => charge('o12', 3)), false), true)
 await check('refund', async () => { const r = await key(() => refund('o', 5)); equal(await key(() => charge('o', 5)) === r, false); equal(await key(() => refund('o', 5)), r) }, true)
+await check('refund of another order', async () => { for (const [a, b] of [['refund', '5'], ['refund', 'refund'], ['charge', '5']]) equal(await key(() => charge(a, 5)) === await key(() => refund(b, 5)), false); equal(await key(() => charge('refund', 5)) === await key(() => refund('5', 5)), false) }, true)
 await check('validation', async () => { await rejects(() => charge('o', 0)) })
 '''
 [[task.reference]]
 file = "src/payments.ts"
 old = "nextId('charge')"
 new = "stableKey('charge', orderId, String(amount))"
+[[task.mutant]]
+file = "src/payments.ts"
+old = "nextId('charge')"
+new = "stableKey(orderId, String(amount))"
 
 [[task]]
 id = "d08-stale-quote"

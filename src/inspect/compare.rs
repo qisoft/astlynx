@@ -7,16 +7,23 @@ const FACTS: &[&str] = &["inputs", "sequence", "uses", "properties", "signature"
 
 const FACT: usize = 240;
 
+/// Fields that name storage. All others quote the code.
+const PLACED: &[&str] = &["resource", "identity", "varies_with", "may_vary_with"];
+
 fn plain(row: &Value, keys: &[&str]) -> String {
     let mut parts = vec![];
     for key in keys {
-        match &row[*key] {
-            Value::Null => {}
-            Value::String(s) => parts.push(s.clone()),
-            other => parts.push(format!("{key}={other}")),
-        }
+        let text = match &row[*key] {
+            Value::Null => continue,
+            Value::String(s) => s.clone(),
+            other => format!("{key}={other}"),
+        };
+        parts.push(match PLACED.contains(key) {
+            true => unplaced(&text),
+            false => text,
+        });
     }
-    unplaced(&parts.join(" "))
+    parts.join(" ")
 }
 
 /// Storage names carry the position of their declaration. Drop it.
@@ -164,6 +171,20 @@ impl graph::Graph<'_> {
             .flatten()
             .map(|r| plain(r, &["kind", "scope", "at_least", "at_most"]))
             .collect();
+        let mut properties: Vec<_> = card["properties"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(name, p)| {
+                short(format!(
+                    "{name} {}",
+                    plain(p, &["evidence", "risk", "declared"])
+                ))
+            })
+            .collect();
+        let conflicts = card["possible_conflicts"].as_array().into_iter().flatten();
+        properties
+            .extend(conflicts.map(|c| format!("possible conflict {}", c.as_str().unwrap_or(""))));
         let seen = card["dependencies_seen"]
             .as_array()
             .cloned()
@@ -195,6 +216,7 @@ impl graph::Graph<'_> {
             "sequence":list("sequence",&["kind","owner","expr","certain","repeats","condition","timing","caught",
                 "scope","resource","method","url","identity","varies_with","may_vary_with","transaction"]),
             "inputs":list("inputs",&["name","scope","stable","reason"]),
+            "properties":properties,
             "uses":list("uses",&["owner","access","via"]),
             "files":files,
         }))
@@ -278,7 +300,7 @@ impl graph::Graph<'_> {
                 .filter_map(|x| x.as_str().map(str::to_owned))
                 .collect()
         };
-        for key in ["effects", "sequence", "inputs", "uses"] {
+        for key in ["effects", "properties", "sequence", "inputs", "uses"] {
             let (a, b) = (list(before, key), list(&after, key));
             let (removed, added) = (difference(&a, &b), difference(&b, &a));
             // The order of steps decides what a failure leaves behind.

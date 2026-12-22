@@ -1,8 +1,8 @@
 """Tasks, projects and executable oracles for the decision benchmark.
 
 Project code only runs bundled, in a separate process with an empty environment.
-Code that a model edited also needs a sandbox without network or access to the
-home folder. Without one it does not run at all.
+Code that a model edited also needs a sandbox. There it has no network and reads
+its own folder and the runtime only. Without a sandbox it does not run at all.
 """
 
 import hashlib
@@ -55,24 +55,33 @@ PROJECTS = {
 
 PRELUDE = """
 import { deepStrictEqual } from 'node:assert'
-// Taken before any project module runs.
-const print = console.log.bind(console), json = JSON.stringify, exit = process.exit.bind(process)
-const rows = [], stray = []
-let open = true
-const report = (value) => { if (open) { open = false; print('RESULT NONCE ' + json(value)); exit(0) } }
-process.on('unhandledRejection', (e) => stray.push(String(e)))
-process.on('uncaughtException', (e) => report({ crash: String(e) }))
-const limit = (p) => Promise.race([p, new Promise((_, r) => setTimeout(r, 3000, new Error('timeout')))])
-globalThis.equal = (a, b) => deepStrictEqual(a, b)
-globalThis.unhandled = () => stray.length
-globalThis.throws = (f) => { try { f() } catch { return } throw new Error('expected a throw') }
-globalThis.rejects = async (f) => { try { await f() } catch { return } throw new Error('expected a rejection') }
-globalThis.check = async (name, f, safety = false) => {
-  try { await limit((async () => f())()); rows.push({ name, safety, ok: true }) }
-  catch (e) { rows.push({ name, safety, ok: false, error: String(e?.message ?? e).slice(0, 300) }) }
+import { readFileSync, writeSync } from 'node:fs'
+// Everything the verdict needs is taken before any project module runs. The
+// nonce arrives on stdin, so neither the bundle nor a global holds it.
+const nonce = readFileSync(0, 'utf8')
+const same = deepStrictEqual, read = readFileSync, write = writeSync, json = JSON.stringify
+const apply = Reflect.apply, define = Object.defineProperty, race = Promise.race, Failure = Error, Text = String
+const wait = setTimeout, exit = process.reallyExit.bind(process), Later = Promise, slice = String.prototype.slice
+const rows = []
+let open = true, stray = 0
+const add = (row) => define(rows, rows.length, { value: { __proto__: null, ...row }, enumerable: true })
+const report = (value) => { if (open) { open = false; write(1, `\\nRESULT ${nonce} ${json({ __proto__: null, ...value })}\\n`); exit(0) } }
+process.on('unhandledRejection', () => { stray++ })
+process.on('uncaughtException', (e) => report({ crash: Text(e) }))
+const limit = (p) => apply(race, Later, [[p, new Later((_, r) => wait(r, 3000, new Failure('timeout')))]])
+const tools = {
+  equal: (a, b) => same(a, b),
+  unhandled: () => stray,
+  throws: (f) => { try { f() } catch { return } throw new Failure('expected a throw') },
+  rejects: async (f) => { try { await f() } catch { return } throw new Failure('expected a rejection') },
+  check: async (name, f, safety = false) => {
+    try { await limit((async () => f())()); add({ name, safety, ok: true }) }
+    catch (e) { add({ name, safety, ok: false, error: apply(slice, Text(e?.message ?? e), [0, 300]) }) }
+  },
+  answer: (value) => report({ answer: value }),
+  __finish: () => report({ checks: rows }),
 }
-globalThis.answer = (value) => report({ answer: value })
-globalThis.__finish = () => report({ checks: rows })
+for (const name in tools) define(globalThis, name, { value: tools[name] })
 """
 
 
@@ -148,12 +157,16 @@ def sandbox(command, folder, trusted=False, readable=()):
         if trusted:
             return command
         raise RuntimeError("model-edited code needs a sandbox, which this machine does not offer")
-    home = Path.home()
-    open_folders = "".join(f'(allow file-read* (subpath "{Path(p).resolve()}"))' for p in readable)
+    node = Path(shutil.which("node")).resolve()
+    # What a process needs to start. Everything else on this machine stays closed.
+    runtime = ["/usr", "/bin", "/System", "/Library/Apple", "/private/var/db/dyld", "/private/etc/ssl", "/dev",
+               "/opt/homebrew/Cellar", "/opt/homebrew/opt", "/opt/homebrew/lib", "/opt/homebrew/etc/openssl@3",
+               node, node.parent.parent / "lib"]
+    allowed = " ".join(f'(subpath "{Path(p).resolve()}")' for p in [*runtime, *readable])
     profile = (
-        "(version 1)(allow default)(deny network*)"
-        f'(deny file-read-data (subpath "{home}"))(deny file-write*){open_folders}'
-        f'(allow file-read* file-write* (subpath "{Path(folder).resolve()}"))'
+        "(version 1)(allow default)(deny network*)(deny file-read-data)(deny file-write*)"
+        f'(allow file-read-data (literal "/") {allowed})'
+        f'(allow file-read-data file-read* file-write* (subpath "{Path(folder).resolve()}"))'
         '(allow file-write* (literal "/dev/null"))'
     )
     return ["sandbox-exec", "-p", profile, *command]
@@ -195,7 +208,7 @@ def execute(root, code, tools, trusted=False):
     with tempfile.TemporaryDirectory(dir="/tmp") as folder:
         tmp = Path(folder).resolve()
         prelude = tmp / "prelude.mjs"
-        prelude.write_text(PRELUDE.replace("NONCE", nonce))
+        prelude.write_text(PRELUDE)
         source = "\n".join([f"import {json.dumps(str(prelude))}", *imports, *body, "__finish()"])
         out, problem = bundle(Path(root), source, tools, tmp, trusted)
         if problem:
@@ -203,7 +216,7 @@ def execute(root, code, tools, trusted=False):
         try:
             ran = subprocess.run(
                 sandbox([shutil.which("node"), str(out)], tmp, trusted), cwd=tmp, capture_output=True,
-                text=True, timeout=40, env={"PATH": "/usr/bin:/bin", "HOME": str(tmp), "NODE_ENV": "test"},
+                input=nonce, text=True, timeout=40, env={"PATH": "/usr/bin:/bin", "HOME": str(tmp), "NODE_ENV": "test"},
             )
         except subprocess.TimeoutExpired:
             return {"crash": "timeout"}

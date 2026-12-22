@@ -145,7 +145,7 @@ impl<'a> Engine<'a, '_, '_> {
         cx: &Cx,
         usage: Use,
     ) -> Result<Arg<'a>> {
-        if self.path.dead.is_some() {
+        if self.path.dead {
             return Ok(Arg::unknown());
         }
         let id = (def.unit.path.clone(), def.at);
@@ -168,7 +168,10 @@ impl<'a> Engine<'a, '_, '_> {
             return Ok(Arg::unknown());
         };
         self.contract(&def.name, cx, link.clone());
-        let key = signature(def, scope.as_ref(), this.as_ref(), args, self.epoch);
+        // What decides about this call decides about its writes as well.
+        let control = self.path.written();
+        let state = format!("{} {} {control:?}", self.epoch, self.later > 0);
+        let key = signature(def, scope.as_ref(), this.as_ref(), args, state);
         // Decisions of a repeated call are made anew.
         let mut shift = 0;
         let outcome = match key.as_ref().and_then(|k| self.memo.get(k)).cloned() {
@@ -191,7 +194,8 @@ impl<'a> Engine<'a, '_, '_> {
                 self.visited.push(def.clone());
                 let steps = std::mem::take(&mut self.steps);
                 let inputs = std::mem::take(&mut self.inputs);
-                let path = std::mem::take(&mut self.path);
+                let path = Path::under(control.clone());
+                let path = std::mem::replace(&mut self.path, path);
                 let handed = std::mem::take(&mut self.handed);
                 self.stack.push(id);
                 self.owner.push(def.name.clone());
@@ -208,22 +212,19 @@ impl<'a> Engine<'a, '_, '_> {
                 let path = std::mem::replace(&mut self.path, path);
                 self.handed = handed;
                 result?;
-                let mut value: Option<Arg> = None;
-                for next in frame.returns.take() {
-                    value = Some(match value {
-                        Some(old) => old.join(next),
-                        None => next,
-                    });
+                let mut returns = frame.returns.take();
+                let bare = def.call.arrow() && expression_body(&def.call);
+                if !(path.dead || bare) {
+                    returns.push((Arg::new(Val::Undefined), path.control()));
                 }
-                if path.dead.is_none() && !(def.call.arrow() && expression_body(&def.call)) {
-                    let end = Arg::new(Val::Undefined);
-                    value = Some(value.map_or(end.clone(), |v| v.join(end)));
-                }
+                let value = returned(returns, &control);
+                // Every call of a factory makes objects of its own.
+                let key = key.filter(|_| !creates(&value));
                 let outcome = Rc::new(Outcome {
                     steps,
                     inputs,
-                    value: value.unwrap_or_else(Arg::unknown),
-                    diverges: path.dead == Some(Exit::Throw) && !path.returned,
+                    value,
+                    diverges: path.fails(),
                     ids: first..self.activations + 1,
                     keep: (frame, args.to_vec()),
                     visited: self.visited[before..].to_vec(),
@@ -241,6 +242,9 @@ impl<'a> Engine<'a, '_, '_> {
         let mut suspended = false;
         // Only an await in the surrounding code sees a rejection.
         let settled = !is_async || matches!(usage, Use::Awaited | Use::Joined);
+        // Nobody here sees a rejection, so a failure only ends the call.
+        let swallowed = is_async && matches!(usage, Use::Discarded | Use::Value | Use::Settled);
+        let mut failing = false;
         for step in &outcome.steps {
             if self.steps.len() >= MAX_STEPS {
                 self.limited = true;
@@ -249,7 +253,7 @@ impl<'a> Engine<'a, '_, '_> {
             let mut step = step.clone();
             step.chain.insert(0, link.clone());
             let mut guards = cx.guards.clone();
-            step.once &= cx.once && !self.path.vague && !self.path.shaky && !later;
+            step.once &= cx.once && !self.path.vague && !later;
             for g in &self.path.after {
                 step.once &= push(&mut guards, g);
             }
@@ -263,27 +267,30 @@ impl<'a> Engine<'a, '_, '_> {
                 step.once &= push(&mut guards, &g);
             }
             step.guards = guards;
+            for (group, _) in &mut step.groups {
+                *group += if outcome.ids.contains(group) {
+                    shift
+                } else {
+                    0
+                };
+            }
             step.sure &= sure && !later;
             step.many |= cx.many;
-            step.caught |= cx.caught && settled;
+            step.caught |= cx.caught && settled || is_async && usage == Use::Settled;
             step.timing = cx.timing.or(step.timing);
             if later {
                 step.timing = step.timing.or(Some("iteration"));
             }
-            if is_async && suspended {
-                match usage {
-                    // The caller may return before the promise settles, and
-                    // does so as well if it rejects.
-                    Use::Discarded | Use::Value => {
-                        (step.sure, step.once) = (false, false);
-                        if usage == Use::Discarded {
-                            step.timing = step.timing.or(Some("not awaited"));
-                        }
-                    }
-                    Use::Awaited | Use::Joined | Use::Returned => {}
+            if swallowed && (suspended || failing) {
+                // The caller may also return before the promise settles.
+                (step.sure, step.once) = (false, false);
+                if suspended && usage == Use::Discarded {
+                    step.timing = step.timing.or(Some("not awaited"));
                 }
             }
+            step.late |= is_async && suspended;
             suspended |= step.kind == "await" && step.chain.len() == 2;
+            failing |= step.timing.is_none() && summary::can_fail(&step.kind);
             if !is_async || usage != Use::Discarded {
                 step.transaction = step.transaction.or_else(|| cx.transaction.clone());
             }
@@ -296,8 +303,8 @@ impl<'a> Engine<'a, '_, '_> {
         }
         if outcome.diverges && !later {
             match usage {
-                _ if !is_async => self.path.dead = Some(Exit::Throw),
-                Use::Awaited => self.path.dead = Some(Exit::Throw),
+                _ if !is_async => self.path.leave(Exit::Throw),
+                Use::Awaited => self.path.leave(Exit::Throw),
                 // The other calls of the list have started as well.
                 Use::Joined => self.rejected += 1,
                 _ => {}
@@ -403,7 +410,8 @@ impl<'a> Engine<'a, '_, '_> {
                     target: None,
                 };
                 let before = self.path.clone();
-                self.enter_call(
+                self.later += 1;
+                let result = self.enter_call(
                     &c.def.clone(),
                     c.scope.clone(),
                     c.this.clone(),
@@ -411,7 +419,9 @@ impl<'a> Engine<'a, '_, '_> {
                     link,
                     &cx.deferred(timing, many),
                     Use::Value,
-                )?;
+                );
+                self.later -= 1;
+                result?;
                 self.path = before;
                 let range = first..self.steps.len();
                 self.handed.push((c.clone(), timing, range));
@@ -447,6 +457,35 @@ impl<'a> Engine<'a, '_, '_> {
     }
 }
 
+/// The value of a call, with what decided between different returns.
+fn returned<'a>(all: Vec<(Arg<'a>, BTreeSet<String>)>, known: &BTreeSet<String>) -> Arg<'a> {
+    let same = all.windows(2).all(|w| w[0].0.identical(&w[1].0));
+    let mut control = BTreeSet::new();
+    let mut value: Option<Arg> = None;
+    for (next, fresh) in all {
+        control.extend(fresh);
+        value = Some(match value {
+            Some(old) => old.join(next),
+            None => next,
+        });
+    }
+    let mut value = value.unwrap_or_else(Arg::unknown);
+    if !same {
+        value.fresh.extend(control.difference(known).cloned());
+    }
+    value
+}
+
+/// The value may be, or lead to, an object that this call has made.
+fn creates(value: &Arg) -> bool {
+    match &value.val {
+        Val::Func(c) => c.scope.is_some(),
+        Val::Any(_) | Val::Object(Kind::Literal(_) | Kind::Request(_)) => true,
+        Val::Object(Kind::Promise(inner)) => creates(inner),
+        _ => false,
+    }
+}
+
 fn expression_body(call: &Callable) -> bool {
     matches!(call, Callable::Arrow(a) if a.expression)
 }
@@ -469,7 +508,7 @@ pub(super) fn identities<'a>(
     seen: &mut Vec<*const Shape<'a>>,
     out: &mut Vec<(String, Arg<'a>, bool)>,
 ) {
-    if let Val::Object(Kind::Literal(shape)) = &value.val {
+    if let Val::Object(Kind::Literal(shape) | Kind::Request(shape)) = &value.val {
         if seen.len() > 64 || seen.contains(&Rc::as_ptr(shape)) {
             return;
         }
@@ -519,9 +558,9 @@ fn signature<'a>(
     scope: Option<&Rc<Frame<'a>>>,
     this: Option<&Arg<'a>>,
     args: &[Arg<'a>],
-    epoch: usize,
+    state: String,
 ) -> Option<(String, u32, String)> {
-    let mut text = format!("{epoch}{:?}{}", scope.map(Rc::as_ptr), versions(scope));
+    let mut text = format!("{state}{:?}{}", scope.map(Rc::as_ptr), versions(scope));
     for a in this.into_iter().chain(args) {
         describe(a, &mut text)?;
     }
@@ -535,7 +574,7 @@ fn describe(a: &Arg, text: &mut String) -> Option<()> {
     let _ = match &a.val {
         Val::Func(c) => {
             let scope = c.scope.as_ref();
-            let at = (&c.def.unit.path, c.def.at, scope.map(Rc::as_ptr));
+            let at = (&c.def.unit.path, c.def.at, c.fixed, scope.map(Rc::as_ptr));
             let _ = write!(text, "|f{at:?}{}(", versions(scope));
             for part in c.this.iter().chain(&c.bound) {
                 describe(part, text)?;
@@ -557,6 +596,7 @@ fn describe(a: &Arg, text: &mut String) -> Option<()> {
                 }
                 Kind::Interface(u, n) => format!("t{}{n}", u.path),
                 Kind::Literal(shape) => format!("l{:p}", Rc::as_ptr(shape)),
+                Kind::Request(shape) => format!("r{:p}", Rc::as_ptr(shape)),
                 Kind::Namespace(p) => format!("n{p}"),
                 Kind::External(m, n) => format!("e{m}:{n}"),
             };

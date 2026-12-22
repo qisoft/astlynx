@@ -445,7 +445,7 @@ impl<'a> Engine<'a, '_, '_> {
             let this = self
                 .lexical_class(&unit, object.span())
                 .map(|(class, fixed)| match fixed {
-                    true => Arg::new(Val::Class(class)),
+                    true => class_value(&class),
                     false => {
                         let kind = Kind::Instance(class, true);
                         Arg::object(kind, "this".into(), Home::Receiver)
@@ -506,26 +506,41 @@ impl<'a> Engine<'a, '_, '_> {
         Ok(uses)
     }
 
-    /// Uses of an object-literal member such as `db.insert`.
+    /// Uses of an object member such as `db.insert`, defined in the literal or
+    /// assigned later.
     pub fn property_uses(&mut self, def: &Rc<Def<'a>>) -> Result<Option<Uses>> {
         let unit = &def.unit;
-        let holder = unit.sem.nodes().iter().find_map(|n| match n.kind() {
-            AstKind::ObjectProperty(p) if p.key.span().start == def.at => Some(n.id()),
+        let nodes = unit.sem.nodes();
+        let holder = nodes.iter().find_map(|n| match n.kind() {
+            AstKind::ObjectProperty(p) if p.key.span().start == def.at => Some((n.id(), None)),
+            AstKind::StaticMemberExpression(m)
+                if m.property.span.start == def.at
+                    && matches!(nodes.parent_kind(n.id()), AstKind::AssignmentExpression(_)) =>
+            {
+                Some((n.id(), Some(m.object.get_inner_expression())))
+            }
             _ => None,
         });
-        let Some(node) = holder else {
+        let Some((node, object)) = holder else {
             return Ok(None);
         };
-        let nodes = unit.sem.nodes();
-        let (_, parent) = unwrap_parent(unit, nodes.parent_id(node));
-        let AstKind::VariableDeclarator(v) = parent else {
-            return Ok(None);
+        let id = match object {
+            None => match unwrap_parent(unit, nodes.parent_id(node)).1 {
+                AstKind::VariableDeclarator(v) => {
+                    v.id.get_binding_identifier()
+                        .and_then(|id| id.symbol_id.get())
+                }
+                _ => return Ok(None),
+            },
+            Some(Expression::Identifier(id)) => unit.symbol(id),
+            Some(_) => None,
         };
-        let Some(id) =
-            v.id.get_binding_identifier()
-                .and_then(|id| id.symbol_id.get())
-        else {
-            return Ok(None);
+        let Some(id) = id else {
+            // Uses through an object that has no name here stay unknown.
+            return Ok(object.map(|_| Uses {
+                more: true,
+                ..Uses::default()
+            }));
         };
         let holder = self.symbol_uses(unit, id)?;
         let mut uses = Uses {

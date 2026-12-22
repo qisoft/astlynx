@@ -11,6 +11,8 @@ use tempfile::{tempdir, TempDir};
 mod agent;
 #[path = "cases/context.rs"]
 mod context;
+#[path = "cases/control.rs"]
+mod control;
 #[path = "cases/cross_check.rs"]
 mod cross_check;
 #[path = "cases/edit.rs"]

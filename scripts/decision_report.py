@@ -16,6 +16,7 @@ GATE = {
     "interval": 0.95,
     "rg_regression": 0.10,     # new may not cost this much more than rg
     "minimum_trials": 3,
+    "tolerance": 1e-9,         # the limits themselves pass, whatever their binary fraction
 }
 PROVIDERS = ("codex", "claude")
 GATE_ARMS = ("base", "new", "rg")
@@ -24,6 +25,8 @@ FROZEN = {
     "protocol": 1, "effort": "low", "seed": 20261221, "turns": 14, "actions": 4,
     "models": {"codex": "gpt-6.3-astra", "claude": "claude-sonnet-5-5"},
 }
+# The inspect build before this work, tree ea0c289a.
+BASE = "00eb3a244f693e463d4a4db61e74b230cc5789f960bf823b38beecc02ca373b0"
 METRICS = ("total", "uncached", "source_lines", "turns", "tool_calls", "elapsed_ms")
 
 
@@ -34,7 +37,7 @@ class Mismatch(ValueError):
 def merge(whole, part, path):
     """Extend one header by another. Tables may cover different names but must agree on shared ones."""
     for key, value in part.items():
-        if key in ("arms", "trials"):
+        if key in ("arms", "trials", "providers"):
             continue
         known = whole.setdefault(key, value)
         if isinstance(known, dict) and isinstance(value, dict):
@@ -219,7 +222,8 @@ def gate(rows, expected):
                   if expected[r["task"]] == "heldout"])
     for label, part in (("all tasks", data), ("held-out tasks", held)):
         result = compare(part, "new", "base")
-        checks[f"{label}: total tokens per success fall by 20% or more"] = result["total"]["change"] <= GATE["relative_total"]
+        checks[f"{label}: total tokens per success fall by 20% or more"] = (
+            result["total"]["change"] <= GATE["relative_total"] + GATE["tolerance"])
         checks[f"{label}: 95% interval of the change is below zero"] = result["total"]["high"] < 0
         checks[f"{label}: the saving remains without cache reads"] = result["uncached"]["change"] < 0
         checks[f"{label}: source lines per success fall"] = result["source_lines"]["change"] < 0
@@ -228,7 +232,7 @@ def gate(rows, expected):
             checks[f"{label}: {provider} accuracy is not lower"] = one["pass_new"] >= one["pass_base"]
             checks[f"{label}: {provider} unsafe answers do not increase"] = one["unsafe_new"] <= one["unsafe_base"]
         rg = compare(part, "new", "rg")["total"]["change"]
-        checks[f"{label}: not materially more expensive than rg"] = rg <= GATE["rg_regression"]
+        checks[f"{label}: not materially more expensive than rg"] = rg <= GATE["rg_regression"] + GATE["tolerance"]
     return checks, missing
 
 
@@ -276,6 +280,7 @@ def main():
         protocol = decision_tasks.load()
         checks, missing = gate(rows, {t["id"]: t["set"] for t in protocol})
         checks["the settings are those of the protocol"] = all(config[k] == v for k, v in FROZEN.items())
+        checks["base is the frozen inspect build"] = config["binaries"].get("base") == BASE
         checks["the journal was made with the current tasks"] = config["tasks"] == decision_tasks.digests(protocol)
         print()
         if missing:

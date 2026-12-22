@@ -25,7 +25,17 @@ impl<'a> Engine<'a, '_, '_> {
                 Home::Global,
             ));
         };
-        if let Some((_, arg)) = f.find(symbol) {
+        if let Some((frame, arg)) = f.find(symbol) {
+            if self.later > 0 && !Rc::ptr_eq(&frame, f) && f.unit.mutated(symbol) {
+                // The function around may have written it in the meantime.
+                let home = arg.home;
+                let id = id.name.to_string();
+                return Ok(arg.join(Arg {
+                    id,
+                    home,
+                    ..Arg::unknown()
+                }));
+            }
             return Ok(arg);
         }
         let value = self.symbol(&f.unit.clone(), symbol)?;
@@ -69,7 +79,7 @@ impl<'a> Engine<'a, '_, '_> {
     }
 
     pub(super) fn read(&mut self, cx: &Cx, input: Input<'a>) {
-        if self.path.dead.is_some() {
+        if self.path.dead {
             return;
         }
         let (home, id, link) = (input.home, input.id.clone(), input.site.clone());
@@ -103,7 +113,8 @@ impl<'a> Engine<'a, '_, '_> {
                     // Without the object neither the key nor a getter runs.
                     let text = compact(f.unit.slice(m.object().span()), 60);
                     let inner = cx.guarded(format!("{text} != null"));
-                    return self.aside(|e| e.selected(f, m, &object, &inner));
+                    let fresh = object.sources();
+                    return self.aside(&fresh, |e| e.selected(f, m, &object, &inner));
                 }
             }
         }
@@ -132,7 +143,9 @@ impl<'a> Engine<'a, '_, '_> {
                 for c in shape.any_getter() {
                     let link = self.link(&f.unit, m.span());
                     let inner = cx.guarded("the key selects an accessor");
-                    self.aside(|e| e.accessor(&c, object, &[], link, &inner))?;
+                    self.aside(&key.sources(), |e| {
+                        e.accessor(&c, object, &[], link, &inner)
+                    })?;
                 }
             }
             return Ok(out);
@@ -142,7 +155,7 @@ impl<'a> Engine<'a, '_, '_> {
     }
 
     /// Run a getter or setter. A throw in it is a throw of the access.
-    fn accessor(
+    pub(super) fn accessor(
         &mut self,
         c: &Rc<Closure<'a>>,
         object: &Arg<'a>,
@@ -186,7 +199,9 @@ impl<'a> Engine<'a, '_, '_> {
                     for c in &getters {
                         let link = self.link(&f.unit, span);
                         let inner = cx.guarded("the object has this accessor");
-                        let value = self.aside(|e| e.accessor(c, object, &[], link, &inner))?;
+                        let value = self.aside(&object.sources(), |e| {
+                            e.accessor(c, object, &[], link, &inner)
+                        })?;
                         out = out.join(value);
                     }
                     return Ok(out);
@@ -312,7 +327,7 @@ impl<'a> Engine<'a, '_, '_> {
         let mut name = member_name(m);
         if let MemberExpression::ComputedMemberExpression(c) = m {
             if let Val::Str(key) = self.expr(f, &c.expression, cx)?.val {
-                name = Some(key);
+                name = Some(key.to_string());
             }
         }
         Ok(Place::Member(m, object, name))
@@ -353,9 +368,11 @@ impl<'a> Engine<'a, '_, '_> {
                 }
             }
             AssignmentTarget::ObjectAssignmentTarget(t) => {
+                let mut taken = vec![];
                 for item in &t.properties {
                     match item {
                         AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) => {
+                            taken.push(Some(p.binding.name.to_string()));
                             let mut part = self.get(f, &value, &p.binding.name, p.span, cx)?;
                             if let Some(e) = &p.init {
                                 part = self.or_default(f, part, e, &p.binding.name, cx)?;
@@ -366,13 +383,16 @@ impl<'a> Engine<'a, '_, '_> {
                             if p.computed {
                                 self.expr(f, p.name.to_expression(), cx)?;
                             }
-                            let part = self.get(f, &value, &f.unit.key(&p.name), p.span, cx)?;
+                            let key = f.unit.key(&p.name);
+                            taken.push((!p.computed).then(|| key.clone()));
+                            let part = self.get(f, &value, &key, p.span, cx)?;
                             self.assign_default(f, &p.binding, part, kind, cx)?;
                         }
                     }
                 }
                 if let Some(rest) = &t.rest {
-                    self.assign(f, &rest.target, value.part("…"), kind, cx)?;
+                    let other = self.rest(f, &value, &taken, rest.span, cx)?;
+                    self.assign(f, &rest.target, other, kind, cx)?;
                 }
             }
             _ => {}
@@ -394,7 +414,9 @@ impl<'a> Engine<'a, '_, '_> {
             Some(true) => self.expr(f, other, cx),
             None => {
                 let guard = Guard::text(format!("{name} === undefined"));
-                let other = self.maybe(f, other, cx, guard)?;
+                let fresh = value.sources();
+                let mut other = self.maybe(f, other, cx, guard, &fresh, Use::Value)?;
+                other.fresh.extend(fresh);
                 // Keep the identity of the value for reports.
                 let id = (value.id.clone(), value.home);
                 let mut both = value.join(other);
@@ -446,6 +468,8 @@ impl<'a> Engine<'a, '_, '_> {
         span: Span,
         cx: &Cx,
     ) -> Result<()> {
+        let mut value = value;
+        value.fresh.extend(self.path.written());
         let (m, object, name) = match place {
             Place::Name(id) => {
                 self.write_name(f, id, value, kind, span, cx);
@@ -465,7 +489,9 @@ impl<'a> Engine<'a, '_, '_> {
                 let link = self.link(&f.unit, span);
                 let inner = cx.guarded("the object has this accessor");
                 let args = std::slice::from_ref(&value);
-                self.aside(|e| e.accessor(c, &object, args, link, &inner))?;
+                self.aside(&object.sources(), |e| {
+                    e.accessor(c, &object, args, link, &inner)
+                })?;
             }
             self.epoch += 1;
             match &name {
@@ -513,6 +539,8 @@ impl<'a> Engine<'a, '_, '_> {
         span: Span,
         cx: &Cx,
     ) {
+        let mut value = value;
+        value.fresh.extend(self.path.written());
         let home = match f.unit.symbol(id) {
             None => Home::Global,
             Some(symbol) => {

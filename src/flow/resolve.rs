@@ -306,7 +306,10 @@ impl<'a> Engine<'a, '_, '_> {
                 };
                 closure_of(Rc::new(def), None)
             }
-            AstKind::Class(c) => Arg::new(Val::Class(self.class_ref(unit, c))),
+            AstKind::Class(c) => Arg {
+                home,
+                ..class_value(&self.class_ref(unit, c))
+            },
             AstKind::ImportSpecifier(_)
             | AstKind::ImportDefaultSpecifier(_)
             | AstKind::ImportNamespaceSpecifier(_) => match self.imported(unit, id)? {

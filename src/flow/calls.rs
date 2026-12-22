@@ -82,12 +82,14 @@ impl<'a> Call<'a> {
     }
 }
 
-/// The call settles every promise of its argument list. True if one rejection
-/// is enough to reject it.
-fn joins(unit: &Unit, site: &Site) -> Option<bool> {
-    match unit.slice(site.callee.span()) {
-        "Promise.all" => Some(true),
-        "Promise.allSettled" => Some(false),
+/// How a call that settles a list of promises uses each of them.
+fn joins(unit: &Unit, site: &Site) -> Option<Use> {
+    let member = site.callee.get_inner_expression().as_member_expression()?;
+    let platform = matches!(member.object(), Expression::Identifier(id)
+        if id.name == "Promise" && unit.symbol(id).is_none());
+    match member.static_property_name()? {
+        "all" if platform => Some(Use::Joined),
+        "allSettled" if platform => Some(Use::Settled),
         _ => None,
     }
 }
@@ -134,44 +136,58 @@ impl<'a> Engine<'a, '_, '_> {
         } else {
             optional(site.callee)
         };
-        if let Some(gate) = gate {
-            let (value, fails) = self.quietly(|e| {
-                let value = e.expr(f, gate, &Cx::default())?;
-                Ok((value, e.path.dead == Some(Exit::Throw)))
-            })?;
-            match value.nullish() {
-                Some(true) => {
-                    self.expr(f, gate, cx)?;
-                    return Ok(Arg::new(Val::Undefined));
-                }
-                Some(false) => {}
-                None if matches!(value.val, Val::Func(_)) && value.exact => {}
-                None => {
-                    // The receiver runs before the check.
-                    self.gates.push((f.id, gate.span(), cx.clone()));
-                    let text = compact(unit.slice(gate.span()), 60);
-                    let inner = cx.guarded(format!("{text} != null"));
-                    let result = self.aside(|e| e.callee(f, site, &inner, usage));
-                    self.gates.pop();
-                    if fails && self.path.dead.is_none() {
-                        self.path.dead = Some(Exit::Throw);
-                    }
-                    return result.map(|v| v.join(Arg::new(Val::Undefined)));
-                }
+        let Some(gate) = gate else {
+            return self.callee(f, site, cx, usage);
+        };
+        // It runs once and before the check.
+        let target = if site.optional {
+            self.target(f, gate, cx)?
+        } else {
+            Target {
+                value: self.expr(f, gate, cx)?,
+                recv: None,
+                name: String::new(),
             }
+        };
+        let known = target.value.nullish();
+        if self.path.dead || known == Some(true) {
+            return Ok(Arg::new(Val::Undefined));
         }
-        self.callee(f, site, cx, usage)
+        let fresh = target.value.sources();
+        self.gates.push((f.clone(), gate.span(), target));
+        let result = if known == Some(false) {
+            self.callee(f, site, cx, usage)
+        } else {
+            let text = compact(unit.slice(gate.span()), 60);
+            let inner = cx.guarded(format!("{text} != null"));
+            let value = self.aside(&fresh, |e| e.callee(f, site, &inner, usage));
+            value.map(|mut value| {
+                value.fresh.extend(fresh);
+                value.join(Arg::new(Val::Undefined))
+            })
+        };
+        self.gates.pop();
+        result
     }
 
-    fn callee(
+    /// The result of a receiver that already ran.
+    pub(super) fn gated(&self, f: &Rc<Frame<'a>>, at: Span) -> Option<Target<'a>> {
+        let mut gates = self.gates.iter().rev();
+        let known = gates.find(|(frame, span, _)| Rc::ptr_eq(frame, f) && *span == at);
+        known.map(|(_, _, target)| target.clone())
+    }
+
+    /// Evaluate what is called, without the call.
+    fn target(
         &mut self,
         f: &Rc<Frame<'a>>,
-        site: Site<'a>,
+        callee: &'a Expression<'a>,
         cx: &Cx,
-        usage: Use,
-    ) -> Result<Arg<'a>> {
-        let unit = &f.unit;
-        let inner = site.callee.get_inner_expression();
+    ) -> Result<Target<'a>> {
+        if let Some(known) = self.gated(f, callee.span()) {
+            return Ok(known);
+        }
+        let inner = callee.get_inner_expression();
         let mut name = String::new();
         let (recv, value) = if let Expression::Super(_) = inner {
             (f.this.clone(), Arg::unknown())
@@ -192,7 +208,7 @@ impl<'a> Engine<'a, '_, '_> {
             let mut key = member_name(m);
             if let MemberExpression::ComputedMemberExpression(c) = m {
                 if let Val::Str(s) = self.expr(f, &c.expression, cx)?.val {
-                    key = Some(s);
+                    key = Some(s.to_string());
                 }
             }
             let value = match (&key, &object.val) {
@@ -207,6 +223,23 @@ impl<'a> Engine<'a, '_, '_> {
         } else {
             (None, self.expr(f, inner, cx)?)
         };
+        Ok(Target { value, recv, name })
+    }
+
+    fn callee(
+        &mut self,
+        f: &Rc<Frame<'a>>,
+        site: Site<'a>,
+        cx: &Cx,
+        usage: Use,
+    ) -> Result<Arg<'a>> {
+        let unit = &f.unit;
+        let inner = site.callee.get_inner_expression();
+        let Target {
+            value,
+            recv,
+            mut name,
+        } = self.target(f, site.callee, cx)?;
         let mut args = vec![];
         let settled = joins(unit, &site);
         let before = self.rejected;
@@ -220,11 +253,12 @@ impl<'a> Engine<'a, '_, '_> {
                     let value = match e.get_inner_expression() {
                         // Promise.all waits for the calls in its list.
                         Expression::ArrayExpression(list) if settled.is_some() => {
-                            let each = match usage {
-                                Use::Awaited => Use::Joined,
-                                other => other,
+                            let each = match (usage, settled) {
+                                (Use::Awaited, Some(each)) => each,
+                                (Use::Returned, Some(Use::Settled)) => Use::Settled,
+                                _ => usage,
                             };
-                            self.array(f, list, cx, each)?
+                            self.array(f, list, cx, each, true)?
                         }
                         _ => self.expr(f, e, cx)?,
                     };
@@ -239,7 +273,7 @@ impl<'a> Engine<'a, '_, '_> {
             }
         }
         // A throwing argument means that the call never happens.
-        if self.path.dead.is_some() {
+        if self.path.dead {
             return Ok(Arg::unknown());
         }
         let start = site.callee.span().start;
@@ -274,8 +308,8 @@ impl<'a> Engine<'a, '_, '_> {
         }
         let rejects = std::mem::replace(&mut self.rejected, before) > before;
         let result = self.dispatch(&call, value, cx, root(inner))?;
-        if rejects && settled == Some(true) && self.path.dead.is_none() {
-            self.path.dead = Some(Exit::Throw);
+        if rejects && settled == Some(Use::Joined) {
+            self.path.leave(Exit::Throw);
         }
         Ok(result)
     }
@@ -322,12 +356,16 @@ impl<'a> Engine<'a, '_, '_> {
                 }
                 return self.function(call, c, cx);
             }
-            Val::Any(choice) => return self.alternatives(call, &choice.clone(), cx, false),
+            Val::Any(choice) => {
+                let mut out = self.alternatives(call, &choice.clone(), cx, false)?;
+                out.fresh.extend(value.sources());
+                return Ok(out);
+            }
             Val::Class(class) if call.new => return self.construct(call, class.clone(), cx),
             Val::Undefined | Val::Null | Val::Bool(_) | Val::Num(_) | Val::Str(_) => {
                 let link = call.link.clone();
                 self.emit(cx, "error", "inferred", "callee is not a function", link);
-                self.path.dead.get_or_insert(Exit::Throw);
+                self.path.leave(Exit::Throw);
                 return Ok(Arg::unknown());
             }
             _ => {}
@@ -341,9 +379,10 @@ impl<'a> Engine<'a, '_, '_> {
             match call.name.as_str() {
                 "bind" => {
                     let mut next = Closure::new(c.def.clone(), c.scope.clone(), c.this.clone());
-                    if let (None, Some(this)) = (&next.this, call.arg(0)) {
-                        next.this = Some(this.clone());
+                    if !c.fixed && !c.def.call.arrow() {
+                        next.this = call.arg(0).cloned();
                     }
+                    next.fixed = true;
                     next.bound = c.given(call.args.get(1..).unwrap_or_default());
                     return Ok(Arg::new(Val::Func(Rc::new(next))));
                 }
@@ -354,7 +393,10 @@ impl<'a> Engine<'a, '_, '_> {
                         vec![Arg::new(Val::Rest)]
                     };
                     let args = c.given(&args);
-                    let this = call.arg(0).cloned().or(c.this.clone());
+                    let this = match c.fixed || c.def.call.arrow() {
+                        true => c.this.clone(),
+                        false => call.arg(0).cloned(),
+                    };
                     let link = call.link.clone();
                     return self.enter_call(
                         &c.def.clone(),
@@ -389,7 +431,10 @@ impl<'a> Engine<'a, '_, '_> {
                     )
                 }
                 Val::Object(Kind::Promise(_)) => return self.promise(call, cx),
-                Val::Object(Kind::Builtin) | Val::Str(_) | Val::Num(_) | Val::Bool(_) => {
+                Val::Object(Kind::Builtin | Kind::Request(_))
+                | Val::Str(_)
+                | Val::Num(_)
+                | Val::Bool(_) => {
                     return self.builtin(call, Method::from(&call.name), "mutation.array", cx)
                 }
                 _ => {}
@@ -507,27 +552,13 @@ impl<'a> Engine<'a, '_, '_> {
             identities(a, true, &mut vec![], &mut keys);
         }
         if kind == "network" {
-            let verb = call.name.to_ascii_uppercase();
-            let known = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"];
-            let options = call.args.iter().find_map(|a| match &a.val {
-                Val::Object(Kind::Literal(shape)) => {
-                    Some((shape.prop("method").map(|m| m.describe()), shape.is_open()))
-                }
-                _ => None,
-            });
-            let method = if known.contains(&verb.as_str()) {
-                verb
-            } else {
-                match options {
-                    Some((Some(Some(m)), _)) => m.trim_matches('"').to_ascii_uppercase(),
-                    Some((None, false)) => "GET".into(),
-                    None if call.args.len() < 2 => "GET".into(),
-                    _ => "unknown".into(),
-                }
+            out.insert("method".into(), json!(verb(call)));
+            let url = match call.arg(0).map(|a| &a.val) {
+                Some(Val::Object(Kind::Request(request))) => request.prop("url").map(|u| u.val),
+                known => known.cloned(),
             };
-            out.insert("method".into(), json!(method));
-            if let Some(Val::Str(url)) = call.arg(0).map(|a| &a.val) {
-                out.insert("url".into(), json!(compact(url, 80)));
+            if let Some(Val::Str(url)) = url {
+                out.insert("url".into(), json!(compact(&url, 80)));
             }
         }
         if let Some((key, value, always)) = keys.into_iter().next() {
@@ -665,7 +696,7 @@ impl<'a> Engine<'a, '_, '_> {
                 .peekable();
             Ok(acts.peek().is_some() && !acts.any(|s| summary::outside(&s.kind)))
         })?;
-        if hidden && self.path.dead.is_none() {
+        if hidden && !self.path.dead {
             let first = self.steps.len();
             self.effect(call, cx, &kind, "inferred", "call spelling model");
             if let Some(step) = self.steps.get_mut(first) {
@@ -763,7 +794,9 @@ impl<'a> Engine<'a, '_, '_> {
             .count()
             .saturating_sub(ALTERNATIVES);
         let more = more || omitted > 0;
-        self.report(call, all.iter().map(|c| &c.def), more);
+        if !all.is_empty() {
+            self.report(call, all.iter().map(|c| &c.def), more);
+        }
         let single = all.len() == 1 && choice.globals.is_empty() && !more;
         let mut out: Option<Arg> = None;
         let activation = self.activation();
@@ -788,7 +821,7 @@ impl<'a> Engine<'a, '_, '_> {
                 branch: i,
                 of: 0,
             };
-            let value = self.aside(|e| {
+            let value = self.aside(&BTreeSet::new(), |e| {
                 e.enter_call(
                     &c.def,
                     c.scope.clone(),
@@ -804,8 +837,13 @@ impl<'a> Engine<'a, '_, '_> {
                 None => value,
             });
         }
-        for path in &choice.globals {
-            let inner = cx.guarded(format!("{} is {path}", call.text));
+        for (i, path) in choice.globals.iter().enumerate() {
+            let inner = cx.under(Guard {
+                text: format!("{} is {path}", call.text),
+                at: Some((activation, 0)),
+                branch: ALTERNATIVES + i,
+                of: 0,
+            });
             if let Some(value) = self.global(call, path, &inner)? {
                 out = Some(match out {
                     Some(old) => old.join(value),
@@ -865,4 +903,35 @@ impl<'a> Engine<'a, '_, '_> {
         };
         self.alternatives(call, &choice, cx, more)
     }
+}
+
+/// The HTTP method of a request, as far as its arguments tell.
+fn verb(call: &Call) -> String {
+    let name = call.name.to_ascii_uppercase();
+    if ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"].contains(&name.as_str()) {
+        return name;
+    }
+    let unknown = || "unknown".to_owned();
+    // None if the options do not name a method.
+    let method = |shape: &Shape| match shape.prop("method").map(|m| m.val) {
+        Some(Val::Str(m)) => Some(m.to_ascii_uppercase()),
+        None | Some(Val::Undefined) if !shape.is_open() => None,
+        _ => Some(unknown()),
+    };
+    for (i, a) in call.args.iter().enumerate().rev() {
+        match &a.val {
+            Val::Object(Kind::Literal(shape)) => match method(shape) {
+                Some(method) => return method,
+                None => continue,
+            },
+            Val::Object(Kind::Request(shape)) => {
+                return method(shape).unwrap_or_else(|| "GET".into())
+            }
+            // The address alone asks for the default.
+            Val::Str(_) | Val::Object(Kind::Builtin) if i == 0 => {}
+            Val::Undefined if i > 0 => {}
+            _ => return unknown(),
+        }
+    }
+    "GET".into()
 }

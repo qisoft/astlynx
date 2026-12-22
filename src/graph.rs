@@ -217,7 +217,7 @@ impl Graph<'_> {
                     None => self.inspect(q, file, limit),
                 }
             }
-            "path" | "explain" => return self.trace(q, file, limit),
+            "path" | "explain" => return self.trace(q, file, None, limit),
             "effects" | "purity" | "determinism" | "idempotence" | "transactions"
             | "invariants" => return self.effects(name, None, file, false, None),
             _ => bail!("unsupported operation {op}"),
@@ -310,8 +310,11 @@ impl Graph<'_> {
             replayed |= again;
             deps.insert(symbol.clone());
             let module = project_only && symbol == "<module>" && chain.is_empty();
+            let start = trace.as_ref().and_then(|t| t.start.clone());
             let defs = if module {
                 vec![json!({"path":bound,"name":symbol})]
+            } else if let Some(start) = start.filter(|_| chain.is_empty()) {
+                vec![start]
             } else {
                 self.rows("definitions", &symbol, bound.as_deref().map(|p| (p, "")), 2)?
             };

@@ -398,8 +398,12 @@ fn parsed(v: &Value) -> String {
         out.push(format!("failure at step: {} already done", text.join("; ")));
     }
     for r in v["state_across_await"].as_array().into_iter().flatten() {
+        let again = match r["read_again"].is_object() {
+            true => format!(" (and again {})", at(&r["read_again"])),
+            false => String::new(),
+        };
         out.push(format!(
-            "state across await: {} read {}, await {}, written {}. Concurrent calls can interleave.",
+            "state across await: {} read {}{again}, await {}, written {}. Concurrent calls can interleave.",
             storage(strv(r, "resource"), strv(&r["read"], "path")),
             at(&r["read"]),
             at(&r["await"]),
@@ -858,21 +862,30 @@ fn plain(v: &Value) -> String {
     lines.join("\n")
 }
 
-/// Steps that happened before a failure. `?` marks steps that may not run.
+/// Steps that are done when another one fails. `?` marks steps that may not
+/// have run.
 fn done(after: &Value) -> String {
-    let mut runs: Vec<(u64, u64, bool)> = vec![];
+    let mut runs: Vec<(u64, u64, bool, &str)> = vec![];
     for a in after.as_array().into_iter().flatten() {
         let step = a["step"].as_u64().unwrap_or(0);
         let certain = a["certain"] == true;
         match runs.last_mut() {
-            Some((_, end, same)) if *end + 1 == step && *same == certain => *end = step,
-            _ => runs.push((step, step, certain)),
+            Some((_, end, same, why))
+                if *end + 1 == step && *same == certain && *why == strv(a, "why") =>
+            {
+                *end = step
+            }
+            _ => runs.push((step, step, certain, strv(a, "why"))),
         }
     }
     let text: Vec<_> = runs
         .iter()
-        .map(|(start, end, certain)| {
-            let mark = if *certain { "" } else { "?" };
+        .map(|(start, end, certain, why)| {
+            let mark = match (*certain, why.is_empty()) {
+                (true, _) => String::new(),
+                (_, true) => "?".into(),
+                _ => format!("? ({why})"),
+            };
             match end - start {
                 0 => format!("{start}{mark}"),
                 _ => format!("{start}-{end}{mark}"),

@@ -151,11 +151,32 @@ pub(crate) struct Sequence {
     pub awaits: Vec<Value>,
 }
 
-fn fallible(step: &Step) -> bool {
+pub(super) fn can_fail(kind: &str) -> bool {
     matches!(
-        step.kind.as_str(),
+        kind,
         "error" | "network" | "db.write" | "db.read" | "fs.read" | "fs.write" | "dispatch"
-    ) && !step.caught
+    )
+}
+
+/// Members of one promise list run at the same time.
+pub(super) const TOGETHER: &str = "same time";
+
+/// Why a step can be done although it is listed after another one, or the
+/// other way round.
+pub(super) fn overlap(a: &Step, b: &Step) -> Option<&'static str> {
+    let mut found = None;
+    for (group, member) in &a.groups {
+        let Some((_, other)) = b.groups.iter().find(|(id, _)| id == group) else {
+            continue;
+        };
+        if member != other {
+            return Some(TOGETHER);
+        }
+        if *member == control::ROUND {
+            found = Some("earlier round");
+        }
+    }
+    found
 }
 
 fn excluded(a: &Step, b: &Step) -> bool {
@@ -168,7 +189,15 @@ pub(crate) fn sequence(steps: &[Step]) -> Sequence {
     let mut rows = vec![];
     let mut failures: Vec<Value> = vec![];
     let mut awaits = vec![];
-    let mut done: Vec<(usize, &Step)> = vec![];
+    let lasting = |s: &Step| (durable(s) || shared(s)) && s.timing.is_none();
+    // Effects that stay, by the number of their row.
+    let kept: Vec<(usize, &Step)> = steps
+        .iter()
+        .filter(|s| visible(s))
+        .enumerate()
+        .filter(|(_, s)| lasting(s))
+        .map(|(i, s)| (i + 1, s))
+        .collect();
     // Shared state read before a suspension and written after it can be stale.
     let mut reads: BTreeMap<String, Vec<(&Step, Vec<&Step>)>> = BTreeMap::new();
     let mut n = 0;
@@ -197,20 +226,28 @@ pub(crate) fn sequence(steps: &[Step]) -> Sequence {
             && step.timing.is_none()
             && awaits.len() < 16
         {
-            let latest = resource
-                .and_then(|id| reads.get(&root(id)))
-                .and_then(|all| {
-                    // The write itself starts by reading its receiver.
-                    all.iter().rev().find(|(r, _)| {
-                        let (a, b) = (r.site(), step.site());
-                        let own = (&a.path, a.line, a.column) == (&b.path, b.line, b.column);
-                        (compound || !own) && !excluded(r, step)
-                    })
-                });
-            let wait = latest.and_then(|(_, waits)| waits.iter().find(|w| !excluded(w, step)));
-            if let (Some((read, _)), Some(wait)) = (latest, wait) {
-                awaits.push(json!({"resource":resource,"read":read.site().json(),
-                    "await":wait.site().json(),"write":step.site().json()}));
+            let mut latest = None;
+            let all = resource.and_then(|id| reads.get(&root(id)));
+            for (read, waits) in all.into_iter().flatten().rev() {
+                // The write itself starts by reading its receiver.
+                let (a, b) = (read.site(), step.site());
+                let own = (&a.path, a.line, a.column) == (&b.path, b.line, b.column);
+                let apart = excluded(read, step) || overlap(read, step) == Some(TOGETHER);
+                if own && !compound || apart {
+                    continue;
+                }
+                let latest = latest.get_or_insert(*read);
+                let Some(wait) = waits.iter().find(|w| !excluded(w, step)) else {
+                    // An older read may still supply the value.
+                    continue;
+                };
+                let mut row = json!({"resource":resource,"read":read.site().json(),
+                    "await":wait.site().json(),"write":step.site().json()});
+                if !std::ptr::eq(*latest, *read) {
+                    row["read_again"] = latest.site().json();
+                }
+                awaits.push(row);
+                break;
             }
         }
         if !visible(step) {
@@ -219,26 +256,31 @@ pub(crate) fn sequence(steps: &[Step]) -> Sequence {
         n += 1;
         let mut row = item(step);
         row["step"] = json!(n);
-        if fallible(step) && step.timing.is_none() {
-            let left: Vec<_> = done
+        if can_fail(&step.kind) && !step.caught && step.timing.is_none() {
+            let left: Vec<_> = kept
                 .iter()
                 .filter(|(_, d)| !excluded(d, step))
-                .map(|(i, d)| {
-                    let mut row = json!({"step":i,"kind":d.kind,"certain":d.sure});
+                .filter_map(|(i, d)| {
+                    let why = overlap(d, step);
+                    let before = *i < n && why != Some(TOGETHER);
+                    if !before && why.is_none() {
+                        return None;
+                    }
+                    let mut row = json!({"step":i,"kind":d.kind,"certain":before && d.sure});
+                    if let (false, Some(why)) = (before, why) {
+                        row["why"] = json!(why);
+                    }
                     // The spelling of a transaction does not prove a rollback,
                     // and events or requests are never part of one.
                     if d.transaction.is_some() && d.kind == "db.write" {
                         row["may_roll_back"] = json!(true);
                     }
-                    row
+                    Some(row)
                 })
                 .collect();
             if !left.is_empty() {
                 failures.push(json!({"step":n,"kind":step.kind,"after":left}));
             }
-        }
-        if (durable(step) || shared(step)) && step.timing.is_none() {
-            done.push((n, step));
         }
         rows.push(row);
     }

@@ -34,6 +34,8 @@ pub(crate) struct Closure<'a> {
     pub this: Option<Arg<'a>>,
     /// Leading arguments fixed by bind.
     pub bound: Vec<Arg<'a>>,
+    /// The receiver comes from bind. No later call can replace it.
+    pub fixed: bool,
 }
 impl<'a> Closure<'a> {
     pub fn new(def: Rc<Def<'a>>, scope: Option<Rc<Frame<'a>>>, this: Option<Arg<'a>>) -> Self {
@@ -42,6 +44,7 @@ impl<'a> Closure<'a> {
             scope,
             this,
             bound: vec![],
+            fixed: false,
         }
     }
     /// Calling either one does the same with the same bindings.
@@ -61,6 +64,7 @@ impl<'a> Closure<'a> {
             || (&self.def.unit.path, self.def.at) == (&other.def.unit.path, other.def.at)
                 && scope
                 && this
+                && self.fixed == other.fixed
                 && self.bound.len() == other.bound.len()
                 && self
                     .bound
@@ -82,6 +86,8 @@ pub(crate) struct Shape<'a> {
     order: RefCell<Vec<String>>,
     /// Other properties may exist.
     open: Cell<bool>,
+    /// Stands for an object that was not found. Nothing is ever known of it.
+    blind: bool,
     /// The object is one of these. Its own tables stay empty, so a change
     /// through any name of an object is visible through all of them.
     either: Vec<Rc<Shape<'a>>>,
@@ -90,8 +96,15 @@ impl<'a> Shape<'a> {
     pub fn unknown() -> Self {
         Self {
             open: Cell::new(true),
+            blind: true,
             ..Self::default()
         }
+    }
+    /// Objects can refer to each other. Nothing else would release them.
+    pub fn clear(&self) {
+        self.props.take();
+        self.getters.take();
+        self.setters.take();
     }
     fn one_of(all: [&Rc<Shape<'a>>; 2]) -> Self {
         let mut either: Vec<Rc<Shape<'a>>> = vec![];
@@ -103,7 +116,7 @@ impl<'a> Shape<'a> {
             for part in parts {
                 let known = either
                     .iter()
-                    .any(|p| Rc::ptr_eq(p, part) || p.blank() && part.blank());
+                    .any(|p| Rc::ptr_eq(p, part) || p.blind && part.blind);
                 if !known {
                     either.push(part.clone());
                 }
@@ -119,10 +132,6 @@ impl<'a> Shape<'a> {
             either,
             ..Self::default()
         }
-    }
-    /// Nothing at all is known about the object.
-    fn blank(&self) -> bool {
-        self.open.get() && self.order.borrow().is_empty() && self.either.is_empty()
     }
     /// Other properties than the named ones may exist.
     pub fn is_open(&self) -> bool {
@@ -218,6 +227,9 @@ impl<'a> Shape<'a> {
             }
             return;
         }
+        if self.blind {
+            return;
+        }
         self.getters.borrow_mut().remove(name);
         self.setters.borrow_mut().remove(name);
         self.listed(name);
@@ -262,6 +274,8 @@ pub(crate) enum Kind<'a> {
     Instance(Rc<ClassRef<'a>>, bool),
     /// Declared by a type that only names a shape.
     Interface(Rc<Unit<'a>>, String),
+    /// A platform request with its known options.
+    Request(Rc<Shape<'a>>),
     Literal(Rc<Shape<'a>>),
     Namespace(String),
     External(String, String),
@@ -274,7 +288,7 @@ pub(crate) enum Val<'a> {
     Null,
     Bool(bool),
     Num(f64),
-    Str(String),
+    Str(Rc<str>),
     Func(Rc<Closure<'a>>),
     /// Any number of further arguments.
     Rest,
@@ -282,6 +296,16 @@ pub(crate) enum Val<'a> {
     Any(Rc<Choice<'a>>),
     Class(Rc<ClassRef<'a>>),
     Object(Kind<'a>),
+}
+
+impl Val<'_> {
+    /// A longer text is known to be a text only.
+    pub fn text(text: &str) -> Self {
+        match text.len() > MAX_TEXT {
+            true => Val::Object(Kind::Builtin),
+            false => Val::Str(text.into()),
+        }
+    }
 }
 
 /// Implementations or objects behind one value that are followed.
@@ -342,6 +366,7 @@ impl<'a> Arg<'a> {
             Val::Num(n) => *n != 0.0 && !n.is_nan(),
             Val::Str(s) => !s.is_empty(),
             Val::Func(_) | Val::Class(_) => true,
+            Val::Object(Kind::Request(_)) => true,
             Val::Object(
                 Kind::Unknown | Kind::Builtin | Kind::Interface(..) | Kind::External(..),
             ) => return None,
@@ -393,7 +418,7 @@ impl<'a> Arg<'a> {
         self.exact || matches!(self.val, Val::Object(Kind::Builtin))
     }
     /// Provably the same value.
-    fn identical(&self, other: &Self) -> bool {
+    pub fn identical(&self, other: &Self) -> bool {
         match (&self.val, &other.val) {
             (Val::Func(a), Val::Func(b)) => Rc::ptr_eq(a, b),
             (Val::Object(Kind::Literal(a)), Val::Object(Kind::Literal(b))) => Rc::ptr_eq(a, b),
@@ -428,13 +453,14 @@ impl<'a> Arg<'a> {
             Val::Null => "null".into(),
             Val::Bool(b) => b.to_string(),
             Val::Num(n) => n.to_string(),
-            Val::Str(s) => json!(s).to_string(),
+            Val::Str(s) => json!(**s).to_string(),
             Val::Func(f) if !f.def.name.is_empty() => format!("function {}", f.def.name),
             _ if !self.id.is_empty() => self.id.clone(),
             _ => return None,
         })
     }
-    /// Combine two values of which at least one is a known function.
+    /// Combine two values of which at least one is a known function, or two
+    /// built-in functions with an effect.
     fn choice(&self, other: &Self) -> Option<Choice<'a>> {
         let mut out = Choice::default();
         for a in [self, other] {
@@ -446,13 +472,19 @@ impl<'a> Arg<'a> {
                     out.open |= c.open;
                 }
                 Val::Undefined | Val::Null => {}
-                Val::Unknown if a.home == Home::Global && !a.id.is_empty() => {
+                Val::Unknown | Val::Object(Kind::Unknown)
+                    if a.home == Home::Global && !a.id.is_empty() =>
+                {
                     out.globals.push(a.id.clone());
                 }
                 _ => out.open = true,
             }
         }
-        if out.functions.is_empty() {
+        let acts = |name: &String| {
+            builtin::global(name, 1).is_some_and(|kind| !kind.is_empty())
+                || builtin::scheduler(name).is_some()
+        };
+        if out.functions.is_empty() && !out.globals.iter().any(acts) {
             return None;
         }
         let mut functions: Vec<Rc<Closure>> = vec![];

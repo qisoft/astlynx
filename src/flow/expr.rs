@@ -16,28 +16,32 @@ impl<'a> Engine<'a, '_, '_> {
         self.used(f, e, cx, Use::Value)
     }
 
+    /// Evaluate one alternative of an expression.
     pub(super) fn maybe(
         &mut self,
         f: &Rc<Frame<'a>>,
         e: &'a Expression<'a>,
         cx: &Cx,
         guard: Guard,
+        fresh: &BTreeSet<String>,
+        usage: Use,
     ) -> Result<Arg<'a>> {
-        self.aside(|engine| engine.expr(f, e, &cx.under(guard)))
+        self.aside(fresh, |engine| engine.used(f, e, &cx.under(guard), usage))
     }
 
-    /// Run something that may not happen. A throw in it ends nothing here.
+    /// Run something that may not happen. A throw in it ends nothing here. The
+    /// sources decide whether it runs.
     pub(super) fn aside(
         &mut self,
+        fresh: &BTreeSet<String>,
         run: impl FnOnce(&mut Self) -> Result<Arg<'a>>,
     ) -> Result<Arg<'a>> {
         let before = self.path.clone();
         let mut value = Arg::unknown();
-        let end = self.arm(&before, |engine| {
+        self.arm(&before, fresh, |engine| {
             value = run(engine)?;
             Ok(())
         })?;
-        self.path.shaky |= end.shaky;
         Ok(value)
     }
 
@@ -48,26 +52,17 @@ impl<'a> Engine<'a, '_, '_> {
         cx: &Cx,
         usage: Use,
     ) -> Result<Arg<'a>> {
+        // The receiver of an optional call ran before its check.
+        if let Some(known) = self.gated(f, e.span()) {
+            return Ok(known.value);
+        }
         self.work += 1;
         if self.nest >= MAX_NEST || self.work > MAX_WORK {
             self.limited = true;
             return Ok(Arg::unknown());
         }
-        // The receiver of an optional call runs before its check.
-        let gate = self
-            .gates
-            .iter()
-            .rposition(|(id, span, _)| *id == f.id && *span == e.span());
         self.nest += 1;
-        let result = match gate {
-            Some(i) => {
-                let gates = self.gates.split_off(i);
-                let result = self.evaluate(f, e, &gates[0].2.clone(), usage);
-                self.gates.extend(gates);
-                result
-            }
-            None => self.evaluate(f, e, cx, usage),
-        };
+        let result = self.evaluate(f, e, cx, usage);
         self.nest -= 1;
         result
     }
@@ -83,13 +78,13 @@ impl<'a> Engine<'a, '_, '_> {
             Expression::BooleanLiteral(v) => Arg::new(Val::Bool(v.value)),
             Expression::NullLiteral(_) => Arg::new(Val::Null),
             Expression::NumericLiteral(v) => Arg::new(Val::Num(v.value)),
-            Expression::StringLiteral(v) => Arg::new(Val::Str(v.value.to_string())),
+            Expression::StringLiteral(v) => Arg::new(Val::text(&v.value)),
             Expression::BigIntLiteral(_) => Arg::unknown(),
             Expression::RegExpLiteral(_) => Arg::new(Val::Object(Kind::Builtin)),
             Expression::TemplateLiteral(t) => {
                 if let (true, Some(q)) = (t.expressions.is_empty(), t.quasis.first()) {
                     let text = q.value.cooked.as_ref().unwrap_or(&q.value.raw);
-                    return Ok(Arg::new(Val::Str(text.to_string())));
+                    return Ok(Arg::new(Val::text(text)));
                 }
                 let mut out = Arg::new(Val::Object(Kind::Builtin));
                 let mut text = Some(String::new());
@@ -100,7 +95,7 @@ impl<'a> Engine<'a, '_, '_> {
                     let Some(e) = t.expressions.get(i) else { break };
                     let value = self.expr(f, e, cx)?;
                     text = text.and_then(|text| match &value.val {
-                        Val::Str(s) => Some(text + s),
+                        Val::Str(s) => Some(text + &**s),
                         Val::Num(n) => Some(format!("{text}{n}")),
                         _ => None,
                     });
@@ -108,7 +103,7 @@ impl<'a> Engine<'a, '_, '_> {
                     out.fresh.extend(value.sources());
                 }
                 if let Some(text) = text {
-                    out.val = Val::Str(text);
+                    out.val = Val::text(&text);
                 }
                 out
             }
@@ -130,22 +125,22 @@ impl<'a> Engine<'a, '_, '_> {
             Expression::MetaProperty(_) => {
                 Arg::object(Kind::Builtin, "import.meta".into(), Home::Global)
             }
-            Expression::ArrayExpression(a) => self.array(f, a, cx, Use::Value)?,
+            Expression::ArrayExpression(a) => self.array(f, a, cx, Use::Value, false)?,
             Expression::ObjectExpression(o) => {
-                let shape = Shape::default();
+                let shape = self.shape();
                 let mut fresh = BTreeSet::new();
                 for p in &o.properties {
                     match p {
                         ObjectPropertyKind::SpreadProperty(s) => {
                             let value = self.expr(f, &s.argument, cx)?;
                             fresh.extend(value.sources());
-                            self.spread(f, &shape, &value, s.span, cx)?;
+                            self.spread(f, &shape, &value, &[], s.span, cx)?;
                         }
                         ObjectPropertyKind::ObjectProperty(p) => {
                             let mut name = Some(f.unit.key(&p.key));
                             if p.computed {
                                 name = match self.expr(f, p.key.to_expression(), cx)?.val {
-                                    Val::Str(s) => Some(s),
+                                    Val::Str(s) => Some(s.to_string()),
                                     _ => None,
                                 };
                             }
@@ -191,7 +186,7 @@ impl<'a> Engine<'a, '_, '_> {
                         }
                     }
                 }
-                let mut out = self.fresh_object(f, Kind::Literal(Rc::new(shape)), o.span, "object");
+                let mut out = self.fresh_object(f, Kind::Literal(shape), o.span, "object");
                 out.fresh = fresh;
                 out
             }
@@ -223,14 +218,7 @@ impl<'a> Engine<'a, '_, '_> {
             }
             Expression::ClassExpression(c) => {
                 self.class_effects(f, c, cx)?;
-                Arg::new(Val::Class(Rc::new(ClassRef {
-                    unit: f.unit.clone(),
-                    name: c
-                        .id
-                        .as_ref()
-                        .map_or_else(String::new, |i| i.name.to_string()),
-                    class: c,
-                })))
+                Arg::new(Val::Class(self.class_ref(&f.unit, c)))
             }
             Expression::AssignmentExpression(a) => {
                 let logical = a.operator.is_logical();
@@ -272,12 +260,19 @@ impl<'a> Engine<'a, '_, '_> {
                         Some(true) => set(self, cx),
                         None => {
                             let inner = cx.guarded(guard);
-                            let new = self.aside(|e| set(e, &inner))?;
+                            let fresh = old.sources();
+                            let mut new = self.aside(&fresh, |e| set(e, &inner))?;
+                            new.fresh.extend(fresh);
                             Ok(old.join(new))
                         }
                     };
                 }
-                let mut value = self.expr(f, &a.right, cx)?;
+                // The assigned value is awaited or returned as well.
+                let right = match usage {
+                    Use::Discarded => Use::Value,
+                    other => other,
+                };
+                let mut value = self.used(f, &a.right, cx, right)?;
                 if let Some(op) = a.operator.to_binary_operator() {
                     let mut out = Arg::new(binary(op, &old, &value));
                     out.fresh = old.sources();
@@ -369,7 +364,7 @@ impl<'a> Engine<'a, '_, '_> {
                 };
                 match known {
                     Some(false) => left,
-                    Some(true) => self.expr(f, &l.right, cx)?,
+                    Some(true) => self.used(f, &l.right, cx, usage)?,
                     None => {
                         let text = condition(&f.unit, &l.left);
                         let [yes, no] = decision(f, l.left.span(), &text);
@@ -378,7 +373,9 @@ impl<'a> Engine<'a, '_, '_> {
                             LogicalOperator::Or => no,
                             LogicalOperator::Coalesce => Guard::text(format!("{text} == null")),
                         };
-                        let right = self.maybe(f, &l.right, cx, guard)?;
+                        let fresh = left.sources();
+                        let mut right = self.maybe(f, &l.right, cx, guard, &fresh, usage)?;
+                        right.fresh.extend(fresh);
                         left.join(right)
                     }
                 }
@@ -388,25 +385,45 @@ impl<'a> Engine<'a, '_, '_> {
                 match test.truth() {
                     Some(true) => {
                         self.prune(f, c.alternate.span(), &c.test, true);
-                        self.expr(f, &c.consequent, cx)?
+                        self.used(f, &c.consequent, cx, usage)?
                     }
                     Some(false) => {
                         self.prune(f, c.consequent.span(), &c.test, false);
-                        self.expr(f, &c.alternate, cx)?
+                        self.used(f, &c.alternate, cx, usage)?
                     }
                     None => {
                         let guard = condition(&f.unit, &c.test);
                         let [taken, other] = decision(f, c.test.span(), &guard);
-                        let yes = self.maybe(f, &c.consequent, cx, taken)?;
-                        let no = self.maybe(f, &c.alternate, cx, other)?;
-                        yes.join(no)
+                        let fresh = test.sources();
+                        let before = self.path.clone();
+                        let mut both = vec![];
+                        let mut ends = vec![];
+                        for (e, guard) in [(&c.consequent, taken), (&c.alternate, other)] {
+                            ends.push(self.arm(&before, &fresh, |engine| {
+                                both.push(engine.used(f, e, &cx.under(guard), usage)?);
+                                Ok(())
+                            })?);
+                        }
+                        let (no, yes) = (ends.pop().unwrap(), ends.pop().unwrap());
+                        self.merge(yes, no, None);
+                        let (no, yes) = (both.pop().unwrap(), both.pop().unwrap());
+                        let same = yes.identical(&no);
+                        let mut value = yes.join(no);
+                        if !same {
+                            value.fresh.extend(fresh);
+                        }
+                        value
                     }
                 }
             }
             Expression::SequenceExpression(s) => {
                 let mut last = Arg::unknown();
-                for e in &s.expressions {
-                    last = self.expr(f, e, cx)?;
+                for (i, e) in s.expressions.iter().enumerate() {
+                    let usage = match i + 1 == s.expressions.len() {
+                        true => usage,
+                        false => Use::Discarded,
+                    };
+                    last = self.used(f, e, cx, usage)?;
                 }
                 last
             }
@@ -462,22 +479,78 @@ impl<'a> Engine<'a, '_, '_> {
         })
     }
 
+    /// The steps of a list of promises belong to calls that overlap.
     pub(super) fn array(
         &mut self,
         f: &Rc<Frame<'a>>,
         a: &'a ArrayExpression<'a>,
         cx: &Cx,
         usage: Use,
+        overlap: bool,
     ) -> Result<Arg<'a>> {
         let mut out = self.fresh_object(f, Kind::Array, a.span, "array");
-        for item in &a.elements {
+        let start = self.steps.len();
+        let group = self.activation();
+        for (i, item) in a.elements.iter().enumerate() {
+            let first = self.steps.len();
             let value = match item {
                 ArrayExpressionElement::SpreadElement(s) => self.expr(f, &s.argument, cx)?,
                 ArrayExpressionElement::Elision(_) => continue,
                 _ => self.used(f, item.to_expression(), cx, usage)?,
             };
             out.fresh.extend(value.sources());
+            if overlap {
+                for step in &mut self.steps[first..] {
+                    step.groups.push((group, i));
+                }
+            }
         }
+        if overlap {
+            self.interleave(start);
+        }
+        Ok(out)
+    }
+
+    /// Every call of a list runs up to its first suspension before any of them
+    /// goes on.
+    fn interleave(&mut self, start: usize) {
+        let own = |s: &Step| s.kind == "await" && s.chain.len() == 1;
+        let from = self.steps[start..].iter().rposition(own);
+        let from = start + from.map_or(0, |i| i + 1);
+        let all = self.steps.split_off(from);
+        let (late, first): (Vec<_>, Vec<_>) = all.into_iter().partition(|s| s.late);
+        self.steps.extend(first);
+        self.steps.extend(late);
+        self.handed.retain(|(_, _, range)| range.end <= from);
+    }
+
+    /// A new object literal.
+    pub(super) fn shape(&mut self) -> Rc<Shape<'a>> {
+        let shape = Rc::new(Shape::default());
+        self.shapes.push(shape.clone());
+        shape
+    }
+
+    /// The object behind `...rest`. A key without a name was computed.
+    pub(super) fn rest(
+        &mut self,
+        f: &Rc<Frame<'a>>,
+        value: &Arg<'a>,
+        taken: &[Option<String>],
+        span: Span,
+        cx: &Cx,
+    ) -> Result<Arg<'a>> {
+        if !matches!(value.val, Val::Object(Kind::Literal(_))) {
+            return Ok(value.part("…"));
+        }
+        let shape = self.shape();
+        let known: Vec<_> = taken.iter().flatten().map(String::as_str).collect();
+        self.spread(f, &shape, value, &known, span, cx)?;
+        if known.len() < taken.len() {
+            shape.blur();
+        }
+        let mut out = self.fresh_object(f, Kind::Literal(shape), span, "rest");
+        out.fresh = value.sources();
         Ok(out)
     }
 
@@ -508,12 +581,13 @@ impl<'a> Engine<'a, '_, '_> {
         Ok(())
     }
 
-    /// Copy the properties of `value` over those of a new object.
+    /// Copy the properties of `value`, except some, over those of a new object.
     pub(super) fn spread(
         &mut self,
         f: &Rc<Frame<'a>>,
         shape: &Shape<'a>,
         value: &Arg<'a>,
+        except: &[&str],
         span: Span,
         cx: &Cx,
     ) -> Result<()> {
@@ -529,6 +603,9 @@ impl<'a> Engine<'a, '_, '_> {
             shape.blur();
         }
         for name in source.names() {
+            if except.contains(&name.as_str()) {
+                continue;
+            }
             let mut next = self.get(f, value, &name, span, cx)?;
             if !value.exact {
                 // The object may be absent, as in ...(x && {a: 1}).
@@ -668,7 +745,7 @@ pub(super) fn binary<'a>(op: BinaryOperator, a: &Arg<'a>, b: &Arg<'a>) -> Val<'a
                 if x.len() + y.len() > MAX_TEXT {
                     return Val::Object(Kind::Builtin);
                 }
-                return Val::Str(format!("{x}{y}"));
+                return Val::text(&format!("{x}{y}"));
             }
             Some(x == y)
         }

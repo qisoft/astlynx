@@ -17,6 +17,7 @@ use std::{
 mod builtin;
 mod calls;
 pub(crate) mod card;
+mod control;
 mod enter;
 mod expr;
 mod library;
@@ -30,6 +31,7 @@ mod types;
 mod unit;
 mod value;
 mod walk;
+use control::{Exit, Label, Path};
 pub(crate) use summary::label;
 pub(crate) use unit::{Pool, Unit, Units};
 pub(crate) use value::*;
@@ -107,7 +109,8 @@ pub(crate) struct Frame<'a> {
     parent: Option<Rc<Frame<'a>>>,
     binds: RefCell<HashMap<SymbolId, Arg<'a>>>,
     this: Option<Arg<'a>>,
-    returns: RefCell<Vec<Arg<'a>>>,
+    /// Returned values and what decided about each return.
+    returns: RefCell<Vec<(Arg<'a>, BTreeSet<String>)>>,
     active: Cell<bool>,
     module: bool,
     /// Grows with every change of a binding.
@@ -194,6 +197,11 @@ pub(crate) struct Step {
     pub scope: Option<Home>,
     /// Exact callee text and method name of an unresolved call.
     pub callee: Option<(String, String)>,
+    /// Runs after a suspension of the call that contains it.
+    pub late: bool,
+    /// Groups of steps without a fixed order, with the member it belongs to:
+    /// the calls of a promise list, or the rounds of a loop.
+    pub groups: Vec<(usize, usize)>,
     pub data: Map<String, Value>,
 }
 impl Step {
@@ -286,30 +294,6 @@ impl Cx {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Exit {
-    Return,
-    Throw,
-    /// Leaves the nearest loop or switch.
-    Break,
-    /// Leaves the round of a loop, or more than the nearest construct.
-    Skip,
-}
-
-/// Reachability of the next statement in the current activation.
-#[derive(Clone, Default)]
-struct Path {
-    dead: Option<Exit>,
-    returned: bool,
-    broken: bool,
-    skipped: bool,
-    /// Something before may have failed inside a try block with a handler.
-    shaky: bool,
-    after: Vec<Guard>,
-    /// An earlier exit is not covered by `after`.
-    vague: bool,
-}
-
 /// False if the guard had to be dropped.
 fn push(guards: &mut Vec<Guard>, guard: &Guard) -> bool {
     if guard.text.is_empty() {
@@ -323,6 +307,14 @@ fn push(guards: &mut Vec<Guard>, guard: &Guard) -> bool {
         guards.push(guard.clone());
     }
     room
+}
+
+/// What a call goes to: the value, its receiver and the name.
+#[derive(Clone)]
+struct Target<'a> {
+    value: Arg<'a>,
+    recv: Option<Arg<'a>>,
+    name: String,
 }
 
 /// A function given to other code, when it runs and its steps.
@@ -372,8 +364,14 @@ pub(crate) struct Engine<'a, 'g, 'db> {
     nest: usize,
     work: usize,
     silent: usize,
-    /// Receivers of optional calls, which run before the check.
-    gates: Vec<(usize, Span, Cx)>,
+    /// Receivers of optional links, which run once and before the check.
+    gates: Vec<(Rc<Frame<'a>>, Span, Target<'a>)>,
+    labels: Vec<Label>,
+    /// Set inside of code that runs again or later. Other code can have
+    /// changed what this walk still remembers.
+    later: usize,
+    /// Literals of the walk. They can refer to each other.
+    shapes: Vec<Rc<Shape<'a>>>,
     /// Classes whose instances are being initialized.
     building: Vec<(String, u32)>,
     /// Exports that are being resolved.
@@ -396,6 +394,9 @@ impl Drop for Engine<'_, '_, '_> {
         for frame in &self.live {
             frame.binds.take();
             frame.returns.take();
+        }
+        for shape in &self.shapes {
+            shape.clear();
         }
     }
 }
@@ -432,6 +433,9 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
             work: 0,
             silent: 0,
             gates: vec![],
+            labels: vec![],
+            later: 0,
+            shapes: vec![],
             building: vec![],
             exporting: HashSet::new(),
             memo: Memo::new(),
@@ -451,11 +455,11 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
     pub fn run(&mut self, code: &Rc<Closure<'a>>) -> Result<()> {
         let def = &code.def;
         let own = def.class.as_ref().map(|c| {
-            Arg::object(
-                Kind::Instance(c.clone(), true),
-                "this".into(),
-                Home::Receiver,
-            )
+            if members::fixed(c, def.at) {
+                return members::class_value(c);
+            }
+            let kind = Kind::Instance(c.clone(), true);
+            Arg::object(kind, "this".into(), Home::Receiver)
         });
         let frame = self.enter(def, code.scope.clone(), code.this.clone().or(own));
         self.stack.push((def.unit.path.clone(), def.at));
@@ -471,7 +475,7 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
         // Closures handed to the caller can still run afterwards.
         let returned = frame.returns.take();
         self.path = Path::default();
-        for value in returned {
+        for (value, _) in returned {
             self.release(&value, "returned_callback", &cx, 0)?;
         }
         frame.active.set(false);
@@ -539,7 +543,7 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
         reason: impl Into<String>,
         link: Link,
     ) -> Option<&mut Step> {
-        if self.path.dead.is_some() {
+        if self.path.dead {
             return None;
         }
         if self.steps.len() >= MAX_STEPS {
@@ -547,7 +551,7 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
             return None;
         }
         let mut guards = cx.guards.clone();
-        let mut once = cx.once && !self.path.vague && !self.path.shaky;
+        let mut once = cx.once && !self.path.vague;
         for g in &self.path.after {
             once &= push(&mut guards, g);
         }
@@ -565,17 +569,15 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
             transaction: cx.transaction.clone(),
             scope: None,
             callee: None,
+            late: false,
+            groups: vec![],
             data: Map::new(),
         });
         self.steps.last_mut()
     }
 
     fn sure(&self, cx: &Cx) -> bool {
-        cx.sure
-            && !self.path.returned
-            && !self.path.broken
-            && !self.path.skipped
-            && !self.path.shaky
+        cx.sure && self.path.sure()
     }
 
     /// Evaluate without recording. For lazily needed module constants.

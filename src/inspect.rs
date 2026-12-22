@@ -562,6 +562,7 @@ impl graph::Graph<'_> {
             let trace = self.trace(
                 &json!({"op":"explain","name":name}),
                 Some(path.to_owned()),
+                Some(d),
                 500,
             )?;
             if trace["incomplete"] == true || trace["output_limited"] == true {

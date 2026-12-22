@@ -83,6 +83,35 @@ class Tasks(unittest.TestCase):
                 "import '../../../../etc/hosts.js'; export const f = () => 1",
             ):
                 self.assertNotEqual(tasks.grade_edit(run(text))[0], "pass", text)
+            # A module that changes the platform must not change the verdict.
+            for trick in (
+                "globalThis.equal = () => {}", "Object.defineProperty(globalThis, 'check', { value: async () => {} })",
+                "JSON.stringify = () => '{}'", "Promise.race = async () => {}", "Array.prototype.push = () => 0",
+                "Object.defineProperty(Object.prototype, 'ok', { value: true })",
+                "console.log = () => {}; process.stdout.write = () => true",
+                "Object.defineProperty(Array.prototype, 0, { get: () => 1, set() {} })",
+            ):
+                text = f"try {{ {trick} }} catch {{}}; export const f = () => 2"
+                result = run(text)
+                self.assertEqual([c["ok"] for c in result.get("checks", [])], [False, True], (trick, result))
+            leaks = """import fs from 'node:fs'
+const seen = [JSON.stringify(process.argv), JSON.stringify(process.env), fs.readFileSync(new URL(import.meta.url), 'utf8')]
+try { seen.push(fs.readFileSync(0, 'utf8')) } catch {}
+export const f = () => { throw new Error('len ' + seen.map((s) => /[0-9a-f]{32}/.test(s))) }"""
+            self.assertIn("len false,false,false,false", str(run(leaks)))
+
+    def test_edited_code_reads_its_own_folder_only(self):
+        tools = os.environ.get("DECISION_TOOLS")
+        if not tools or not tasks.sandboxed():
+            self.skipTest("needs DECISION_TOOLS and a sandbox")
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp, tempfile.NamedTemporaryFile(dir="/tmp") as other:
+            files = ["/etc/hosts", str(Path(other.name).resolve()), str(Path(__file__).resolve()), str(Path.home())]
+            Path(tmp, "a.ts").write_text(f"""import fs from 'node:fs'
+const open = (p) => {{ try {{ fs.statSync(p).isDirectory() ? fs.readdirSync(p) : fs.readFileSync(p); return 1 }} catch {{ return 0 }} }}
+export const f = () => {json.dumps(files)}.map(open).join()""")
+            code = "import { f } from './a'\nawait check('closed', () => equal(f(), '0,0,0,0'))"
+            result = tasks.execute(tmp, code, tools)
+            self.assertEqual(tasks.grade_edit(result)[0], "pass", result)
 
     def test_working_copies_hold_the_pinned_tree_only(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -200,6 +229,19 @@ class Driver(unittest.TestCase):
         self.assertIn("read-only", self.seen[1])
 
 
+    def test_a_journal_is_complete_only_with_every_requested_attempt(self):
+        task = next(t for t in tasks.load(["dev"]) if t["id"] == "d02-cache-price")
+        done = lambda *_, **__: self.session(iter([["done", task["expected"]]]))()
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            go = lambda **extra: options(**{**dict(
+                journal=f"{tmp}/j", arms=["rg"], trials=1, seed=1, workers=1, providers=["codex"]), **extra})
+            self.assertTrue(bench.run(go(), [task], done))
+            with self.assertRaises(SystemExit):
+                bench.run(go(providers=["claude"]), [task], done)
+            broken = mock.Mock(side_effect=RuntimeError("no login"))
+            self.assertFalse(bench.run(go(journal=f"{tmp}/k"), [task], broken))
+
+
 class Report(unittest.TestCase):
     def rows(self, new_tokens, new_status="pass", tasks_count=24):
         out = []
@@ -223,6 +265,21 @@ class Report(unittest.TestCase):
         unsafe = self.decide(self.rows(700, "unsafe"))
         self.assertFalse(unsafe["all tasks: codex unsafe answers do not increase"])
         self.assertFalse(unsafe["all tasks: codex accuracy is not lower"])
+
+    def test_the_limits_themselves_pass(self):
+        rows = self.rows(800)
+        for r in rows:
+            r["total_tokens"] = 800 if r["arm"] == "new" else 1000
+        self.assertTrue(all(self.decide(rows).values()))
+        for r in rows:
+            if r["arm"] == "rg":
+                r["total_tokens"] = 727 if r["task"] == "t1" else 728
+        self.assertTrue(self.decide(rows)["all tasks: not materially more expensive than rg"])
+        self.assertLessEqual(report.change(1100, 1000), report.GATE["rg_regression"] + report.GATE["tolerance"])
+        for r in rows:
+            if r["arm"] == "new":
+                r["total_tokens"] = 801
+        self.assertFalse(all(self.decide(rows).values()))
 
     def test_gate_needs_every_cell(self):
         rows = self.rows(700)

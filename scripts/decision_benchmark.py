@@ -518,7 +518,7 @@ def fingerprint(options, selected):
             "decision_benchmark", "decision_tasks", "benchmark_session", "benchmark_tools", "benchmark_providers")]),
         "binaries": {k: hashlib.sha256(Path(v).read_bytes()).hexdigest() for k, v in options.binaries.items()},
         "models": options.models, "effort": options.effort, "arms": options.arms, "trials": options.trials,
-        "seed": options.seed, "turns": TURNS, "actions": ACTIONS,
+        "providers": options.providers, "seed": options.seed, "turns": TURNS, "actions": ACTIONS,
     }
 
 
@@ -540,7 +540,7 @@ def run(options, selected, open_session=session):
     journal.parent.mkdir(parents=True, exist_ok=True)
     header = fingerprint(options, selected)
     if journal.exists():
-        first = json.loads(journal.open().readline())
+        first = json.loads(journal.read_text().partition("\n")[0])
         if first["config"] != header:
             raise SystemExit("journal belongs to another configuration")
     else:
@@ -590,9 +590,10 @@ def run(options, selected, open_session=session):
         thread.start()
     for thread in threads:
         thread.join()
-    wanted = len(selected) * len(options.providers) * len(options.arms) * options.trials
-    print(f"complete {len(done)}/{wanted}")
-    return len(done) >= wanted
+    wanted = {attempt_key(t["id"], provider, arm, trial) for t in selected for provider in options.providers
+              for arm in options.arms for trial in range(1, options.trials + 1)}
+    print(f"complete {len(wanted & done.keys())}/{len(wanted)}")
+    return wanted <= done.keys()
 
 
 def parse(argv=None):
