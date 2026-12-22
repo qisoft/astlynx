@@ -29,6 +29,7 @@ ACTIONS = 4
 READ_LINES = 400
 SEARCH_LINES = 80
 OUTPUT_BYTES = 48 * 1024
+COUNTERS = ("input_tokens", "output_tokens", "total_tokens", "cache_read_tokens")
 RULES = (
     "You are a careful software engineer working through a small tool protocol. "
     "Reply with one JSON array of actions and nothing else, no prose and no code fence. "
@@ -212,7 +213,7 @@ class Tools:
         self.project, self.task, self.arm, self.row = project, task, arm, row
         self.lsp = None
         self.shown = {}
-        self.pending = []
+        self.pending, self.outbox = [], []
 
     def run(self, args, *, codes=(0,), arm=None, timeout=300):
         done = subprocess.run(
@@ -242,7 +243,7 @@ class Tools:
         return self.lsp
 
     def deliver(self, action):
-        """Run an action, cut its output and count the source lines that the model receives."""
+        """Run an action, cut its output and note the source lines in it."""
         self.pending = []
         result, kept = self.invoke(action), None
         data = result.encode()
@@ -250,15 +251,18 @@ class Tools:
             result = data[:OUTPUT_BYTES].decode(errors="ignore")
             kept = result.count("\n") + 1
             result += "\n... output cut"
-        for row, path, line, kind in self.pending:
-            if kept is not None and row >= kept:
-                continue
+        self.outbox += [line for row, *line in self.pending if kept is None or row < kept]
+        return result
+
+    def sent(self):
+        """The noted lines are on their way to the model. The results of a last turn never are."""
+        for path, line, kind in self.outbox:
             seen = self.shown.setdefault(path, set())
             self.row["source_lines"] += 1
             self.row[f"{kind}_lines"] += 1
             self.row["repeated_lines"] += line in seen
             seen.add(line)
-        return result
+        self.outbox = []
 
     def read(self, path, first=1, last=None):
         if type(first) is not int or first < 1 or (last is not None and (type(last) is not int or last < first)):
@@ -417,6 +421,7 @@ def converse(tools, task, arm, row, decide):
     for turn in range(1, TURNS + 1):
         record = api.usage(row["provider"], {})
         row["requests"].append(record)
+        tools.sent()
         raw = decide(text, record, None)
         row["turns"] = turn
         try:
@@ -476,7 +481,13 @@ def attempt(project, options, task, arm, provider, trial, open_session=session):
         project.restore()
     for key in ("input_tokens", "output_tokens", "total_tokens", "cache_read_tokens",
                 "cache_write_tokens", "reasoning_tokens"):
-        row[key] = api.complete_sum([r[key] for r in row["requests"]])
+        counters = [r[key] for r in row["requests"]]
+        row[key] = api.complete_sum(counters)
+        row[f"known_{key}"] = sum(c for c in counters if c is not None)
+    if row["status"] != "infrastructure" and any(row[k] is None for k in COUNTERS):
+        # A turn without counters cannot enter a comparison of cost.
+        row["error"] = f"the provider reported no usage, outcome {row['status']}"
+        row["status"] = "infrastructure"
     for record in row["requests"]:
         record.pop("reported_usage", None)
         record.pop("observed_usage", None)

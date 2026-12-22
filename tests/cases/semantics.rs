@@ -217,6 +217,216 @@ const CASES: &[Case] = &[
         MAYBE,
         "const table: any = { a(){}, b(){}, c(){}, d(){}, e(){}, f(){}, g(){ db.insert(1) } }\nexport function run(k: string){ table[k]() }",
     ),
+    case(
+        "mixed return and throw does not end the caller",
+        "db.write",
+        ONE,
+        "const check = (ok) => { if (ok) return; throw Error() }\nexport function run(flag){ check(flag); db.insert('a', {id: 1}) }",
+    ),
+    case(
+        "promise lists start every call",
+        "db.write",
+        Some((2, Some(2))),
+        "async function fail(){ throw Error() }\nasync function save(){ db.insert('a', {id: 1}) }\nexport async function run(){ await Promise.allSettled([fail(), save()]); db.insert('b', {id: 2}) }",
+    ),
+    case(
+        "a rejected list ends the caller",
+        "db.write",
+        ONE,
+        "async function fail(){ throw Error() }\nasync function save(){ db.insert('a', {id: 1}) }\nexport async function run(){ try { await Promise.all([fail(), save()]); bus.emit('x') } catch { } }",
+    ),
+    case(
+        "object alternatives",
+        "db.write",
+        MAYBE,
+        "export function run(flag){ const o = flag ? {enabled: false} : {enabled: true}; if (o.enabled) db.insert('a', {id: 1}) }",
+    ),
+    case(
+        "object or unknown",
+        "db.write",
+        MAYBE,
+        "export function run(flag, text){ const o = flag ? {enabled: false} : JSON.parse(text); if (o.enabled) db.insert('a', {id: 1}) }",
+    ),
+    case(
+        "a write through a shared name",
+        "db.write",
+        MAYBE,
+        "export function run(flag){ const a = {on: 0}, b = {on: 0}; const o = flag ? a : b; o.on = 1; if (a.on) db.insert('a', {id: 1}) }",
+    ),
+    case(
+        "bound alternatives",
+        "db.write",
+        MAYBE,
+        "function write(on){ if (on) db.insert('a', {id: 1}) }\nexport function run(flag){ const f = flag ? write.bind(null, false) : write.bind(null, true); f() }",
+    ),
+    case(
+        "factory alternatives",
+        "db.write",
+        MAYBE,
+        "const make = (on) => () => { if (on) db.insert('a', {id: 1}) }\nexport function run(flag){ const f = flag ? make(false) : make(true); f() }",
+    ),
+    case(
+        "captured objects change",
+        "db.write",
+        ONE,
+        "export function run(){ const o = {}; const save = () => { if (o.ready) db.insert('a', {id: 1}) }; save(); o.ready = true; save() }",
+    ),
+    case(
+        "captured state of a factory changes",
+        "db.write",
+        Some((0, Some(2))),
+        "function make(){ let ready = false; return {set: () => { ready = true }, save: () => { if (ready) db.insert('a', {id: 1}) }} }\nexport function run(){ const o = make(); const go = () => o.save(); go(); o.set(); go() }",
+    ),
+    case(
+        "compound assignment result",
+        "db.write",
+        ONE,
+        "export function run(){ let n = 1; if (n += 0) db.insert('a', {id: 1}) }",
+    ),
+    case(
+        "skipped logical assignment",
+        "db.write",
+        ONE,
+        "function fail(){ throw Error() }\nexport function run(){ let n = 1; n ||= fail(); db.insert('a', {id: 1}) }",
+    ),
+    case(
+        "optional call skips its arguments",
+        "db.write",
+        ONE,
+        "function fail(){ throw Error() }\nexport function run(cb){ cb?.(fail()); db.insert('a', {id: 1}) }",
+    ),
+    case(
+        "optional member skips its key",
+        "db.write",
+        ONE,
+        "function fail(){ throw Error() }\nexport function run(o){ o?.[fail()]; db.insert('a', {id: 1}) }",
+    ),
+    case(
+        "throwing default",
+        "db.write",
+        ONE,
+        "function fail(){ throw Error() }\nexport function run(x = fail()){ db.insert('a', {id: 1}) }",
+    ),
+    case(
+        "client factory",
+        "network",
+        ONE,
+        "import axios from 'axios'\nconst client = axios.create()\nexport function run(){ return client.post('/charge') }",
+    ),
+    case(
+        "reply methods",
+        "network",
+        ONE,
+        "import axios from 'axios'\nconst client = axios.create()\nexport async function run(){ const r = await client.get('/a'); return r.json() }",
+    ),
+    case(
+        "static getter",
+        "db.write",
+        ONE,
+        "class Config { static get value(){ db.insert('a', {id: 1}); return 1 } }\nexport function run(){ return Config.value }",
+    ),
+    case(
+        "static setter",
+        "db.write",
+        ONE,
+        "class Config { static set value(v){ db.insert('a', {id: v}) } }\nexport function run(){ Config.value = 2 }",
+    ),
+    case(
+        "super method",
+        "db.write",
+        ONE,
+        "class A { save(){ db.insert('a', {id: 1}) } }\nclass B extends A { save(){ super.save() } }\nexport function run(){ new B().save() }",
+    ),
+    case(
+        "assignment pattern getter",
+        "db.write",
+        ONE,
+        "export function run(){ let x; ({x} = {get x(){ db.insert('a', {id: 1}); return 1 }}); return x }",
+    ),
+    case(
+        "spread order",
+        "db.write",
+        ONE,
+        "export function run(){ try { return {...{get z(){ db.insert('a', {id: 1}); return 1 }, get a(){ throw Error() }}} } catch { } }",
+    ),
+    case(
+        "ignored async call",
+        "db.write",
+        MAYBE,
+        "async function save(){ await fetch('/x'); db.insert('a', {id: 1}) }\nexport function run(){ save() }",
+    ),
+    case(
+        "continue goes to the update",
+        "db.write",
+        ANY,
+        "export function run(){ for (let i = 0; i < 2; db.insert('a', {id: i++})) { continue } }",
+    ),
+    case(
+        "break skips the test",
+        "db.write",
+        None,
+        "export function run(){ do { break } while (db.insert('a', {id: 1})) }",
+    ),
+    case(
+        "no case matches",
+        "db.write",
+        None,
+        "export function run(){ switch (1) { case 2: db.insert('a', {id: 1}); break; default: return } }",
+    ),
+    case(
+        "no failure to catch",
+        "db.write",
+        None,
+        "export function run(){ try { return 1 } catch { db.insert('a', {id: 1}) } }",
+    ),
+    case(
+        "property reads can fail",
+        "db.write",
+        MAYBE,
+        "export function run(o){ try { return o.x } catch { db.insert('a', {id: 1}) } }",
+    ),
+    case(
+        "a missing function throws",
+        "db.write",
+        None,
+        "export function run(){ const f = null; f(); db.insert('a', {id: 1}) }",
+    ),
+    case(
+        "a parameter named undefined",
+        "db.write",
+        ONE,
+        "function save(undefined){ if (undefined) db.insert('a', {id: 1}) }\nexport function run(){ save(true) }",
+    ),
+    case(
+        "the second argument of map is no callback",
+        "db.write",
+        None,
+        "export function run(items){ return items.map((x) => x, () => db.insert('a', {id: 1})) }",
+    ),
+    case(
+        "unknown comparator",
+        "dispatch",
+        ANY,
+        "export function run(items, by){ return [...items].sort(by) }",
+    ),
+    case(
+        "unknown promise callback",
+        "dispatch",
+        MAYBE,
+        "export function run(p: Promise<void>, cb: () => void){ return p.then(cb) }",
+    ),
+    case(
+        "rejection handlers give a result",
+        "db.write",
+        MAYBE,
+        "export async function run(p){ const ok = await p.then(() => false, () => true); if (ok) db.insert('a', {id: 1}) }",
+    ),
+    case(
+        "bound arguments of the inspected function",
+        "db.write",
+        None,
+        "function write(on){ if (on) db.insert('a', {id: 1}) }\nexport const run = write.bind(null, false)",
+    ),
 ];
 
 #[test]
@@ -430,6 +640,23 @@ fn a_function_from_a_factory_keeps_both_places() {
 #[test]
 fn source_has_a_ceiling() {
     let s = Sandbox::new();
+    // Every helper of a thin wrapper is wanted, but not at any price.
+    let helpers: String = (0..8)
+        .map(|i| {
+            let body = "  log('some text that takes a little room')\n".repeat(150);
+            format!("function h{i}(log){{\n{body}}}\n")
+        })
+        .collect();
+    let calls: String = (0..8).map(|i| format!("h{i}(log); ")).collect();
+    s.write(
+        "b.ts",
+        &format!("{helpers}export function all(log){{ {calls} }}\n"),
+    );
+    let v = s.get("inspect", "all");
+    let lines = v["source"]["items"][0]["lines"].as_array().unwrap();
+    let bytes: usize = lines.iter().map(|l| l.as_str().unwrap().len() + 1).sum();
+    assert!((8_000..=16_000).contains(&bytes), "{bytes}");
+    assert!(!v["source"]["omitted"].as_array().unwrap().is_empty());
     s.write(
         "a.ts",
         &format!(
@@ -512,4 +739,144 @@ fn types_belong_to_the_selected_position() {
     );
     let v = s.query_with(&s.root, "inspect", "C.save", &["--select", "type"]);
     assert_eq!(v["type"], ": boolean", "{v}");
+}
+
+#[test]
+fn values_shared_by_many_literals_do_not_explode() {
+    let mut code = String::new();
+    for i in 0..5 {
+        let of = if i == 0 {
+            "1".into()
+        } else {
+            format!("o{}", i - 1)
+        };
+        let props: Vec<_> = (0..100).map(|k| format!("k{k}: {of}")).collect();
+        code.push_str(&format!("const o{i} = {{{}}}\n", props.join(", ")));
+    }
+    let (v, _) = steps(
+        &format!("const use = (o) => db.insert('a', o)\nexport function run(){{\n{code}use(o4); use(o4) }}"),
+        "retry",
+    );
+    assert_eq!(v["effect_kinds"][0]["at_most"], 2, "{v}");
+}
+
+#[test]
+fn layered_barrels_are_searched_once() {
+    let s = Sandbox::new();
+    for layer in 0..9 {
+        for i in 0..5 {
+            let next: String = match layer {
+                8 => String::new(),
+                _ => (0..5)
+                    .map(|n| format!("export * from './l{}_{n}'\n", layer + 1))
+                    .collect(),
+            };
+            s.write(
+                &format!("l{layer}_{i}.ts"),
+                &format!("{next}export const own{layer}{i} = 1\n"),
+            );
+        }
+    }
+    s.write(
+        "a.ts",
+        "import { absent } from './l0_0'\nexport function run(){ return absent() }\n",
+    );
+    let v = s.query_with(&s.root, "inspect", "run", &[]);
+    assert_eq!(v["incomplete"], true, "{v}");
+    // Two ways to one binding are not a conflict.
+    s.write(
+        "base.ts",
+        "export function save(){ db.insert('a', {id: 1}) }\n",
+    );
+    s.write("x.ts", "export * from './base'\n");
+    s.write("y.ts", "export * from './base'\n");
+    s.write("both.ts", "export * from './x'\nexport * from './y'\n");
+    s.write(
+        "b.ts",
+        "import { save } from './both'\nexport function go(){ save() }\n",
+    );
+    let v = s.query_with(&s.root, "inspect", "go", &[]);
+    assert_eq!(v["effect_kinds"][0]["kind"], "db.write", "{v}");
+}
+
+#[test]
+fn static_state_is_an_input() {
+    let s = Sandbox::new();
+    s.write(
+        "a.ts",
+        "export class Config { static rate = 1; rate = 5 }\nexport function run(){ return Config.rate }\nexport function change(){ Config.rate = 2 }\nexport function other(){ new Config().rate = 3 }\n",
+    );
+    let v = s.query_with(&s.root, "inspect", "run", &["--intent", "cache"]);
+    let row = &v["inputs"]["items"][0];
+    assert_eq!(
+        (&row["name"], &row["stable"]),
+        (&json!("Config.rate"), &json!("no")),
+        "{v}"
+    );
+    let writers: Vec<_> = row["writers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| &w["owner"])
+        .collect();
+    assert_eq!(writers, ["change"], "{v}");
+}
+
+#[test]
+fn branches_that_exclude_each_other_are_no_race() {
+    let race = |body: &str| {
+        let (v, _) = steps(
+            &format!("let n = 0\nexport async function run(flag){{ {body} }}"),
+            "retry",
+        );
+        v["state_across_await"].is_array()
+    };
+    assert!(!race(
+        "if (flag) { const old = n; await fetch('/x'); return old } else { n = 1 }"
+    ));
+    assert!(race("const old = n; await fetch('/x'); n = old + 1"));
+}
+
+#[test]
+fn a_bounded_analysis_keeps_its_handle_and_says_so() {
+    let s = Sandbox::new();
+    s.write(
+        "a.ts",
+        "const METHOD = 'GET'\nexport function run(n: number): number {\n  fetch('/charge', {method: METHOD})\n  return n ? run(n - 1) : 0\n}\n",
+    );
+    let v = super::edit::mcp(
+        &s,
+        json!({"op":"inspect","name":"run","save_result":true}),
+        false,
+    );
+    let text = report(&s, "inspect", &["run"]);
+    assert!(text.contains("incomplete: "), "{text}");
+    // The request changes although every call keeps its text.
+    s.write(
+        "a.ts",
+        "const METHOD = 'POST'\nexport function run(n: number): number {\n  fetch('/charge', {method: METHOD})\n  return n ? run(n - 1) : 0\n}\n",
+    );
+    let after = super::edit::mcp(&s, json!({"op":"inspect","compare":v["handle"]}), false);
+    assert!(
+        after["changed"]["sequence"].to_string().contains("POST"),
+        "{after}"
+    );
+}
+
+#[test]
+fn an_owner_is_found_behind_many_other_declarations() {
+    let s = Sandbox::new();
+    let many: String = (0..300)
+        .map(|i| format!("export class C{i} {{ save(){{ return {i} }} }}\n"))
+        .collect();
+    s.write(
+        "a.ts",
+        &format!("{many}export class Last {{ save(){{ db.insert('a', {{id: 1}}) }} }}\n"),
+    );
+    let v = s.query_with(&s.root, "inspect", "save", &["--owner", "Last"]);
+    assert_eq!(
+        (&v["status"], &v["owner"]),
+        (&json!("resolved"), &json!("Last")),
+        "{v}"
+    );
 }

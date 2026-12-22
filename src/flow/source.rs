@@ -120,6 +120,8 @@ pub(super) struct Excerpt<'a> {
     pieces: Vec<Piece>,
     omitted: Vec<String>,
     left: usize,
+    /// Bytes of all pieces, also of those that ignore the budget.
+    spent: usize,
     units: HashMap<String, Rc<Unit<'a>>>,
 }
 
@@ -129,13 +131,14 @@ impl<'a> Excerpt<'a> {
             pieces: vec![],
             omitted: vec![],
             left: SOURCE,
+            spent: 0,
             units: HashMap::new(),
         }
     }
 
     /// Bytes that a line takes in the card.
     fn cost(unit: &Unit, line: usize) -> usize {
-        unit.line_text(line).len().min(WIDTH + 30) + 6
+        clip(unit.line_text(line)).len() + 7
     }
 
     pub fn empty(&self) -> bool {
@@ -169,7 +172,7 @@ impl<'a> Excerpt<'a> {
         }
         let mut total = total;
         let mut cost: usize = 40 + lines.iter().map(|&l| Self::cost(unit, l)).sum::<usize>();
-        let used = SOURCE.saturating_sub(self.left);
+        let used = self.spent;
         if force && used + cost > CEILING {
             // Keep the beginning. The rest is marked as missing.
             let mut room = CEILING.saturating_sub(used + 40);
@@ -183,7 +186,7 @@ impl<'a> Excerpt<'a> {
                 })
                 .collect();
             total = total.or(Some(count));
-            cost = CEILING - used;
+            cost = CEILING.saturating_sub(used);
             if lines.is_empty() {
                 self.omitted.push(name.to_owned());
                 return false;
@@ -194,6 +197,7 @@ impl<'a> Excerpt<'a> {
             return false;
         }
         self.left = self.left.saturating_sub(cost);
+        self.spent += cost;
         self.units.insert(unit.path.clone(), unit.clone());
         self.pieces.push(Piece {
             path: unit.path.clone(),
@@ -249,11 +253,23 @@ impl<'a> Excerpt<'a> {
                 None => files.push((&p.path, p.lines.clone(), vec![part])),
             }
         }
+        let mut room = CEILING.saturating_sub(self.spent);
         let items: Vec<_> = files
             .into_iter()
             .map(|(path, mut lines, parts)| {
-                close_gaps(&mut lines, 1);
                 let unit = &self.units[path];
+                let shown = lines.clone();
+                close_gaps(&mut lines, 1);
+                lines.retain(|&l| {
+                    let cost = if shown.contains(&l) {
+                        0
+                    } else {
+                        Self::cost(unit, l)
+                    };
+                    let fits = cost <= room;
+                    room -= if fits { cost } else { 0 };
+                    fits
+                });
                 let count = unit.text.lines().count();
                 lines.retain(|&l| l >= 1 && l <= count);
                 let text: Vec<_> = lines

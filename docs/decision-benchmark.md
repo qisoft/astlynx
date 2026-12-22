@@ -17,7 +17,7 @@ Every decision has an oracle that runs the project code. Every edit has hidden c
 python3 scripts/decision_tasks.py --corpora "$CORPORA" --tools "$TOOLS"
 ```
 
-`$CORPORA` holds one checkout per project. `$TOOLS` is an npm prefix with esbuild, typescript 5.9.3 and typescript-language-server 6.1.0. Checks run bundled in a separate process with an empty environment. On macOS the process has no network and no access to the home folder. Code that a model edited runs only there. Other systems can validate the tasks, but refuse a live run with edits. Working copies hold the pinned tree, never local changes of the checkout.
+`$CORPORA` holds one checkout per project. `$TOOLS` is an npm prefix with esbuild, typescript 5.9.3 and typescript-language-server 6.1.0. Checks run bundled in a separate process with an empty environment. On macOS neither the bundler nor the process has network or reads the home folder. Code that a model edited runs only there, and an import from outside of the project fails the build. The harness writes its result through a value that the project code does not receive, and every check must have run once. Other systems can validate the tasks, but refuse a live run with edits. Working copies hold the pinned tree, never local changes of the checkout.
 
 ## Arms
 
@@ -42,9 +42,9 @@ The model never sees expected answers, unsafe values, hidden checks or which arm
 - wrong. Any other wrong answer or failing check, including code that does not build.
 - abstain. An explicit unknown without a wrong field, or no edit.
 - turn_limit. No submission within the limit.
-- infrastructure. A provider or tool process failed. The attempt is repeated at most twice. Its known tokens are reported separately.
+- infrastructure. A provider or tool process failed. The attempt is repeated at most twice. Its known tokens are reported separately. So is an attempt whose provider returned no counters.
 
-Tokens are the provider's own counters. The total is all input including cache reads plus all output, summed over every attempt including failures, divided by passes. Source lines count every line that a reply delivers from reads, search hits and cards, so lines behind the 48 KiB cut do not count. Repeated lines were already shown in the same session.
+Tokens are the provider's own counters. The total is all input including cache reads plus all output, summed over every attempt including failures, divided by passes. Source lines count every line that a reply delivers from reads, search hits and cards, so lines behind the 48 KiB cut or after the last reply do not count. Rows of callers, references and explain name places and excerpts. They count as tokens but not as source lines, in every arm. Repeated lines were already shown in the same session.
 
 ## Order and statistics
 
@@ -68,7 +68,7 @@ In addition
 7. The semantic pair checks, Rust tests and existing benchmarks pass, and navigation on pinned Angular and VS Code shows no material regression in latency, memory or index size.
 8. CI is green and review findings are closed.
 
-The gate needs every task of both sets with the same three or more trials for both providers in rg, base and new. A missing cell counts as a failure. A baseline without passes or with zero cost shows no saving. Journals combine only if driver, models, tasks, projects and binaries agree. After a failed confirmation the held-out set becomes development data. A new confirmation then needs new held-out tasks that are fixed before the next build is measured.
+The gate needs every task of both sets with the same three or more trials for both providers in rg, base and new. A missing cell counts as a failure. A baseline without passes or with zero cost shows no saving. Journals combine only if driver, models, seed, tasks, projects and binaries agree, and the gate accepts only the settings on this page. After a failed confirmation the held-out set becomes development data. A new confirmation then needs new held-out tasks that are fixed before the next build is measured.
 
 ## Amendments
 
@@ -80,7 +80,8 @@ All of these were made after the development baseline and before any confirmatio
 - The comparison with rg now also has to hold on the held-out tasks alone.
 - The gate requires the complete set of cells, compatible journals and a usable baseline.
 - Source lines are counted after the output limit.
-- Edited code needs a sandbox, and working copies come from the pinned tree.
+- Edited code needs a sandbox, its result cannot be forged by printing one, and working copies come from the pinned tree.
+- Three held-out checks were tightened without showing a candidate to them. h08 no longer renames an unexpected outcome, h09 holds the first mutation open to see that the second one waits, and h15 records requested waits instead of measuring time.
 
 ## Semantic pairs
 

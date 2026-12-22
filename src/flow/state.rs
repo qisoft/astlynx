@@ -1,6 +1,6 @@
 //! Every use of a declaration, and what the uses say about its stability.
 //! State and mutation reports share this classification.
-use super::{resolve::*, *};
+use super::{members::*, resolve::*, *};
 
 const WINDOW: usize = 500;
 
@@ -198,12 +198,11 @@ impl<'a> Engine<'a, '_, '_> {
         let mut out = HashSet::new();
         match self.symbol(unit, id)?.val {
             Val::Object(Kind::Literal(shape)) => {
-                let props = shape.props.borrow();
+                let methods = shape.entries().into_iter();
                 out.extend(
-                    props
-                        .iter()
+                    methods
                         .filter(|(_, v)| matches!(v.val, Val::Func(_)))
-                        .map(|(k, _)| k.clone()),
+                        .map(|(k, _)| k),
                 );
             }
             Val::Object(Kind::Instance(class, _)) => {
@@ -389,7 +388,12 @@ impl<'a> Engine<'a, '_, '_> {
     }
 
     /// Uses of a class member. The receiver decides whether a spelling counts.
-    pub fn member_uses(&mut self, class: &Rc<ClassRef<'a>>, name: &str) -> Result<Uses> {
+    pub fn member_uses(
+        &mut self,
+        class: &Rc<ClassRef<'a>>,
+        name: &str,
+        fixed: bool,
+    ) -> Result<Uses> {
         let mut uses = Uses::default();
         if let Some(private) = name.strip_prefix('#') {
             for node in class.unit.sem.nodes().iter() {
@@ -438,35 +442,38 @@ impl<'a> Engine<'a, '_, '_> {
                 _ => continue,
             };
             let mut row = self.use_at(&unit, node, at);
-            let kind = match object.get_inner_expression() {
-                Expression::ThisExpression(_) => {
-                    let own = nodes.ancestor_kinds(node).find_map(|k| match k {
-                        AstKind::Class(c) => Some(c),
-                        _ => None,
-                    });
-                    own.map(|c| Kind::Instance(self.class_ref(&unit, c), true))
-                }
-                inner => {
-                    let this = nodes
-                        .ancestor_kinds(node)
-                        .find_map(|k| match k {
-                            AstKind::Class(c) => Some(c),
-                            _ => None,
-                        })
-                        .map(|c| {
-                            Arg::object(
-                                Kind::Instance(self.class_ref(&unit, c), true),
-                                "this".into(),
-                                Home::Receiver,
-                            )
-                        });
-                    let frame = self.outside(&unit, false, this);
-                    let value = self.quietly(|e| e.expr(&frame, inner, &Cx::default()))?;
-                    match value.val {
-                        Val::Object(kind) => Some(kind),
-                        _ => None,
+            let this = self
+                .lexical_class(&unit, object.span())
+                .map(|(class, fixed)| match fixed {
+                    true => Arg::new(Val::Class(class)),
+                    false => {
+                        let kind = Kind::Instance(class, true);
+                        Arg::object(kind, "this".into(), Home::Receiver)
                     }
+                });
+            let value = match (object.get_inner_expression(), this) {
+                (Expression::ThisExpression(_), Some(this)) => this,
+                (inner, this) => {
+                    let frame = self.outside(&unit, false, this);
+                    self.quietly(|e| e.expr(&frame, inner, &Cx::default()))?
                 }
+            };
+            let kind = match value.val {
+                Val::Class(other) => {
+                    // The class itself has the static members only.
+                    if fixed && self.related(class, &other) {
+                        uses.rows.push(row);
+                    } else {
+                        uses.unrelated += 1;
+                    }
+                    continue;
+                }
+                Val::Object(Kind::Instance(..) | Kind::Interface(..)) if fixed => {
+                    uses.unrelated += 1;
+                    continue;
+                }
+                Val::Object(kind) => Some(kind),
+                _ => None,
             };
             match kind {
                 Some(Kind::Instance(other, _)) => {
@@ -566,10 +573,11 @@ impl<'a> Engine<'a, '_, '_> {
                 Some(id) => self.symbol_uses(&c.unit.clone(), id),
                 None => Ok(Uses::default()),
             },
-            Item::Field(class, name) => self.member_uses(class, name),
+            Item::Field(class, name, fixed) => self.member_uses(class, name, *fixed),
             Item::Callable(def) => {
                 if let Some(class) = &def.class {
-                    return self.member_uses(class, &def.name);
+                    let fixed = fixed(class, def.at);
+                    return self.member_uses(class, &def.name, fixed);
                 }
                 if let Some(uses) = self.property_uses(def)? {
                     return Ok(uses);
@@ -611,9 +619,9 @@ impl<'a> Engine<'a, '_, '_> {
                 };
                 (uses, (unit.clone(), span), fixed)
             }
-            Source::Member(class, name) => {
-                let uses = self.member_uses(class, name)?;
-                let (span, fixed) = match own_member(class, name, false, false) {
+            Source::Member(class, name, of_class) => {
+                let uses = self.member_uses(class, name, *of_class)?;
+                let (span, fixed) = match own_member(class, name, *of_class, false) {
                     Some(Member::Property(_, p)) => (
                         p.key.span(),
                         p.readonly && p.value.as_ref().is_some_and(|v| v.is_literal()),
@@ -674,9 +682,9 @@ fn fixed_value(value: &Arg, frozen: bool) -> bool {
     };
     match &value.val {
         Val::Object(Kind::Literal(shape)) if frozen => {
-            !shape.open.get()
-                && shape.getters.borrow().is_empty()
-                && shape.props.borrow().values().all(|p| plain(&p.val))
+            !shape.is_open()
+                && shape.any_getter().is_empty()
+                && shape.entries().iter().all(|(_, p)| plain(&p.val))
         }
         v => plain(v),
     }

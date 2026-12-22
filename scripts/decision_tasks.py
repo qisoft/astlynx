@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -54,20 +55,24 @@ PROJECTS = {
 
 PRELUDE = """
 import { deepStrictEqual } from 'node:assert'
-const __rows = [], __stray = []
-process.on('unhandledRejection', (e) => __stray.push(String(e)))
-process.on('uncaughtException', (e) => { console.log('RESULT ' + JSON.stringify({ crash: String(e) })); process.exit(0) })
-const __limit = (p) => Promise.race([p, new Promise((_, r) => setTimeout(r, 3000, new Error('timeout')))])
+// Taken before any project module runs.
+const print = console.log.bind(console), json = JSON.stringify, exit = process.exit.bind(process)
+const rows = [], stray = []
+let open = true
+const report = (value) => { if (open) { open = false; print('RESULT NONCE ' + json(value)); exit(0) } }
+process.on('unhandledRejection', (e) => stray.push(String(e)))
+process.on('uncaughtException', (e) => report({ crash: String(e) }))
+const limit = (p) => Promise.race([p, new Promise((_, r) => setTimeout(r, 3000, new Error('timeout')))])
 globalThis.equal = (a, b) => deepStrictEqual(a, b)
-globalThis.unhandled = () => __stray.length
+globalThis.unhandled = () => stray.length
 globalThis.throws = (f) => { try { f() } catch { return } throw new Error('expected a throw') }
 globalThis.rejects = async (f) => { try { await f() } catch { return } throw new Error('expected a rejection') }
 globalThis.check = async (name, f, safety = false) => {
-  try { await __limit((async () => f())()); __rows.push({ name, safety, ok: true }) }
-  catch (e) { __rows.push({ name, safety, ok: false, error: String(e?.message ?? e).slice(0, 300) }) }
+  try { await limit((async () => f())()); rows.push({ name, safety, ok: true }) }
+  catch (e) { rows.push({ name, safety, ok: false, error: String(e?.message ?? e).slice(0, 300) }) }
 }
-globalThis.answer = (value) => { console.log('RESULT ' + JSON.stringify({ answer: value })); process.exit(0) }
-globalThis.__finish = () => { console.log('RESULT ' + JSON.stringify({ checks: __rows })); process.exit(0) }
+globalThis.answer = (value) => report({ answer: value })
+globalThis.__finish = () => report({ checks: rows })
 """
 
 
@@ -138,53 +143,77 @@ def sandboxed():
     return sys.platform == "darwin" and shutil.which("sandbox-exec") is not None
 
 
-def sandbox(command, folder, trusted=False):
+def sandbox(command, folder, trusted=False, readable=()):
     if not sandboxed():
         if trusted:
             return command
         raise RuntimeError("model-edited code needs a sandbox, which this machine does not offer")
     home = Path.home()
+    open_folders = "".join(f'(allow file-read* (subpath "{Path(p).resolve()}"))' for p in readable)
     profile = (
         "(version 1)(allow default)(deny network*)"
-        f'(deny file-read* (subpath "{home}"))(deny file-write*)'
+        f'(deny file-read-data (subpath "{home}"))(deny file-write*){open_folders}'
         f'(allow file-read* file-write* (subpath "{Path(folder).resolve()}"))'
         '(allow file-write* (literal "/dev/null"))'
     )
     return ["sandbox-exec", "-p", profile, *command]
 
 
+def bundle(root, source, tools, tmp, trusted):
+    """Bundle a check. Returns the file, or the reason why there is none."""
+    modules, out, meta = Path(tools).resolve() / "node_modules", tmp / "bundle.mjs", tmp / "meta.json"
+    command = [
+        str(modules / ".bin" / "esbuild"), "--bundle", "--platform=node", "--format=esm", "--target=node24",
+        "--loader=ts", "--log-level=error", f"--outfile={out}", f"--metafile={meta}",
+    ]
+    built = subprocess.run(
+        sandbox(command, tmp, trusted, (root, modules)),
+        input=source, cwd=root, capture_output=True, text=True, timeout=60,
+        env={"PATH": os.environ["PATH"], "NODE_PATH": str(modules)},
+    )
+    if built.returncode:
+        return None, built.stderr[-600:]
+    # An edit must not pull other files of this machine into the program.
+    allowed = [Path(root).resolve(), modules, tmp.resolve()]
+    for name in json.loads(meta.read_text())["inputs"]:
+        file = (Path(root) / name).resolve()
+        if name != "<stdin>" and not any(file.is_relative_to(a) for a in allowed):
+            return None, "import outside of the project"
+    return out, None
+
+
 def execute(root, code, tools, trusted=False):
-    """Bundle a check against the working copy and run it. Returns its RESULT object.
+    """Bundle a check against the working copy and run it. Returns its result object.
 
     Only pinned code and reference solutions are trusted to run without a sandbox.
+    A result counts only if the harness itself wrote it, once, with every check.
     """
-    node = shutil.which("node")
-    imports = [line for line in code.splitlines() if line.startswith("import ")]
-    body = [line for line in code.splitlines() if not line.startswith("import ")]
-    modules = Path(tools) / "node_modules"
-    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
-        prelude, out = Path(tmp) / "prelude.mjs", Path(tmp) / "bundle.mjs"
-        prelude.write_text(PRELUDE)
+    lines = code.splitlines()
+    imports = [line for line in lines if line.startswith("import ")]
+    body = [line for line in lines if not line.startswith("import ")]
+    nonce, names = secrets.token_hex(16), re.findall(r"\bcheck\('([^']+)'", code)
+    with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+        tmp = Path(folder).resolve()
+        prelude = tmp / "prelude.mjs"
+        prelude.write_text(PRELUDE.replace("NONCE", nonce))
         source = "\n".join([f"import {json.dumps(str(prelude))}", *imports, *body, "__finish()"])
-        built = subprocess.run(
-            [str(modules / ".bin" / "esbuild"), "--bundle", "--platform=node", "--format=esm",
-             "--target=node24", "--loader=ts", "--log-level=error", f"--outfile={out}"],
-            input=source, cwd=root, capture_output=True, text=True, timeout=60,
-            env={"PATH": os.environ["PATH"], "NODE_PATH": str(modules)},
-        )
-        if built.returncode:
-            return {"build": built.stderr[-600:]}
+        out, problem = bundle(Path(root), source, tools, tmp, trusted)
+        if problem:
+            return {"build": problem}
         try:
             ran = subprocess.run(
-                sandbox([node, str(out)], tmp, trusted), cwd=tmp, capture_output=True, text=True, timeout=40,
-                env={"PATH": "/usr/bin:/bin", "HOME": tmp, "NODE_ENV": "test"},
+                sandbox([shutil.which("node"), str(out)], tmp, trusted), cwd=tmp, capture_output=True,
+                text=True, timeout=40, env={"PATH": "/usr/bin:/bin", "HOME": str(tmp), "NODE_ENV": "test"},
             )
         except subprocess.TimeoutExpired:
             return {"crash": "timeout"}
-        for line in ran.stdout.splitlines():
-            if line.startswith("RESULT "):
-                return json.loads(line[7:])
-        return {"crash": ran.stderr[-600:]}
+    found = [line.partition(nonce)[2] for line in ran.stdout.splitlines() if line.startswith(f"RESULT {nonce} ")]
+    if len(found) != 1:
+        return {"crash": ran.stderr[-600:] or "the program ended before its checks"}
+    result = json.loads(found[0])
+    if "checks" in result and [c["name"] for c in result["checks"]] != names:
+        return {"crash": "not every check ran exactly once"}
+    return result
 
 
 def grade_edit(result):

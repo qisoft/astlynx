@@ -1,20 +1,14 @@
-//! Binds names, members and imports to the declarations behind them.
-use super::*;
+//! Binds names and imports to the declarations behind them.
+use super::{members::*, *};
 
 const MAX_HOPS: usize = 12;
 
+#[derive(Clone)]
 pub(super) enum Found<'a> {
     Symbol(Rc<Unit<'a>>, SymbolId),
     Value(Rc<Unit<'a>>, &'a Expression<'a>),
     Namespace(String),
     External(String, String),
-}
-
-pub(super) enum Member<'a> {
-    Method(Rc<Def<'a>>, MethodDefinitionKind),
-    Property(Rc<ClassRef<'a>>, &'a PropertyDefinition<'a>),
-    /// Declared by a constructor parameter.
-    Param(Rc<ClassRef<'a>>, &'a FormalParameter<'a>),
 }
 
 /// What a declaration position refers to.
@@ -23,11 +17,12 @@ pub(crate) enum Item<'a> {
     /// A variable that holds a function made by other code.
     Made(Rc<Unit<'a>>, SymbolId, Rc<Closure<'a>>),
     Class(Rc<ClassRef<'a>>),
-    Field(Rc<ClassRef<'a>>, String),
+    /// The flag marks a static field.
+    Field(Rc<ClassRef<'a>>, String, bool),
     Symbol(Rc<Unit<'a>>, SymbolId),
 }
 
-fn callable<'a>(e: &'a Expression<'a>) -> Option<Callable<'a>> {
+pub(super) fn callable<'a>(e: &'a Expression<'a>) -> Option<Callable<'a>> {
     match e.get_inner_expression() {
         Expression::FunctionExpression(f) => Some(Callable::Function(f)),
         Expression::ArrowFunctionExpression(f) => Some(Callable::Arrow(f)),
@@ -122,7 +117,7 @@ impl<'a> Engine<'a, '_, '_> {
                                         call,
                                         class: Some(class),
                                     })),
-                                    None => Item::Field(class, unit.key(&p.key)),
+                                    None => Item::Field(class, unit.key(&p.key), p.r#static),
                                 }));
                             }
                             _ => {}
@@ -147,6 +142,7 @@ impl<'a> Engine<'a, '_, '_> {
                             return Ok(Some(Item::Field(
                                 self.class_ref(&unit, c),
                                 id.name.to_string(),
+                                false,
                             )));
                         }
                     }
@@ -390,7 +386,7 @@ impl<'a> Engine<'a, '_, '_> {
         Ok(value)
     }
 
-    fn initializer(
+    pub(super) fn initializer(
         &mut self,
         unit: &Rc<Unit<'a>>,
         init: &'a Expression<'a>,
@@ -474,13 +470,16 @@ impl<'a> Engine<'a, '_, '_> {
             self.limited = true;
             return Ok(None);
         }
-        // A module may reach itself again through its own exports.
-        let key = (path.to_owned(), name.to_owned());
-        if !self.exporting.insert(key.clone()) {
+        // Barrels can lead to one module on many ways. The first visit of a
+        // search already gives its answer.
+        let first = self.exporting.is_empty();
+        if !self.exporting.insert((path.to_owned(), name.to_owned())) {
             return Ok(None);
         }
         let found = self.export_of(path, name, hops);
-        self.exporting.remove(&key);
+        if first {
+            self.exporting.clear();
+        }
         found
     }
 
@@ -585,7 +584,12 @@ impl<'a> Engine<'a, '_, '_> {
                 if matches!(next, Found::External(..)) {
                     continue;
                 }
-                if found.is_some() {
+                let same = match (&found, &next) {
+                    (None, _) => true,
+                    (Some(Found::Symbol(a, x)), Found::Symbol(b, y)) => a.path == b.path && x == y,
+                    _ => false,
+                };
+                if !same {
                     return Ok(None);
                 }
                 found = Some(next);
@@ -619,305 +623,4 @@ impl<'a> Engine<'a, '_, '_> {
             }
         }
     }
-
-    pub(super) fn superclass(&mut self, class: &Rc<ClassRef<'a>>) -> Option<Arg<'a>> {
-        let base = class.class.super_class.as_ref()?;
-        let result = match base.get_inner_expression() {
-            Expression::Identifier(id) => match class.unit.symbol(id) {
-                Some(symbol) => self.symbol(&class.unit, symbol),
-                None => Ok(Arg::object(
-                    Kind::Unknown,
-                    id.name.to_string(),
-                    Home::Global,
-                )),
-            },
-            _ => Ok(Arg::unknown()),
-        };
-        result.map_err(|e| self.error.get_or_insert(e)).ok()
-    }
-
-    /// Instance member by name, including inherited ones.
-    pub(super) fn class_member(
-        &mut self,
-        class: &Rc<ClassRef<'a>>,
-        name: &str,
-        setter: bool,
-    ) -> Option<Member<'a>> {
-        let mut class = class.clone();
-        for _ in 0..8 {
-            if let Some(found) = own_member(&class, name, false, setter) {
-                return Some(found);
-            }
-            match self.superclass(&class)?.val {
-                Val::Class(next) => class = next,
-                _ => return None,
-            }
-        }
-        None
-    }
-
-    pub(super) fn member(&mut self, object: &Arg<'a>, name: &str) -> Arg<'a> {
-        let part = object.part(&format!(".{name}"));
-        match &object.val {
-            Val::Object(Kind::Literal(shape)) => {
-                if let Some(value) = shape.props.borrow().get(name) {
-                    let mut value = value.clone();
-                    if object.home != Home::Local
-                        && !matches!(value.val, Val::Func(_) | Val::Any(_) | Val::Object(_))
-                    {
-                        // Other code can assign the property of a shared object.
-                        value.val = Val::Unknown;
-                        if value.id.is_empty() {
-                            (value.id, value.home) = (part.id, part.home);
-                        }
-                    }
-                    if let (Val::Func(c), None) = (&value.val, name.strip_prefix('#')) {
-                        if c.this.is_none() && !c.def.call.arrow() {
-                            let this = Some(object.clone());
-                            let c = Closure::new(c.def.clone(), c.scope.clone(), this);
-                            value.val = Val::Func(Rc::new(c));
-                        }
-                    }
-                    return value;
-                }
-                let getter = shape.getters.borrow().contains_key(name);
-                if object.home == Home::Local && object.exact && !shape.open.get() && !getter {
-                    return Arg::new(Val::Undefined);
-                }
-                part
-            }
-            Val::Object(Kind::Instance(class, _)) => {
-                let class = class.clone();
-                self.instance_member(object, &class, name, part)
-            }
-            Val::Class(class) => match own_member(class, name, true, false) {
-                Some(Member::Method(def, MethodDefinitionKind::Method)) => closure_of(def, None),
-                Some(Member::Property(owner, p)) => {
-                    let value = p
-                        .value
-                        .as_ref()
-                        .map(|v| self.initializer(&owner.unit, v, true, None));
-                    let mut value = self.settle(value).unwrap_or_else(Arg::unknown);
-                    if !matches!(value.val, Val::Func(_)) {
-                        if !p.readonly && !matches!(value.val, Val::Object(_)) {
-                            value.val = Val::Unknown;
-                        }
-                        value.id = format!("{}::{}.{name}", owner.unit.path, owner.name);
-                        value.home = Home::Module;
-                    }
-                    value
-                }
-                _ => part,
-            },
-            Val::Object(Kind::Namespace(path)) => {
-                let found = self.exported(path, name, 0);
-                let value = match self.settle(Some(found)).flatten() {
-                    Some(found) => {
-                        let value = self.found(found);
-                        self.settle(Some(value))
-                    }
-                    None => None,
-                };
-                value.unwrap_or(part)
-            }
-            Val::Object(Kind::External(module, base)) => {
-                let full = if base == "*" {
-                    name.to_owned()
-                } else {
-                    format!("{base}.{name}")
-                };
-                let kind = Kind::External(module.clone(), full);
-                Arg {
-                    val: Val::Object(kind),
-                    ..part
-                }
-            }
-            Val::Object(Kind::Interface(unit, ty)) => {
-                let (unit, ty) = (unit.clone(), ty.clone());
-                match self.interface_member(&unit, &ty, name) {
-                    Some(kind) if !matches!(kind, Kind::Unknown) => Arg {
-                        val: Val::Object(kind),
-                        ..part
-                    },
-                    _ => part,
-                }
-            }
-            _ => part,
-        }
-    }
-
-    pub(super) fn settle<T>(&mut self, value: Option<Result<T>>) -> Option<T> {
-        match value? {
-            Ok(value) => Some(value),
-            Err(e) => {
-                self.error.get_or_insert(e);
-                None
-            }
-        }
-    }
-
-    fn instance_member(
-        &mut self,
-        object: &Arg<'a>,
-        class: &Rc<ClassRef<'a>>,
-        name: &str,
-        part: Arg<'a>,
-    ) -> Arg<'a> {
-        match self.class_member(class, name, false) {
-            Some(Member::Method(def, MethodDefinitionKind::Method)) => {
-                closure_of(def, Some(object.clone()))
-            }
-            Some(Member::Method(def, _)) => {
-                // The value of an accessor comes from its return type.
-                let ty = match &def.call {
-                    Callable::Function(f) => f.return_type.as_ref(),
-                    _ => None,
-                };
-                match ty.map(|t| self.type_kind(&def.unit, &t.type_annotation)) {
-                    Some(kind) if !matches!(kind, Kind::Unknown) => Arg {
-                        val: Val::Object(kind),
-                        ..part
-                    },
-                    _ => part,
-                }
-            }
-            Some(Member::Property(owner, p)) => {
-                if let Some(call) = p.value.as_ref().and_then(callable) {
-                    let def = Rc::new(Def {
-                        unit: owner.unit.clone(),
-                        name: name.into(),
-                        at: p.key.span().start,
-                        span: p.span,
-                        call,
-                        class: Some(owner),
-                    });
-                    return closure_of(def, Some(object.clone()));
-                }
-                let kind = p.type_annotation.as_ref().map_or(Kind::Unknown, |t| {
-                    self.type_kind(&owner.unit, &t.type_annotation)
-                });
-                let mut out = part;
-                let value = match (&kind, &p.value) {
-                    (Kind::Unknown | Kind::Interface(..), Some(init)) => {
-                        let value =
-                            self.initializer(&owner.unit, init, false, Some(object.clone()));
-                        self.settle(Some(value))
-                    }
-                    _ => None,
-                };
-                out.val = match value.map(|v| v.val) {
-                    Some(Val::Object(Kind::Literal(shape))) => {
-                        // Methods may add or replace properties at any time.
-                        shape.open.set(true);
-                        Val::Object(Kind::Literal(shape))
-                    }
-                    Some(v @ (Val::Object(_) | Val::Func(_))) => v,
-                    Some(v) if p.readonly => v,
-                    _ if !matches!(kind, Kind::Unknown) => Val::Object(kind),
-                    _ => Val::Unknown,
-                };
-                out
-            }
-            Some(Member::Param(owner, p)) => {
-                let mut out = part;
-                if let Some(t) = &p.pattern.type_annotation {
-                    let kind = self.type_kind(&owner.unit, &t.type_annotation);
-                    if !matches!(kind, Kind::Unknown) {
-                        out.val = Val::Object(kind);
-                    }
-                }
-                out
-            }
-            None => {
-                let mut class = class.clone();
-                for _ in 0..8 {
-                    match self.superclass(&class).map(|b| b.val) {
-                        Some(Val::Class(next)) => class = next,
-                        Some(Val::Object(Kind::External(module, base))) => {
-                            return Arg {
-                                val: Val::Object(Kind::External(module, format!("{base}.{name}"))),
-                                ..part
-                            }
-                        }
-                        _ => break,
-                    }
-                }
-                part
-            }
-        }
-    }
-}
-
-pub(super) fn closure_of<'a>(def: Rc<Def<'a>>, this: Option<Arg<'a>>) -> Arg<'a> {
-    Arg::new(Val::Func(Rc::new(Closure::new(def, None, this))))
-}
-
-fn method<'a>(class: &Rc<ClassRef<'a>>, m: &'a MethodDefinition<'a>) -> Rc<Def<'a>> {
-    Rc::new(Def {
-        unit: class.unit.clone(),
-        name: class.unit.key(&m.key),
-        at: m.key.span().start,
-        span: m.span,
-        call: Callable::Function(&m.value),
-        class: Some(class.clone()),
-    })
-}
-
-pub(super) fn constructor<'a>(class: &Rc<ClassRef<'a>>) -> Option<Rc<Def<'a>>> {
-    class.class.body.body.iter().find_map(|item| match item {
-        ClassElement::MethodDefinition(m)
-            if m.kind == MethodDefinitionKind::Constructor && m.value.body.is_some() =>
-        {
-            Some(method(class, m))
-        }
-        _ => None,
-    })
-}
-
-pub(super) fn own_member<'a>(
-    class: &Rc<ClassRef<'a>>,
-    name: &str,
-    statics: bool,
-    setter: bool,
-) -> Option<Member<'a>> {
-    let unit = &class.unit;
-    let mut declared = None;
-    for item in &class.class.body.body {
-        match item {
-            ClassElement::MethodDefinition(m)
-                if m.r#static == statics && unit.key(&m.key) == name =>
-            {
-                if m.kind == MethodDefinitionKind::Constructor {
-                    continue;
-                }
-                if (m.kind == MethodDefinitionKind::Set) != setter {
-                    continue;
-                }
-                let found = Member::Method(method(class, m), m.kind);
-                if m.value.body.is_some() {
-                    return Some(found);
-                }
-                declared = Some(found);
-            }
-            ClassElement::PropertyDefinition(p)
-                if !setter && p.r#static == statics && unit.key(&p.key) == name =>
-            {
-                return Some(Member::Property(class.clone(), p));
-            }
-            _ => {}
-        }
-    }
-    if declared.is_none() && !statics && !setter {
-        let ctor = constructor(class)?;
-        for p in &ctor.call.params().items {
-            if (p.accessibility.is_some() || p.readonly)
-                && p.pattern
-                    .get_binding_identifier()
-                    .is_some_and(|id| id.name == name)
-            {
-                return Some(Member::Param(class.clone(), p));
-            }
-        }
-    }
-    declared
 }

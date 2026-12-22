@@ -20,6 +20,7 @@ pub(crate) mod card;
 mod enter;
 mod expr;
 mod library;
+mod members;
 mod names;
 mod resolve;
 mod source;
@@ -27,9 +28,11 @@ pub(crate) mod state;
 mod summary;
 mod types;
 mod unit;
+mod value;
 mod walk;
 pub(crate) use summary::label;
 pub(crate) use unit::{Pool, Unit, Units};
+pub(crate) use value::*;
 
 const MAX_DEPTH: usize = 8;
 const MAX_FRAMES: usize = 256;
@@ -41,31 +44,6 @@ const MAX_NEST: usize = 160;
 const MAX_WORK: usize = 200_000;
 /// Longest text that constant folding keeps.
 const MAX_TEXT: usize = 4_096;
-
-/// Where an object lives relative to the inspected call.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Home {
-    Local,
-    Argument,
-    Captured,
-    Receiver,
-    Module,
-    Global,
-    Unknown,
-}
-impl Home {
-    pub fn name(self) -> &'static str {
-        match self {
-            Home::Local => "local",
-            Home::Argument => "argument",
-            Home::Captured => "captured",
-            Home::Receiver => "receiver",
-            Home::Module => "module",
-            Home::Global => "global",
-            Home::Unknown => "unknown",
-        }
-    }
-}
 
 #[derive(Clone)]
 pub(crate) enum Callable<'a> {
@@ -122,28 +100,6 @@ pub(crate) struct ClassRef<'a> {
     pub class: &'a Class<'a>,
 }
 
-pub(crate) struct Closure<'a> {
-    pub def: Rc<Def<'a>>,
-    /// Bindings of the activation that created it.
-    scope: Option<Rc<Frame<'a>>>,
-    this: Option<Arg<'a>>,
-    /// Leading arguments fixed by bind.
-    bound: Vec<Arg<'a>>,
-}
-impl<'a> Closure<'a> {
-    fn new(def: Rc<Def<'a>>, scope: Option<Rc<Frame<'a>>>, this: Option<Arg<'a>>) -> Self {
-        Self {
-            def,
-            scope,
-            this,
-            bound: vec![],
-        }
-    }
-    fn given(&self, args: &[Arg<'a>]) -> Vec<Arg<'a>> {
-        self.bound.iter().chain(args).cloned().collect()
-    }
-}
-
 pub(crate) struct Frame<'a> {
     /// Number of the activation. Zero outside of the walked code.
     id: usize,
@@ -171,265 +127,6 @@ impl<'a> Frame<'a> {
             at = frame.parent.clone();
         }
         None
-    }
-}
-
-/// Known properties of an object literal.
-#[derive(Default)]
-pub(crate) struct Shape<'a> {
-    props: RefCell<HashMap<String, Arg<'a>>>,
-    getters: RefCell<HashMap<String, Rc<Closure<'a>>>>,
-    setters: RefCell<HashMap<String, Rc<Closure<'a>>>>,
-    /// Other properties may exist.
-    open: Cell<bool>,
-}
-impl<'a> Shape<'a> {
-    fn put(&self, name: &str, value: Arg<'a>) {
-        self.getters.borrow_mut().remove(name);
-        self.setters.borrow_mut().remove(name);
-        self.props.borrow_mut().insert(name.to_owned(), value);
-    }
-    /// Other code or an unknown key may have changed every property.
-    fn blur(&self) {
-        self.open.set(true);
-        for value in self.props.borrow_mut().values_mut() {
-            *value = value.clone().join(Arg::unknown());
-        }
-    }
-}
-
-/// Functions that one value may hold.
-#[derive(Clone, Default)]
-pub(crate) struct Choice<'a> {
-    functions: Vec<Rc<Closure<'a>>>,
-    /// Built-ins by name, such as Math.random.
-    globals: Vec<String>,
-    /// Something else may be there as well.
-    open: bool,
-}
-
-#[derive(Clone)]
-pub(crate) enum Kind<'a> {
-    Unknown,
-    /// A built-in value whose methods are known not to run project code.
-    Builtin,
-    Array,
-    Map,
-    Set,
-    Promise(Rc<Arg<'a>>),
-    /// The flag marks a declared type. A subclass may be behind it.
-    Instance(Rc<ClassRef<'a>>, bool),
-    /// Declared by a type that only names a shape.
-    Interface(Rc<Unit<'a>>, String),
-    Literal(Rc<Shape<'a>>),
-    Namespace(String),
-    External(String, String),
-}
-
-#[derive(Clone)]
-pub(crate) enum Val<'a> {
-    Unknown,
-    Undefined,
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Func(Rc<Closure<'a>>),
-    /// Any number of further arguments.
-    Rest,
-    /// One of several functions. Which one is decided at run time.
-    Any(Rc<Choice<'a>>),
-    Class(Rc<ClassRef<'a>>),
-    Object(Kind<'a>),
-}
-
-/// Marks a source that may or may not differ between calls.
-pub(crate) const MAYBE: &str = "unknown stability of ";
-
-#[derive(Clone)]
-pub(crate) struct Arg<'a> {
-    pub val: Val<'a>,
-    /// Identity of the storage behind the value. Empty for plain results.
-    pub id: String,
-    pub home: Home,
-    /// False when several objects may be behind the name.
-    pub exact: bool,
-    /// Sources that differ between calls and flow into this value.
-    pub fresh: BTreeSet<String>,
-}
-impl<'a> Arg<'a> {
-    fn new(val: Val<'a>) -> Self {
-        Self {
-            val,
-            id: String::new(),
-            home: Home::Local,
-            exact: true,
-            fresh: BTreeSet::new(),
-        }
-    }
-    fn unknown() -> Self {
-        Self::new(Val::Unknown)
-    }
-    fn object(kind: Kind<'a>, id: String, home: Home) -> Self {
-        Self {
-            id,
-            home,
-            ..Self::new(Val::Object(kind))
-        }
-    }
-    /// Same storage region, unknown shape.
-    fn part(&self, name: &str) -> Self {
-        Self {
-            val: Val::Unknown,
-            id: if self.id.is_empty() {
-                String::new()
-            } else {
-                format!("{}{name}", self.id)
-            },
-            ..self.clone()
-        }
-    }
-    fn truth(&self) -> Option<bool> {
-        Some(match &self.val {
-            Val::Undefined | Val::Null => false,
-            Val::Bool(b) => *b,
-            Val::Num(n) => *n != 0.0 && !n.is_nan(),
-            Val::Str(s) => !s.is_empty(),
-            Val::Func(_) | Val::Class(_) => true,
-            Val::Object(
-                Kind::Unknown | Kind::Builtin | Kind::Interface(..) | Kind::External(..),
-            ) => return None,
-            // A parameter with an object type may still be absent or widened.
-            Val::Object(_) if self.home == Home::Local && self.exact => true,
-            _ => return None,
-        })
-    }
-    fn missing(&self) -> Option<bool> {
-        match &self.val {
-            Val::Undefined => Some(true),
-            Val::Unknown | Val::Any(_) | Val::Rest => None,
-            Val::Object(_) if self.home != Home::Local || !self.exact => None,
-            _ => Some(false),
-        }
-    }
-    /// Null or undefined, as optional chains and ?? test it.
-    fn nullish(&self) -> Option<bool> {
-        match &self.val {
-            Val::Null => Some(true),
-            _ => self.missing(),
-        }
-    }
-    fn constant(&self) -> bool {
-        matches!(
-            self.val,
-            Val::Undefined
-                | Val::Null
-                | Val::Bool(_)
-                | Val::Num(_)
-                | Val::Str(_)
-                | Val::Func(_)
-                | Val::Class(_)
-        )
-    }
-    /// No branch, alias or unknown part in the value itself.
-    fn exact_text(&self) -> bool {
-        self.exact || matches!(self.val, Val::Object(Kind::Builtin))
-    }
-    /// What a value built from this one depends on. Sources that are merely
-    /// not known to be stable carry the mark MAYBE.
-    fn sources(&self) -> BTreeSet<String> {
-        let mut out = self.fresh.clone();
-        let open = matches!(
-            self.home,
-            Home::Captured | Home::Receiver | Home::Module | Home::Global | Home::Unknown
-        );
-        if open && !self.constant() && out.is_empty() {
-            let name = if self.id.is_empty() {
-                "a value"
-            } else {
-                &self.id
-            };
-            out.insert(format!("{MAYBE}{name}"));
-        }
-        out
-    }
-    fn describe(&self) -> Option<String> {
-        Some(match &self.val {
-            Val::Undefined => "undefined".into(),
-            Val::Null => "null".into(),
-            Val::Bool(b) => b.to_string(),
-            Val::Num(n) => n.to_string(),
-            Val::Str(s) => json!(s).to_string(),
-            Val::Func(f) if !f.def.name.is_empty() => format!("function {}", f.def.name),
-            _ if !self.id.is_empty() => self.id.clone(),
-            _ => return None,
-        })
-    }
-    /// Combine two values of which at least one is a known function.
-    fn choice(&self, other: &Self) -> Option<Choice<'a>> {
-        let mut out = Choice::default();
-        for a in [self, other] {
-            match &a.val {
-                Val::Func(c) => out.functions.push(c.clone()),
-                Val::Any(c) => {
-                    out.functions.extend(c.functions.iter().cloned());
-                    out.globals.extend(c.globals.iter().cloned());
-                    out.open |= c.open;
-                }
-                Val::Undefined | Val::Null => {}
-                Val::Unknown if a.home == Home::Global && !a.id.is_empty() => {
-                    out.globals.push(a.id.clone());
-                }
-                _ => out.open = true,
-            }
-        }
-        if out.functions.is_empty() {
-            return None;
-        }
-        let mut seen = HashSet::new();
-        out.functions
-            .retain(|c| seen.insert((c.def.unit.path.clone(), c.def.at)));
-        out.globals.sort();
-        out.globals.dedup();
-        Some(out)
-    }
-    fn join(mut self, other: Self) -> Self {
-        self.fresh.extend(other.fresh.iter().cloned());
-        let same = match (&self.val, &other.val) {
-            (Val::Undefined, Val::Undefined) | (Val::Null, Val::Null) => true,
-            (Val::Bool(a), Val::Bool(b)) => a == b,
-            (Val::Num(a), Val::Num(b)) => a == b,
-            (Val::Str(a), Val::Str(b)) => a == b,
-            (Val::Func(a), Val::Func(b)) => Rc::ptr_eq(&a.def, &b.def),
-            (Val::Object(_), Val::Object(_)) => self.id == other.id && !self.id.is_empty(),
-            _ => false,
-        };
-        if same {
-            return self;
-        }
-        if let Some(choice) = self.choice(&other) {
-            return Self {
-                val: Val::Any(Rc::new(choice)),
-                id: String::new(),
-                home: self.home.max(other.home),
-                exact: false,
-                fresh: self.fresh,
-            };
-        }
-        let absent = |a: &Self| matches!(a.val, Val::Undefined | Val::Null);
-        let mut kept = if absent(&self) || (other.home > self.home && !absent(&other)) {
-            Self {
-                fresh: self.fresh,
-                ..other
-            }
-        } else {
-            self
-        };
-        kept.exact = false;
-        if !matches!(kept.val, Val::Object(_) | Val::Func(_) | Val::Any(_)) {
-            kept.val = Val::Unknown;
-        }
-        kept
     }
 }
 
@@ -527,7 +224,8 @@ pub(crate) struct Input<'a> {
 #[derive(Clone)]
 pub(crate) enum Source<'a> {
     Symbol(Rc<Unit<'a>>, SymbolId),
-    Member(Rc<ClassRef<'a>>, String),
+    /// The flag marks a static member.
+    Member(Rc<ClassRef<'a>>, String, bool),
     Environment,
 }
 
@@ -627,8 +325,8 @@ fn push(guards: &mut Vec<Guard>, guard: &Guard) -> bool {
     room
 }
 
-/// Definition, timing and the steps of a function given to other code.
-type Handed = (String, u32, &'static str, std::ops::Range<usize>);
+/// A function given to other code, when it runs and its steps.
+type Handed<'a> = (Rc<Closure<'a>>, &'static str, std::ops::Range<usize>);
 type Memo<'a> = HashMap<(String, u32, String), Rc<Outcome<'a>>>;
 
 struct Outcome<'a> {
@@ -666,7 +364,7 @@ pub(crate) struct Engine<'a, 'g, 'db> {
     error: Option<anyhow::Error>,
     overrides: HashMap<(String, usize, usize), (String, usize, usize)>,
     path: Path,
-    handed: Vec<Handed>,
+    handed: Vec<Handed<'a>>,
     stack: Vec<(String, u32)>,
     owner: Vec<String>,
     frames: usize,
@@ -681,6 +379,13 @@ pub(crate) struct Engine<'a, 'g, 'db> {
     /// Exports that are being resolved.
     exporting: HashSet<(String, String)>,
     memo: Memo<'a>,
+    /// Grows whenever state that several functions share changes. Earlier
+    /// walks saw other values then.
+    epoch: usize,
+    /// Objects that one release has passed on already.
+    releasing: HashSet<*const Shape<'a>>,
+    /// Calls in a list of promises that certainly reject.
+    rejected: usize,
     globals: HashMap<(String, SymbolId), Arg<'a>>,
     /// Every activation. Closures and their frames refer to each other.
     live: Vec<Rc<Frame<'a>>>,
@@ -730,6 +435,9 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
             building: vec![],
             exporting: HashSet::new(),
             memo: Memo::new(),
+            epoch: 0,
+            releasing: HashSet::new(),
+            rejected: 0,
             globals: HashMap::new(),
             live: vec![],
         }
@@ -740,20 +448,21 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
         self.overrides.insert(from, to);
     }
 
-    pub fn run(&mut self, def: &Rc<Def<'a>>, scope: Option<Rc<Frame<'a>>>) -> Result<()> {
-        let this = def.class.as_ref().map(|c| {
+    pub fn run(&mut self, code: &Rc<Closure<'a>>) -> Result<()> {
+        let def = &code.def;
+        let own = def.class.as_ref().map(|c| {
             Arg::object(
                 Kind::Instance(c.clone(), true),
                 "this".into(),
                 Home::Receiver,
             )
         });
-        let frame = self.enter(def, scope, this);
+        let frame = self.enter(def, code.scope.clone(), code.this.clone().or(own));
         self.stack.push((def.unit.path.clone(), def.at));
         self.owner.push(def.name.clone());
         self.visited.push(def.clone());
         let cx = Cx::default();
-        self.parameters(&frame, def, None, Home::Argument, &cx)?;
+        self.parameters(&frame, def, None, &code.bound, &cx)?;
         let link = self.link(&def.unit, Span::empty(def.at));
         self.contract(&def.name, &cx, link);
         if let Some(body) = def.call.body() {

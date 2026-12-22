@@ -47,7 +47,7 @@ impl Graph<'_> {
 
     // When candidates can be discarded or expanded, let the visitor stop at
     // the first extra output row instead of limiting the input candidates.
-    fn visit_rows(
+    pub(crate) fn visit_rows(
         &self,
         kind: &str,
         name: &str,

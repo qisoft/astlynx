@@ -82,15 +82,14 @@ impl<'a> Call<'a> {
     }
 }
 
-/// Implementations of one call that are followed.
-const ALTERNATIVES: usize = 6;
-
-/// The call settles every promise of its argument list.
-fn joins(unit: &Unit, site: &Site) -> bool {
-    matches!(
-        unit.slice(site.callee.span()),
-        "Promise.all" | "Promise.allSettled"
-    )
+/// The call settles every promise of its argument list. True if one rejection
+/// is enough to reject it.
+fn joins(unit: &Unit, site: &Site) -> Option<bool> {
+    match unit.slice(site.callee.span()) {
+        "Promise.all" => Some(true),
+        "Promise.allSettled" => Some(false),
+        _ => None,
+    }
 }
 
 fn root(e: &Expression) -> bool {
@@ -130,18 +129,19 @@ impl<'a> Engine<'a, '_, '_> {
         usage: Use,
     ) -> Result<Arg<'a>> {
         let unit = &f.unit;
-        let mut cx = cx.clone();
-        let mut gated = false;
         let gate = if site.optional {
             Some(site.callee)
         } else {
             optional(site.callee)
         };
         if let Some(gate) = gate {
-            let value = self.quietly(|e| e.expr(f, gate, &Cx::default()))?;
+            let (value, fails) = self.quietly(|e| {
+                let value = e.expr(f, gate, &Cx::default())?;
+                Ok((value, e.path.dead == Some(Exit::Throw)))
+            })?;
             match value.nullish() {
                 Some(true) => {
-                    self.expr(f, gate, &cx)?;
+                    self.expr(f, gate, cx)?;
                     return Ok(Arg::new(Val::Undefined));
                 }
                 Some(false) => {}
@@ -149,16 +149,18 @@ impl<'a> Engine<'a, '_, '_> {
                 None => {
                     // The receiver runs before the check.
                     self.gates.push((f.id, gate.span(), cx.clone()));
-                    gated = true;
-                    cx = cx.guarded(format!("{} != null", compact(unit.slice(gate.span()), 60)))
+                    let text = compact(unit.slice(gate.span()), 60);
+                    let inner = cx.guarded(format!("{text} != null"));
+                    let result = self.aside(|e| e.callee(f, site, &inner, usage));
+                    self.gates.pop();
+                    if fails && self.path.dead.is_none() {
+                        self.path.dead = Some(Exit::Throw);
+                    }
+                    return result.map(|v| v.join(Arg::new(Val::Undefined)));
                 }
             }
         }
-        let result = self.callee(f, site, &cx, usage);
-        if gated {
-            self.gates.pop();
-        }
-        result
+        self.callee(f, site, cx, usage)
     }
 
     fn callee(
@@ -173,6 +175,18 @@ impl<'a> Engine<'a, '_, '_> {
         let mut name = String::new();
         let (recv, value) = if let Expression::Super(_) = inner {
             (f.this.clone(), Arg::unknown())
+        } else if let Some((m, Expression::Super(_))) =
+            inner.as_member_expression().map(|m| (m, m.object()))
+        {
+            name = member_name(m).unwrap_or_default();
+            // Its type is known here, so no override can take the call.
+            let this = f.this.clone().map(|mut this| {
+                if let Val::Object(Kind::Instance(_, open)) = &mut this.val {
+                    *open = false;
+                }
+                this
+            });
+            (this, self.super_member(f, &name, m.span(), cx)?)
         } else if let Some(m) = inner.as_member_expression() {
             let object = self.expr(f, m.object(), cx)?;
             let mut key = member_name(m);
@@ -194,6 +208,8 @@ impl<'a> Engine<'a, '_, '_> {
             (None, self.expr(f, inner, cx)?)
         };
         let mut args = vec![];
+        let settled = joins(unit, &site);
+        let before = self.rejected;
         for a in site.arguments {
             match a {
                 Argument::SpreadElement(s) => {
@@ -203,8 +219,12 @@ impl<'a> Engine<'a, '_, '_> {
                     let e = a.to_expression();
                     let value = match e.get_inner_expression() {
                         // Promise.all waits for the calls in its list.
-                        Expression::ArrayExpression(list) if joins(unit, &site) => {
-                            self.array(f, list, cx, usage)?
+                        Expression::ArrayExpression(list) if settled.is_some() => {
+                            let each = match usage {
+                                Use::Awaited => Use::Joined,
+                                other => other,
+                            };
+                            self.array(f, list, cx, each)?
                         }
                         _ => self.expr(f, e, cx)?,
                     };
@@ -250,9 +270,13 @@ impl<'a> Engine<'a, '_, '_> {
             usage,
         };
         if matches!(inner, Expression::Super(_)) {
-            return self.construct_parent(f, call, cx);
+            return self.construct_parent(f, call, site.span, cx);
         }
+        let rejects = std::mem::replace(&mut self.rejected, before) > before;
         let result = self.dispatch(&call, value, cx, root(inner))?;
+        if rejects && settled == Some(true) && self.path.dead.is_none() {
+            self.path.dead = Some(Exit::Throw);
+        }
         Ok(result)
     }
 
@@ -303,6 +327,7 @@ impl<'a> Engine<'a, '_, '_> {
             Val::Undefined | Val::Null | Val::Bool(_) | Val::Num(_) | Val::Str(_) => {
                 let link = call.link.clone();
                 self.emit(cx, "error", "inferred", "callee is not a function", link);
+                self.path.dead.get_or_insert(Exit::Throw);
                 return Ok(Arg::unknown());
             }
             _ => {}
@@ -435,6 +460,7 @@ impl<'a> Engine<'a, '_, '_> {
         self.escape(call, cx)?;
         for a in &call.args {
             if let Val::Object(Kind::Literal(shape)) = &a.val {
+                self.epoch += 1;
                 shape.blur();
             }
         }
@@ -478,16 +504,15 @@ impl<'a> Engine<'a, '_, '_> {
         }
         let mut keys = vec![];
         for a in &call.args {
-            identities(a, true, 0, &mut keys);
+            identities(a, true, &mut vec![], &mut keys);
         }
         if kind == "network" {
             let verb = call.name.to_ascii_uppercase();
             let known = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"];
             let options = call.args.iter().find_map(|a| match &a.val {
-                Val::Object(Kind::Literal(shape)) => Some((
-                    shape.props.borrow().get("method").map(|m| m.describe()),
-                    shape.open.get(),
-                )),
+                Val::Object(Kind::Literal(shape)) => {
+                    Some((shape.prop("method").map(|m| m.describe()), shape.is_open()))
+                }
                 _ => None,
             });
             let method = if known.contains(&verb.as_str()) {
@@ -708,6 +733,13 @@ impl<'a> Engine<'a, '_, '_> {
                 json!({"path":d.unit.path,"line":line,"column":column,"name":d.name,"owner":owner})
             })
             .collect();
+        let mut distinct: Vec<Value> = vec![];
+        for row in rows {
+            if !distinct.contains(&row) {
+                distinct.push(row);
+            }
+        }
+        let rows = distinct;
         let row =
             json!({"site":call.link.json(),"via":call.link.via,"candidates":rows,"more":more});
         if !self.candidates.contains(&row) {
@@ -756,17 +788,17 @@ impl<'a> Engine<'a, '_, '_> {
                 branch: i,
                 of: 0,
             };
-            let before = self.path.clone();
-            let value = self.enter_call(
-                &c.def.clone(),
-                c.scope.clone(),
-                c.this.clone().or(call.recv.clone()),
-                &c.given(&call.args),
-                call.link.clone(),
-                &cx.under(guard),
-                call.usage,
-            )?;
-            self.path = before;
+            let value = self.aside(|e| {
+                e.enter_call(
+                    &c.def,
+                    c.scope.clone(),
+                    c.this.clone().or(call.recv.clone()),
+                    &c.given(&call.args),
+                    call.link.clone(),
+                    &cx.under(guard),
+                    call.usage,
+                )
+            })?;
             out = Some(match out {
                 Some(old) => old.join(value),
                 None => value,

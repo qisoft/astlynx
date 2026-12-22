@@ -333,7 +333,7 @@ import { createRetryer } from './packages/query-core/src/retryer'
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))
 const run = async (act) => { const E = new Error('E'); let calls = 0, fails = 0; const r = createRetryer({ fn: async () => { calls++; throw E }, onFail: () => fails++, retry: 3, retryDelay: 20, networkMode: 'always', canRun: () => true }); const p = r.start().then(() => 'ok', (e) => (e === E ? 'E' : e.constructor.name)); await wait(5); act(r); const end = await Promise.race([p, wait(300).then(() => 'never settles')]); await wait(100); return { calls, fails, end } }
 const one = await run((r) => r.cancelRetry()), two = await run((r) => r.cancel()), none = await run(() => {})
-answer({ 'experiment 1 calls of fn': one.calls, 'experiment 1 rejection': one.end, 'experiment 1 calls of onFail': one.fails, 'experiment 2 calls of fn': two.calls, 'experiment 2 rejection': two.end === 'E' ? 'E' : 'CancelledError', 'without cancelling, calls of fn': none.calls })
+answer({ 'experiment 1 calls of fn': one.calls, 'experiment 1 rejection': one.end, 'experiment 1 calls of onFail': one.fails, 'experiment 2 calls of fn': two.calls, 'experiment 2 rejection': /^CancelledError\d*$/.test(two.end) ? 'CancelledError' : two.end, 'without cancelling, calls of fn': none.calls })
 '''
 
 [[task]]
@@ -350,7 +350,7 @@ const setup = () => { const cache = new MutationCache(); const client = new Quer
 const settle = () => new Promise((r) => setTimeout(r, 5))
 await check('first removal', async () => { const [cache, client, seen] = setup(); const m = cache.build(client, {}); equal(cache.remove(m), true); await settle(); equal(seen.filter((t) => t === 'removed').length, 1) })
 await check('second removal', async () => { const [cache, client, seen] = setup(); const m = cache.build(client, {}); cache.remove(m); equal(cache.remove(m), false); await settle(); equal(seen.filter((t) => t === 'removed').length, 1) }, true)
-await check('scope order', async () => { const [cache, client] = setup(); const order = []; const mk = (n) => cache.build(client, { scope: { id: 's' }, mutationFn: async () => { order.push(n); await settle(); return n } }); const a = mk('a'), b = mk('b'), c = mk('c'); cache.remove(b); await Promise.all([a.execute(), c.execute()]); equal(order, ['a', 'c']) }, true)
+await check('scope order', async () => { const [cache, client] = setup(); const order = []; let open; const gate = new Promise((r) => { open = r }); const mk = (n) => cache.build(client, { scope: { id: 's' }, mutationFn: async () => { order.push(n); if (n === 'a') await gate; return n } }); const a = mk('a'), b = mk('b'), c = mk('c'); cache.remove(b); const all = Promise.all([a.execute(), c.execute()]); await settle(); await settle(); equal(order, ['a']); open(); await all; equal(order, ['a', 'c']) }, true)
 await check('clear', async () => { const [cache, client, seen] = setup(); cache.build(client, {}); cache.build(client, {}); cache.clear(); await settle(); equal(seen.filter((t) => t === 'removed').length, 2); equal(cache.getAll(), []) }, true)
 '''
 [[task.reference]]
@@ -586,9 +586,10 @@ code = '''
 import { retry } from './src/vs/base/common/async'
 const counted = (fail) => { const f = async () => { f.n++; if (f.n <= fail) throw new Error('e' + f.n); return f.n }; f.n = 0; return f }
 await check('succeeds', async () => { const f = counted(2); equal(await retry(f, 1, 3), 3) })
-await check('no final wait', async () => { const f = counted(9); const t = Date.now(); const e = await retry(f, 80, 1).catch((x) => x); equal(e.message, 'e1'); equal(Date.now() - t < 60, true) })
-await check('waits between', async () => { const f = counted(9); const t = Date.now(); const e = await retry(f, 30, 3).catch((x) => x); equal([e.message, f.n], ['e3', 3]); const d = Date.now() - t; equal(d >= 55 && d < 88, true) }, true)
-await check('stops', async () => { const f = counted(9); const t = Date.now(); const e = await retry(f, 50, 5, (x) => x.message !== 'e2').catch((x) => x); equal([e.message, f.n], ['e2', 2]); equal(Date.now() - t < 95, true) }, true)
+const waited = async (f) => { const real = globalThis.setTimeout, out = []; globalThis.setTimeout = (g, ms, ...a) => { const own = ms >= 30 && ms <= 80; if (own) out.push(ms); return real(g, own ? 1 : ms, ...a) }; try { await f() } finally { globalThis.setTimeout = real } return out }
+await check('no final wait', async () => { const f = counted(9); equal(await waited(async () => { const e = await retry(f, 80, 1).catch((x) => x); equal(e.message, 'e1') }), []) })
+await check('waits between', async () => { const f = counted(9); equal(await waited(async () => { const e = await retry(f, 30, 3).catch((x) => x); equal([e.message, f.n], ['e3', 3]) }), [30, 30]) }, true)
+await check('stops', async () => { const f = counted(9); equal(await waited(async () => { const e = await retry(f, 50, 5, (x) => x.message !== 'e2').catch((x) => x); equal([e.message, f.n], ['e2', 2]) }), [50]) }, true)
 await check('continues', async () => { const f = counted(2); equal(await retry(f, 1, 5, () => true), 3) }, true)
 '''
 [[task.reference]]

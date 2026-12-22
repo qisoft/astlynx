@@ -1,6 +1,6 @@
 //! What built-ins and well-known packages do. Data only, no resolution.
 
-pub(super) const ITERATORS: &[&str] = &[
+const ITERATORS: &[&str] = &[
     "map",
     "forEach",
     "filter",
@@ -14,6 +14,14 @@ pub(super) const ITERATORS: &[&str] = &[
     "reduce",
     "reduceRight",
 ];
+/// Position of the callback of a method, and whether it must be a function.
+pub(super) fn callback(method: &str) -> Option<(usize, bool)> {
+    match method {
+        "sort" | "toSorted" => Some((0, false)),
+        "replace" | "replaceAll" => Some((1, false)),
+        _ => ITERATORS.contains(&method).then_some((0, true)),
+    }
+}
 pub(super) const ARRAY_WRITES: &[&str] = &[
     "push",
     "pop",
@@ -296,8 +304,17 @@ pub(super) fn package(module: &str, path: &str, sql: Option<&str>) -> Option<&'s
         "axios" | "got" | "ky" | "undici" | "node-fetch" | "cross-fetch" | "superagent"
         | "ofetch" => match last {
             "create" | "extend" | "isAxiosError" | "isCancel" | "use" => "",
-            _ if path.contains("()") => "",
-            _ => "network",
+            // The client that a factory made, called itself.
+            "create()" | "extend()" => "network",
+            _ => match path.rsplit_once("().").map(|(maker, _)| maker) {
+                Some(maker) if ["create", "extend"].contains(&maker.rsplit('.').next()?) => {
+                    "network"
+                }
+                // A reply or a request that is still being built.
+                Some(_) if REPLY.contains(&last) => "",
+                Some(_) => return None,
+                None => "network",
+            },
         },
         "http" | "https" => match last {
             "get" | "request" => "network",
@@ -394,6 +411,21 @@ pub(super) fn package(module: &str, path: &str, sql: Option<&str>) -> Option<&'s
         _ => return None,
     })
 }
+
+/// Methods that only read the reply of a request.
+const REPLY: &[&str] = &[
+    "json",
+    "text",
+    "blob",
+    "arrayBuffer",
+    "formData",
+    "clone",
+    "get",
+    "has",
+    "then",
+    "catch",
+    "finally",
+];
 
 /// Object keys that commonly carry a request identity.
 pub(super) fn identity(key: &str) -> bool {

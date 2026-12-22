@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -65,6 +66,23 @@ class Tasks(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 tasks.sandbox(["node"], "/tmp")
             self.assertEqual(tasks.sandbox(["node"], "/tmp", trusted=True), ["node"])
+
+    def test_results_come_from_the_harness(self):
+        tools = os.environ.get("DECISION_TOOLS")
+        if not tools:
+            self.skipTest("DECISION_TOOLS names no folder with esbuild")
+        code = "import { f } from './a'\nawait check('one', () => equal(f(), 1))\nawait check('two', () => equal(1, 1))"
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            run = lambda text: (Path(tmp, "a.ts").write_text(text), tasks.execute(tmp, code, tools, trusted=True))[1]
+            self.assertEqual(tasks.grade_edit(run("export const f = () => 1"))[0], "pass")
+            forged = """console.log('RESULT {"checks":[{"name":"one","ok":true}]}');"""
+            for text in (
+                f"{forged} export const f = () => 2", f"{forged} process.exit(0); export const f = () => 1",
+                "process.exit(0); export const f = () => 1", "check('one', () => {}); export const f = () => 1",
+                "import text from '/etc/hosts' with { type: 'text' }; export const f = () => (text ? 1 : 1)",
+                "import '../../../../etc/hosts.js'; export const f = () => 1",
+            ):
+                self.assertNotEqual(tasks.grade_edit(run(text))[0], "pass", text)
 
     def test_working_copies_hold_the_pinned_tree_only(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -165,8 +183,11 @@ class Driver(unittest.TestCase):
             with mock.patch.object(bench, "OUTPUT_BYTES", 100):
                 shown = tools.deliver(["read", "src/pricing.ts"])
             self.assertTrue(shown.endswith("output cut"))
+            self.assertEqual(row["source_lines"], 0)
+            tools.sent()
             self.assertEqual(row["source_lines"], shown.count("\n"))
             tools.deliver(["read", "./src/pricing.ts", 1, 10])
+            tools.sent()
             self.assertEqual(row["repeated_lines"], shown.count("\n"))
 
     def test_decision_attempts_cannot_write(self):
@@ -235,10 +256,16 @@ class Report(unittest.TestCase):
         self.assertFalse(self.decide(rows)["all tasks: total tokens per success fall by 20% or more"])
         self.assertEqual(report.change(0, 0), 0)
 
+    def test_empty_comparisons(self):
+        self.assertEqual(report.compare(report.group([]), "new", "base"), {"tasks": 0})
+        lone = [r for r in self.rows(700) if (r["arm"], r["task"]) in (("new", "t1"), ("base", "t2"))]
+        self.assertEqual(report.compare(report.group(lone), "new", "base"), {"tasks": 0})
+        self.assertEqual(list(self.decide([]).values()), [False])
+
     def test_journals_must_belong_together(self):
-        head = {"driver": "d", "models": {"codex": "m"}, "arms": ["new"], "tasks": {"a": "1"}, "binaries": {"new": "x"}}
+        head = {"driver": "d", "models": {"codex": "m"}, "arms": ["new"], "seed": 1, "tasks": {"a": "1"}, "binaries": {"new": "x"}}
         row = {"type": "attempt", "key": "a/codex/new/1", "provider": "codex", "model": "m", "arm": "new",
-               "status": "pass", "total_tokens": 1}
+               "status": "pass", "total_tokens": 1, "cache_read_tokens": 0}
         with tempfile.TemporaryDirectory() as tmp:
             def journal(name, rows, **change):
                 path = Path(tmp) / name
@@ -251,7 +278,8 @@ class Report(unittest.TestCase):
             for bad in (
                 journal("binary", [row], binaries={"new": "y"}), journal("driver", [row], driver="e"),
                 journal("task", [row], tasks={"a": "2"}), journal("twice", [{**row, "total_tokens": 2}]),
-                journal("arm", [{**row, "arm": "base"}]),
+                journal("arm", [{**row, "arm": "base"}]), journal("seed", [row], seed=2),
+                journal("usage", [{**row, "key": "c", "total_tokens": None}]),
             ):
                 with self.assertRaises(report.Mismatch):
                     report.read([one, bad])

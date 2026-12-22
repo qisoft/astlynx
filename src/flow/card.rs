@@ -109,18 +109,19 @@ pub(crate) fn card(
         }
     }
     let code = match &item {
-        Item::Callable(def) => Some((def, None)),
-        Item::Made(_, _, c) => Some((&c.def, c.scope.clone())),
+        Item::Callable(def) => Some(Rc::new(Closure::new(def.clone(), None, None))),
+        Item::Made(_, _, c) => Some(c.clone()),
         _ => None,
     };
     match &item {
         Item::Callable(_) | Item::Made(..) => {
-            let (def, scope) = code.unwrap();
+            let code = code.unwrap();
+            let def = &code.def;
             if let Some(class) = &def.class {
                 v["owner"] = json!(class.name);
             }
             if traced {
-                engine.run(def, scope)?;
+                engine.run(&code)?;
                 trace(&mut engine, def, fields, limit, v)?;
                 coverage["effects"] = json!(if engine.limited { "bounded" } else { "checked" });
                 if wants(&["source"]) {
@@ -142,13 +143,13 @@ pub(crate) fn card(
                 outline(class, &mut source);
             }
         }
-        Item::Field(class, name) => {
+        Item::Field(class, name, fixed) => {
             v["owner"] = json!(class.name);
             coverage["effects"] = json!("not applicable");
             if wants(&["source"]) {
-                let span = match resolve::own_member(class, name, false, false) {
-                    Some(resolve::Member::Property(_, p)) => p.span,
-                    Some(resolve::Member::Param(_, p)) => p.span,
+                let span = match members::own_member(class, name, *fixed, false) {
+                    Some(members::Member::Property(_, p)) => p.span,
+                    Some(members::Member::Param(_, p)) => p.span,
                     _ => class.class.span,
                 };
                 source.declaration(&class.unit, span, "target", name);
@@ -219,12 +220,12 @@ pub(crate) fn card(
                     site: blank(),
                     source: Source::Symbol(unit.clone(), *id),
                 },
-                Item::Field(class, name) => Input {
+                Item::Field(class, name, fixed) => Input {
                     id: String::new(),
                     name: name.clone(),
                     home: Home::Receiver,
                     site: blank(),
-                    source: Source::Member(class.clone(), name.clone()),
+                    source: Source::Member(class.clone(), name.clone(), *fixed),
                 },
                 _ => unreachable!(),
             };
@@ -451,42 +452,75 @@ fn trace<'a>(
     Ok(())
 }
 
-/// Name of the class or object variable that holds a declaration.
-pub(crate) fn holder(graph: &Graph, row: &Value) -> Result<String> {
-    let pool = Pool::new();
-    let mut units = Units::new(graph, &pool);
-    let none = || Ok("<module>".to_owned());
-    let Some(unit) = units.get(strv(row, "path"))? else {
-        return none();
-    };
-    let at = unit.offset(
-        row["line"].as_u64().unwrap_or(0) as usize,
-        row["column"].as_u64().unwrap_or(0) as usize,
-    );
-    let Some(at) = at else { return none() };
-    let nodes = unit.sem.nodes();
-    for n in nodes.iter() {
-        if let AstKind::ObjectProperty(p) = n.kind() {
-            if p.key.span().start == at {
-                if let AstKind::VariableDeclarator(v) =
-                    unwrap_parent(&unit, nodes.parent_id(n.id())).1
-                {
-                    if let Some(id) = v.id.get_binding_identifier() {
-                        return Ok(id.name.to_string());
-                    }
-                }
-            }
+/// Questions about many declarations. Each file is parsed once.
+pub(crate) struct Lookup<'a, 'g, 'db> {
+    engine: Engine<'a, 'g, 'db>,
+}
+impl<'a, 'g, 'db> Lookup<'a, 'g, 'db> {
+    pub fn new(graph: &'g Graph<'db>, pool: &'a Pool) -> Self {
+        Self {
+            engine: Engine::new(graph, pool),
         }
     }
-    none()
-}
 
-/// The name receives a function, as in `target.name = function () {}`.
-pub(crate) fn assigned(graph: &Graph, row: &Value) -> Result<bool> {
-    let pool = Pool::new();
-    let mut engine = Engine::new(graph, &pool);
-    let line = row["line"].as_u64().unwrap_or(0) as usize;
-    let column = row["column"].as_u64().unwrap_or(0) as usize;
-    let item = engine.item(strv(row, "path"), line, column)?;
-    Ok(matches!(item, Some(Item::Callable(_) | Item::Made(..))))
+    /// A file was not read because of the limits of one query.
+    pub fn limited(&self) -> bool {
+        self.engine.units.limited || self.engine.limited
+    }
+
+    fn node(&mut self, row: &Value) -> Result<Option<(Rc<Unit<'a>>, u32)>> {
+        let Some(unit) = self.engine.units.get(strv(row, "path"))? else {
+            return Ok(None);
+        };
+        let at = unit.offset(
+            row["line"].as_u64().unwrap_or(0) as usize,
+            row["column"].as_u64().unwrap_or(0) as usize,
+        );
+        Ok(at.map(|at| (unit, at)))
+    }
+
+    /// Name of the object variable that holds a declaration.
+    pub fn holder(&mut self, row: &Value) -> Result<Option<String>> {
+        let Some((unit, at)) = self.node(row)? else {
+            return Ok(None);
+        };
+        let nodes = unit.sem.nodes();
+        let property = nodes
+            .iter()
+            .find(|n| matches!(n.kind(), AstKind::ObjectProperty(p) if p.key.span().start == at));
+        let Some(property) = property else {
+            return Ok(None);
+        };
+        Ok(
+            match unwrap_parent(&unit, nodes.parent_id(property.id())).1 {
+                AstKind::VariableDeclarator(v) => {
+                    v.id.get_binding_identifier().map(|id| id.name.to_string())
+                }
+                _ => None,
+            },
+        )
+    }
+
+    /// The name receives a function, as in `target.name = function () {}`.
+    pub fn assigned(&mut self, row: &Value) -> Result<bool> {
+        let Some((unit, at)) = self.node(row)? else {
+            return Ok(false);
+        };
+        let Some(&node) = unit.names().get(&at) else {
+            return Ok(false);
+        };
+        let target = matches!(
+            unit.sem.nodes().kind(node),
+            AstKind::StaticMemberExpression(_)
+        ) && matches!(
+            unit.sem.nodes().parent_kind(node),
+            AstKind::AssignmentExpression(_)
+        );
+        if !target {
+            return Ok(false);
+        }
+        let (line, column) = unit.pos(at);
+        let item = self.engine.item(&unit.path, line, column)?;
+        Ok(matches!(item, Some(Item::Callable(_) | Item::Made(..))))
+    }
 }

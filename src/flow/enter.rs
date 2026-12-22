@@ -1,5 +1,5 @@
 //! Entering a function: bindings, reuse of earlier walks and later callbacks.
-use super::{calls::Call, resolve::*, walk::Use, *};
+use super::{calls::Call, members::constructor, walk::Use, *};
 
 impl<'a> Engine<'a, '_, '_> {
     pub(super) fn construct(
@@ -108,27 +108,12 @@ impl<'a> Engine<'a, '_, '_> {
         &mut self,
         f: &Rc<Frame<'a>>,
         call: Call<'a>,
+        site: Span,
         cx: &Cx,
     ) -> Result<Arg<'a>> {
         let this = f.this.clone().unwrap_or_else(Arg::unknown);
         // The class that owns this constructor, not the one being created.
-        let owner = self.stack.last().and_then(|(path, at)| {
-            let nodes = f.unit.sem.nodes();
-            (*path == f.unit.path).then_some(())?;
-            nodes.iter().find_map(|n| {
-                match n.kind() {
-                AstKind::Class(c)
-                    if c.body.body.iter().any(|i| {
-                        matches!(i, ClassElement::MethodDefinition(m) if m.key.span().start == *at)
-                    }) =>
-                {
-                    Some(c)
-                }
-                _ => None,
-            }
-            })
-        });
-        let Some(owner) = owner.map(|c| self.class_ref(&f.unit, c)) else {
+        let Some((owner, _)) = self.lexical_class(&f.unit, site) else {
             return Ok(this);
         };
         match self.superclass(&owner).map(|b| b.val) {
@@ -183,10 +168,10 @@ impl<'a> Engine<'a, '_, '_> {
             return Ok(Arg::unknown());
         };
         self.contract(&def.name, cx, link.clone());
-        let key = signature(def, scope.as_ref(), this.as_ref(), args);
+        let key = signature(def, scope.as_ref(), this.as_ref(), args, self.epoch);
         // Decisions of a repeated call are made anew.
         let mut shift = 0;
-        let outcome = match self.memo.get(&key).cloned() {
+        let outcome = match key.as_ref().and_then(|k| self.memo.get(k)).cloned() {
             Some(known) => {
                 shift = self.activations + 1 - known.ids.start;
                 self.activations += known.ids.len();
@@ -212,7 +197,7 @@ impl<'a> Engine<'a, '_, '_> {
                 self.owner.push(def.name.clone());
                 let gates = std::mem::take(&mut self.gates);
                 let result = self
-                    .parameters(&frame, def, Some(args), Home::Local, &Cx::default())
+                    .parameters(&frame, def, Some(args), &[], &Cx::default())
                     .and_then(|()| self.body(&frame, &def.call, body, &Cx::default()));
                 self.gates = gates;
                 self.owner.pop();
@@ -238,13 +223,15 @@ impl<'a> Engine<'a, '_, '_> {
                     steps,
                     inputs,
                     value: value.unwrap_or_else(Arg::unknown),
-                    diverges: path.dead == Some(Exit::Throw),
+                    diverges: path.dead == Some(Exit::Throw) && !path.returned,
                     ids: first..self.activations + 1,
                     keep: (frame, args.to_vec()),
                     visited: self.visited[before..].to_vec(),
                     quiet: Cell::new(self.silent > 0),
                 });
-                self.memo.insert(key, outcome.clone());
+                if let Some(key) = key {
+                    self.memo.insert(key, outcome.clone());
+                }
                 outcome
             }
         };
@@ -253,7 +240,7 @@ impl<'a> Engine<'a, '_, '_> {
         let later = def.call.generator();
         let mut suspended = false;
         // Only an await in the surrounding code sees a rejection.
-        let settled = !is_async || usage == Use::Awaited;
+        let settled = !is_async || matches!(usage, Use::Awaited | Use::Joined);
         for step in &outcome.steps {
             if self.steps.len() >= MAX_STEPS {
                 self.limited = true;
@@ -285,10 +272,15 @@ impl<'a> Engine<'a, '_, '_> {
             }
             if is_async && suspended {
                 match usage {
-                    Use::Discarded => step.timing = step.timing.or(Some("not awaited")),
-                    // The caller may return before the promise settles.
-                    Use::Value => (step.sure, step.once) = (false, false),
-                    Use::Awaited | Use::Returned => {}
+                    // The caller may return before the promise settles, and
+                    // does so as well if it rejects.
+                    Use::Discarded | Use::Value => {
+                        (step.sure, step.once) = (false, false);
+                        if usage == Use::Discarded {
+                            step.timing = step.timing.or(Some("not awaited"));
+                        }
+                    }
+                    Use::Awaited | Use::Joined | Use::Returned => {}
                 }
             }
             suspended |= step.kind == "await" && step.chain.len() == 2;
@@ -302,8 +294,14 @@ impl<'a> Engine<'a, '_, '_> {
                 self.inputs.push(input.clone());
             }
         }
-        if outcome.diverges && !(is_async && usage != Use::Awaited) && !later {
-            self.path.dead = Some(Exit::Throw);
+        if outcome.diverges && !later {
+            match usage {
+                _ if !is_async => self.path.dead = Some(Exit::Throw),
+                Use::Awaited => self.path.dead = Some(Exit::Throw),
+                // The other calls of the list have started as well.
+                Use::Joined => self.rejected += 1,
+                _ => {}
+            }
         }
         let mut value = outcome.value.clone();
         // Each call creates its own objects.
@@ -319,14 +317,11 @@ impl<'a> Engine<'a, '_, '_> {
 
     /// The same function was handed out before in this activation. Its steps
     /// are already listed and can now run once more.
-    fn released(&mut self, def: &Def<'a>, timing: &'static str) -> bool {
-        let known = self.handed.iter().find(|(path, at, when, range)| {
-            *path == def.unit.path
-                && *at == def.at
-                && *when == timing
-                && range.end <= self.steps.len()
+    fn released(&mut self, code: &Rc<Closure<'a>>, timing: &'static str) -> bool {
+        let known = self.handed.iter().find(|(other, when, range)| {
+            other.same(code) && *when == timing && range.end <= self.steps.len()
         });
-        let Some((_, _, _, range)) = known.cloned() else {
+        let Some((_, _, range)) = known.cloned() else {
             return false;
         };
         for step in &mut self.steps[range] {
@@ -357,11 +352,14 @@ impl<'a> Engine<'a, '_, '_> {
         if depth > 3 {
             return Ok(());
         }
+        if depth == 0 {
+            self.releasing.clear();
+        }
         match &value.val {
             Val::Func(c) => {
                 if c.def.call.body().is_none()
                     || self.stack.contains(&(c.def.unit.path.clone(), c.def.at))
-                    || self.released(&c.def, timing)
+                    || self.released(c, timing)
                 {
                     return Ok(());
                 }
@@ -416,8 +414,7 @@ impl<'a> Engine<'a, '_, '_> {
                 )?;
                 self.path = before;
                 let range = first..self.steps.len();
-                self.handed
-                    .push((c.def.unit.path.clone(), c.def.at, timing, range));
+                self.handed.push((c.clone(), timing, range));
             }
             Val::Any(all) => {
                 for c in all.functions.clone() {
@@ -425,22 +422,20 @@ impl<'a> Engine<'a, '_, '_> {
                 }
             }
             Val::Object(Kind::Literal(shape)) => {
-                shape.open.set(true);
-                let mut props: Vec<_> = shape
-                    .props
-                    .borrow()
-                    .iter()
-                    .filter(|(_, v)| {
-                        matches!(
-                            v.val,
-                            Val::Func(_) | Val::Any(_) | Val::Object(Kind::Literal(_))
-                        )
-                    })
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                props.sort_by(|a, b| a.0.cmp(&b.0));
-                for (_, value) in props {
-                    self.release_as(&value, timing, many, cx, depth + 1)?;
+                if !self.releasing.insert(Rc::as_ptr(shape)) {
+                    return Ok(());
+                }
+                if !shape.is_open() {
+                    shape.publish();
+                    self.epoch += 1;
+                }
+                for (_, value) in shape.entries() {
+                    if matches!(
+                        value.val,
+                        Val::Func(_) | Val::Any(_) | Val::Object(Kind::Literal(_))
+                    ) {
+                        self.release_as(&value, timing, many, cx, depth + 1)?;
+                    }
                 }
             }
             Val::Object(Kind::Promise(inner)) => {
@@ -471,21 +466,19 @@ pub(super) fn promise_of(value: Arg<'_>) -> Arg<'_> {
 pub(super) fn identities<'a>(
     value: &Arg<'a>,
     always: bool,
-    depth: usize,
+    seen: &mut Vec<*const Shape<'a>>,
     out: &mut Vec<(String, Arg<'a>, bool)>,
 ) {
-    if depth > 3 {
-        return;
-    }
     if let Val::Object(Kind::Literal(shape)) = &value.val {
-        let props = shape.props.borrow();
-        let mut keys: Vec<_> = props.iter().collect();
-        keys.sort_by(|a, b| a.0.cmp(b.0));
-        for (key, item) in keys {
-            if builtin::identity(key) {
-                out.push((key.clone(), item.clone(), always && value.exact));
+        if seen.len() > 64 || seen.contains(&Rc::as_ptr(shape)) {
+            return;
+        }
+        seen.push(Rc::as_ptr(shape));
+        for (key, item) in shape.entries() {
+            if builtin::identity(&key) {
+                out.push((key, item, always && value.exact));
             } else {
-                identities(item, always && value.exact, depth + 1, out);
+                identities(&item, always && value.exact, seen, out);
             }
         }
     }
@@ -519,52 +512,61 @@ fn bindings(def: &Def, args: &[Arg]) -> Option<String> {
     (!out.is_empty()).then(|| compact(&out.join(", "), 120))
 }
 
+/// What a call can see. A walk with the same key has the same outcome. None if
+/// the description grows too long to be worth a comparison.
 fn signature<'a>(
     def: &Rc<Def<'a>>,
     scope: Option<&Rc<Frame<'a>>>,
     this: Option<&Arg<'a>>,
     args: &[Arg<'a>],
-) -> (String, u32, String) {
-    use std::fmt::Write;
-    let mut text = format!("{:?}{}", scope.map(Rc::as_ptr), versions(scope));
+    epoch: usize,
+) -> Option<(String, u32, String)> {
+    let mut text = format!("{epoch}{:?}{}", scope.map(Rc::as_ptr), versions(scope));
     for a in this.into_iter().chain(args) {
-        let _ = match &a.val {
-            Val::Func(c) => write!(
-                text,
-                "|f{}:{}:{:?}{}{:?}{:?}",
-                c.def.unit.path,
-                c.def.at,
-                c.scope.as_ref().map(Rc::as_ptr),
-                versions(c.scope.as_ref()),
-                c.this.as_ref().map(contents),
-                c.bound.iter().map(contents).collect::<Vec<_>>()
-            ),
-            Val::Any(all) => write!(text, "|any{:p}", Rc::as_ptr(all)),
-            Val::Class(c) => write!(text, "|c{:p}", Rc::as_ptr(c)),
-            Val::Object(kind) => {
-                let tag = match kind {
-                    Kind::Unknown => "u".into(),
-                    Kind::Builtin => "b".into(),
-                    Kind::Array => "a".into(),
-                    Kind::Map => "m".into(),
-                    Kind::Set => "s".into(),
-                    Kind::Promise(p) => format!("p{:p}", Rc::as_ptr(p)),
-                    Kind::Instance(c, open) => {
-                        format!("i{}{}{open}", c.unit.path, c.class.span.start)
-                    }
-                    Kind::Interface(u, n) => format!("t{}{n}", u.path),
-                    Kind::Literal(_) => contents(a),
-                    Kind::Namespace(p) => format!("n{p}"),
-                    Kind::External(m, n) => format!("e{m}:{n}"),
-                };
-                write!(text, "|o{tag}")
-            }
-            Val::Unknown => write!(text, "|?"),
-            _ => write!(text, "|{:?}", a.describe()),
-        };
-        let _ = write!(text, "#{}{}{:?}{:?}", a.id, a.exact, a.home, a.fresh);
+        describe(a, &mut text)?;
     }
-    (def.unit.path.clone(), def.at, text)
+    Some((def.unit.path.clone(), def.at, text))
+}
+
+/// Objects and functions count by address. Their contents change only with the
+/// epoch.
+fn describe(a: &Arg, text: &mut String) -> Option<()> {
+    use std::fmt::Write;
+    let _ = match &a.val {
+        Val::Func(c) => {
+            let scope = c.scope.as_ref();
+            let at = (&c.def.unit.path, c.def.at, scope.map(Rc::as_ptr));
+            let _ = write!(text, "|f{at:?}{}(", versions(scope));
+            for part in c.this.iter().chain(&c.bound) {
+                describe(part, text)?;
+            }
+            write!(text, ")")
+        }
+        Val::Any(all) => write!(text, "|any{:p}", Rc::as_ptr(all)),
+        Val::Class(c) => write!(text, "|c{}{}", c.unit.path, c.class.span.start),
+        Val::Object(kind) => {
+            let tag = match kind {
+                Kind::Unknown => "u".into(),
+                Kind::Builtin => "b".into(),
+                Kind::Array => "a".into(),
+                Kind::Map => "m".into(),
+                Kind::Set => "s".into(),
+                Kind::Promise(p) => format!("p{:p}", Rc::as_ptr(p)),
+                Kind::Instance(c, open) => {
+                    format!("i{}{}{open}", c.unit.path, c.class.span.start)
+                }
+                Kind::Interface(u, n) => format!("t{}{n}", u.path),
+                Kind::Literal(shape) => format!("l{:p}", Rc::as_ptr(shape)),
+                Kind::Namespace(p) => format!("n{p}"),
+                Kind::External(m, n) => format!("e{m}:{n}"),
+            };
+            write!(text, "|o{tag}")
+        }
+        Val::Unknown => write!(text, "|?"),
+        _ => write!(text, "|{:?}", a.describe()),
+    };
+    let _ = write!(text, "#{}{}{:?}{:?}", a.id, a.exact, a.home, a.fresh);
+    (text.len() < 4 * MAX_TEXT).then_some(())
 }
 
 /// Reassignments that a function can see through its captured names.
@@ -575,48 +577,5 @@ fn versions(scope: Option<&Rc<Frame>>) -> String {
         out.push_str(&format!(",{}", frame.version.get()));
         at = frame.parent.clone();
     }
-    out
-}
-
-/// A value with the current contents of literals behind it.
-fn contents(value: &Arg) -> String {
-    fn write(value: &Arg, depth: usize, out: &mut String) {
-        use std::fmt::Write;
-        if let Val::Func(c) = &value.val {
-            let scope = c.scope.as_ref();
-            let _ = write!(
-                out,
-                "f{}:{}:{:?}",
-                c.def.unit.path,
-                c.def.at,
-                scope.map(Rc::as_ptr)
-            );
-            let _ = write!(out, "{}", versions(scope));
-            return;
-        }
-        let Val::Object(Kind::Literal(shape)) = &value.val else {
-            let _ = write!(
-                out,
-                "{:?}{}{:?}",
-                value.describe(),
-                value.exact,
-                value.fresh
-            );
-            return;
-        };
-        let _ = write!(out, "l{:p}{}", Rc::as_ptr(shape), shape.open.get());
-        if depth > 3 {
-            return;
-        }
-        let props = shape.props.borrow();
-        let mut keys: Vec<_> = props.iter().collect();
-        keys.sort_by(|a, b| a.0.cmp(b.0));
-        for (key, value) in keys {
-            let _ = write!(out, ";{key}=");
-            write(value, depth + 1, out);
-        }
-    }
-    let mut out = String::new();
-    write(value, 0, &mut out);
     out
 }

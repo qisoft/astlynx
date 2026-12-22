@@ -162,7 +162,8 @@ impl Cache {
                 .context("missing generation")?
                 .into(),
             created: Instant::now(),
-            truncated: result["truncated"] == true,
+            // For a card the flag is about the analysis, not the declaration.
+            truncated: result["truncated"] == true && result["status"] != "resolved",
             rows: rows.into_boxed_slice(),
         });
         result["handle"] = json!(id);

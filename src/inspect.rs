@@ -311,56 +311,62 @@ impl graph::Graph<'_> {
         const WINDOW: usize = 256;
         let (name, owner) = target(q);
         let scope = file.map(|p| (p, ""));
-        let narrow = |rows: Vec<Value>| -> Result<Vec<Value>> {
-            let mut rows = rows;
-            for key in ["line", "column"] {
-                if let Some(n) = q.get(key) {
-                    rows.retain(|r| r[key] == *n);
+        let pool = flow::Pool::new();
+        let mut lookup = flow::card::Lookup::new(self, &pool);
+        // The filters apply before the window, so no match is lost behind it.
+        let mut matching = |kind: &str| -> Result<(Vec<Value>, bool)> {
+            let mut rows = vec![];
+            self.visit_rows(kind, name, scope, None, None, |row| {
+                let here = |key: &str| q.get(key).is_none_or(|n| row[key] == *n);
+                if !here("line") || !here("column") {
+                    return Ok(true);
                 }
-            }
-            if let Some(owner) = owner {
-                let mut kept = vec![];
-                for row in rows {
-                    if self.holder(&row)? == owner {
-                        kept.push(row);
+                if let Some(owner) = owner {
+                    if self.holder(&mut lookup, &row)? != owner {
+                        return Ok(true);
                     }
                 }
-                rows = kept;
-            }
-            Ok(rows)
+                if kind == "references" && !(self.parsed(&row) && lookup.assigned(&row)?) {
+                    return Ok(true);
+                }
+                rows.push(row);
+                Ok(rows.len() <= WINDOW)
+            })?;
+            let more = rows.len() > WINDOW;
+            rows.truncate(WINDOW);
+            Ok((rows, more))
         };
-        let mut rows = self.rows("definitions", name, scope, WINDOW + 1)?;
-        let mut more = rows.len() > WINDOW;
-        rows = narrow(rows)?;
+        let (mut rows, mut more) = matching("definitions")?;
         let mut field = rows.is_empty();
         if field {
             // Functions assigned to a property are not declarations in the
             // index. Their names are references.
-            let all = self.rows("references", name, scope, WINDOW + 1)?;
-            more |= all.len() > WINDOW;
-            for row in all {
-                if self.parsed(&row) && flow::card::assigned(self, &row)? {
-                    rows.push(row);
-                }
-            }
-            rows = narrow(rows)?;
+            (rows, more) = matching("references")?;
             field = rows.is_empty();
         }
         if field || fields {
-            let extra = self.rows("field", name, scope, WINDOW + 1)?;
-            more |= extra.len() > WINDOW;
-            rows.extend(narrow(extra)?);
+            let (extra, cut) = matching("field")?;
+            rows.extend(extra);
+            more |= cut;
         }
-        Ok((rows, field, more))
+        Ok((rows, field, more || lookup.limited()))
     }
 
     /// Name of the class or object literal around a declaration.
-    fn holder(&self, row: &Value) -> Result<String> {
+    fn holder(&self, lookup: &mut flow::card::Lookup, row: &Value) -> Result<String> {
         let owner = strv(row, "owner").split('@').next().unwrap();
         if owner == "<module>" && self.parsed(row) {
-            return flow::card::holder(self, row);
+            if let Some(name) = lookup.holder(row)? {
+                return Ok(name);
+            }
         }
         Ok(owner.to_owned())
+    }
+
+    fn holder_of(&self, row: &Value) -> Result<String> {
+        let pool = flow::Pool::new();
+        let mut lookup = flow::card::Lookup::new(self, &pool);
+        self.holder(&mut lookup, row)
     }
 
     fn parsed(&self, row: &Value) -> bool {
@@ -386,9 +392,11 @@ impl graph::Graph<'_> {
             });
             v["incomplete"] = json!(true);
             let mut rows = vec![];
+            let pool = flow::Pool::new();
+            let mut lookup = flow::card::Lookup::new(self, &pool);
             for d in defs.iter().take(limit.max(12)) {
                 let mut row = loc(d);
-                row["owner"] = json!(self.holder(d)?);
+                row["owner"] = json!(self.holder(&mut lookup, d)?);
                 row["detail"] = d["detail"].clone();
                 rows.push(row);
             }
@@ -410,6 +418,11 @@ impl graph::Graph<'_> {
             } else {
                 BTreeSet::from(["signature", "state"])
             };
+        }
+        if more {
+            v["incomplete"] = json!(true);
+            v["selection"] =
+                json!("not every file was searched, another declaration may have this name");
         }
         let d = &defs[0];
         let path = strv(d, "path");

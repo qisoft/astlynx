@@ -162,6 +162,26 @@ impl<'a> Unit<'a> {
         let scope = self.sem.scoping();
         scope.symbol_is_mutated(id) || !scope.symbol_redeclarations(id).is_empty()
     }
+    /// Code of another function than the declaring one uses the name.
+    pub fn captured(&self, id: SymbolId) -> bool {
+        let scope = self.sem.scoping();
+        let nodes = self.sem.nodes();
+        let around = |node: NodeId| {
+            nodes
+                .ancestors(node)
+                .find(|n| {
+                    matches!(
+                        n.kind(),
+                        AstKind::Function(_) | AstKind::ArrowFunctionExpression(_)
+                    )
+                })
+                .map(|n| n.id())
+        };
+        let home = around(scope.symbol_declaration(id));
+        scope
+            .get_resolved_references(id)
+            .any(|r| around(r.node_id()) != home)
+    }
     /// Every write runs at most once per activation and in textual order, so
     /// the last value seen by the walk is the current one.
     pub fn settled(&self, id: SymbolId) -> bool {

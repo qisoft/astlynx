@@ -607,6 +607,18 @@ fn parsed(v: &Value) -> String {
     if let Some(n) = v["skipped"].as_array().map(Vec::len).filter(|n| *n > 0) {
         gaps.push(format!("{n} files skipped"));
     }
+    if let Some(reason) = v["selection"].as_str() {
+        gaps.push(reason.to_owned());
+    }
+    if v["incomplete"] == true && gaps.is_empty() {
+        let recursive = v["effect_kinds"]
+            .as_array()
+            .is_some_and(|k| k.iter().any(|k| k["kind"] == "cycle"));
+        gaps.push(match recursive {
+            true => "recursive calls are followed once".into(),
+            false => "a part of the code or its uses was not followed".into(),
+        });
+    }
     if !gaps.is_empty() {
         out.push(format!("incomplete: {}", gaps.join(", ")));
     }

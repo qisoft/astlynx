@@ -23,10 +23,18 @@ impl<'a> Engine<'a, '_, '_> {
         cx: &Cx,
         guard: Guard,
     ) -> Result<Arg<'a>> {
+        self.aside(|engine| engine.expr(f, e, &cx.under(guard)))
+    }
+
+    /// Run something that may not happen. A throw in it ends nothing here.
+    pub(super) fn aside(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<Arg<'a>>,
+    ) -> Result<Arg<'a>> {
         let before = self.path.clone();
         let mut value = Arg::unknown();
         let end = self.arm(&before, |engine| {
-            value = engine.expr(f, e, &cx.under(guard))?;
+            value = run(engine)?;
             Ok(())
         })?;
         self.path.shaky |= end.shaky;
@@ -161,13 +169,7 @@ impl<'a> Engine<'a, '_, '_> {
                             ) {
                                 match (name, p.kind) {
                                     (Some(name), kind) => {
-                                        shape.props.borrow_mut().remove(&name);
-                                        let table = if kind == PropertyKind::Get {
-                                            &shape.getters
-                                        } else {
-                                            &shape.setters
-                                        };
-                                        table.borrow_mut().insert(name, c.clone());
+                                        shape.accessor(&name, kind == PropertyKind::Set, c.clone())
                                     }
                                     (None, _) => shape.blur(),
                                 }
@@ -242,30 +244,49 @@ impl<'a> Engine<'a, '_, '_> {
                     Some(t) => Some(self.place(f, t, cx)?),
                     None => None,
                 };
-                if let Some(place) = place.as_ref().filter(|_| !a.operator.is_assign()) {
-                    self.read_place(f, place, cx)?;
-                }
-                let inner = if logical {
+                let old = match place.as_ref().filter(|_| !a.operator.is_assign()) {
+                    Some(place) => self.read_place(f, place, cx)?,
+                    None => Arg::unknown(),
+                };
+                if logical {
+                    let runs = match a.operator {
+                        AssignmentOperator::LogicalAnd => old.truth(),
+                        AssignmentOperator::LogicalNullish => old.nullish(),
+                        _ => old.truth().map(|t| !t),
+                    };
                     let left = compact(f.unit.slice(a.left.span()), 60);
-                    cx.guarded(match a.operator {
+                    let guard = match a.operator {
                         AssignmentOperator::LogicalAnd => left,
                         AssignmentOperator::LogicalNullish => format!("{left} == null"),
                         _ => format!("!({left})"),
-                    })
-                } else {
-                    cx.clone()
-                };
-                let value = self.expr(f, &a.right, &inner)?;
-                let stored = if a.operator.is_assign() {
-                    value.clone()
-                } else {
-                    let mut v = Arg::unknown();
-                    v.fresh = value.sources();
-                    v
-                };
+                    };
+                    let set = |e: &mut Self, cx: &Cx| {
+                        let value = e.expr(f, &a.right, cx)?;
+                        if let Some(place) = place {
+                            e.store(f, place, value.clone(), kind, a.left.span(), cx)?;
+                        }
+                        Ok(value)
+                    };
+                    return match runs {
+                        Some(false) => Ok(old),
+                        Some(true) => set(self, cx),
+                        None => {
+                            let inner = cx.guarded(guard);
+                            let new = self.aside(|e| set(e, &inner))?;
+                            Ok(old.join(new))
+                        }
+                    };
+                }
+                let mut value = self.expr(f, &a.right, cx)?;
+                if let Some(op) = a.operator.to_binary_operator() {
+                    let mut out = Arg::new(binary(op, &old, &value));
+                    out.fresh = old.sources();
+                    out.fresh.extend(value.sources());
+                    value = out;
+                }
                 match place {
-                    Some(place) => self.store(f, place, stored, kind, a.left.span(), &inner)?,
-                    None => self.assign(f, &a.left, stored, kind, &inner)?,
+                    Some(place) => self.store(f, place, value.clone(), kind, a.left.span(), cx)?,
+                    None => self.assign(f, &a.left, value.clone(), kind, cx)?,
                 }
                 value
             }
@@ -293,9 +314,10 @@ impl<'a> Engine<'a, '_, '_> {
                             member_name(m),
                         );
                         if let Val::Object(Kind::Literal(shape)) = &object.val {
+                            self.epoch += 1;
                             match member_name(m) {
                                 Some(name) => {
-                                    let old = shape.props.borrow().get(&name).cloned();
+                                    let old = shape.prop(&name);
                                     let gone = Arg::new(Val::Undefined);
                                     shape.put(&name, old.map_or(gone.clone(), |o| o.join(gone)));
                                 }
@@ -503,17 +525,14 @@ impl<'a> Engine<'a, '_, '_> {
                 return Ok(());
             }
         };
-        if source.open.get() {
+        if source.is_open() {
             shape.blur();
         }
-        let mut names: Vec<_> = source.props.borrow().keys().cloned().collect();
-        names.extend(source.getters.borrow().keys().cloned());
-        names.sort();
-        for name in names {
+        for name in source.names() {
             let mut next = self.get(f, value, &name, span, cx)?;
             if !value.exact {
                 // The object may be absent, as in ...(x && {a: 1}).
-                let old = shape.props.borrow().get(&name).cloned();
+                let old = shape.prop(&name);
                 next = old.unwrap_or_else(|| Arg::new(Val::Undefined)).join(next);
             }
             shape.put(&name, next);

@@ -39,7 +39,7 @@ jobs:
       - name: Check engineering decisions without model calls
         run: |
           npm install --prefix "$RUNNER_TEMP/decisions" esbuild@0.28.2
-          python3 -m unittest discover -s scripts -p 'test_decision_benchmark.py'
+          DECISION_TOOLS="$RUNNER_TEMP/decisions" python3 -m unittest discover -s scripts -p 'test_decision_benchmark.py'
           python3 scripts/decision_tasks.py --tools "$RUNNER_TEMP/decisions" --projects orders
           python3 scripts/decision_pairs.py
       - name: Test public rename with scripted decisions and real tools

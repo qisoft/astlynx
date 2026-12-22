@@ -1,5 +1,5 @@
 //! What a declared type says about a value.
-use super::{resolve::*, *};
+use super::{members::*, resolve::Found, *};
 
 impl<'a> Engine<'a, '_, '_> {
     pub(super) fn interface_member(
@@ -27,11 +27,10 @@ impl<'a> Engine<'a, '_, '_> {
     /// Functions that a computed key can select.
     pub(super) fn choices(&mut self, object: &Arg<'a>, shape: &Rc<Shape<'a>>) -> Arg<'a> {
         let mut found: Vec<_> = shape
-            .props
-            .borrow()
-            .iter()
+            .entries()
+            .into_iter()
             .filter_map(|(k, a)| match &a.val {
-                Val::Func(c) => Some((k.clone(), c.clone())),
+                Val::Func(c) => Some((k, c.clone())),
                 _ => None,
             })
             .collect();
@@ -42,7 +41,7 @@ impl<'a> Engine<'a, '_, '_> {
             out.val = Val::Any(Rc::new(Choice {
                 functions: found.into_iter().map(|(_, c)| c).collect(),
                 globals: vec![],
-                open: shape.open.get(),
+                open: shape.is_open(),
             }));
         }
         out

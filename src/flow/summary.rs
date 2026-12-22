@@ -170,7 +170,7 @@ pub(crate) fn sequence(steps: &[Step]) -> Sequence {
     let mut awaits = vec![];
     let mut done: Vec<(usize, &Step)> = vec![];
     // Shared state read before a suspension and written after it can be stale.
-    let mut reads: BTreeMap<String, Vec<(&Step, Option<&Step>)>> = BTreeMap::new();
+    let mut reads: BTreeMap<String, Vec<(&Step, Vec<&Step>)>> = BTreeMap::new();
     let mut n = 0;
     for step in steps {
         let resource = step.data.get("resource").and_then(Value::as_str);
@@ -179,11 +179,13 @@ pub(crate) fn sequence(steps: &[Step]) -> Sequence {
                 continue;
             }
             if step.kind == "await" {
-                for (_, wait) in reads.values_mut().flatten() {
-                    wait.get_or_insert(step);
+                for (read, waits) in reads.values_mut().flatten() {
+                    if !excluded(read, step) {
+                        waits.push(step);
+                    }
                 }
             } else if let Some(id) = resource {
-                reads.entry(root(id)).or_default().push((step, None));
+                reads.entry(root(id)).or_default().push((step, vec![]));
             }
             continue;
         }
@@ -201,10 +203,12 @@ pub(crate) fn sequence(steps: &[Step]) -> Sequence {
                     // The write itself starts by reading its receiver.
                     all.iter().rev().find(|(r, _)| {
                         let (a, b) = (r.site(), step.site());
-                        compound || (&a.path, a.line, a.column) != (&b.path, b.line, b.column)
+                        let own = (&a.path, a.line, a.column) == (&b.path, b.line, b.column);
+                        (compound || !own) && !excluded(r, step)
                     })
                 });
-            if let Some((read, Some(wait))) = latest {
+            let wait = latest.and_then(|(_, waits)| waits.iter().find(|w| !excluded(w, step)));
+            if let (Some((read, _)), Some(wait)) = (latest, wait) {
                 awaits.push(json!({"resource":resource,"read":read.site().json(),
                     "await":wait.site().json(),"write":step.site().json()}));
             }

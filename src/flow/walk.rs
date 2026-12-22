@@ -6,6 +6,8 @@ use super::*;
 pub(super) enum Use {
     Value,
     Awaited,
+    /// One of several promises that are awaited together.
+    Joined,
     /// Passed on to the caller, who can await it.
     Returned,
     Discarded,
@@ -202,7 +204,10 @@ impl<'a> Engine<'a, '_, '_> {
                 self.repeat(f, cx, test == Some(true), |e, cx| {
                     e.statement(f, &s.body, cx)?;
                     if let Some(update) = &s.update {
+                        // Continue goes on with the update. Break does not.
+                        let left = e.path.dead.take_if(|d| *d == Exit::Skip);
                         e.expr(f, update, &cx.guarded(""))?;
+                        e.path.dead = e.path.dead.or(left);
                     }
                     Ok(())
                 })?;
@@ -221,14 +226,17 @@ impl<'a> Engine<'a, '_, '_> {
                 let before = self.path.clone();
                 self.statement(f, &s.body, &cx.repeated(true))?;
                 // A break skips the test. Continue goes on with it.
-                let broken = self.path.broken || self.path.dead == Some(Exit::Break);
+                let gone = self.path.dead == Some(Exit::Break);
+                let broken = self.path.broken || gone;
                 if matches!(self.path.dead, Some(Exit::Break | Exit::Skip)) {
                     self.path.dead = None;
                 }
                 self.path.broken = before.broken;
                 self.path.skipped = before.skipped;
                 let inner = if broken { cx.guarded("") } else { cx.clone() };
-                self.loop_test(f, &s.test, &inner)?;
+                if !gone {
+                    self.loop_test(f, &s.test, &inner)?;
+                }
             }
             Statement::ForOfStatement(s) => {
                 let right = self.expr(f, &s.right, cx)?;
@@ -285,6 +293,7 @@ impl<'a> Engine<'a, '_, '_> {
         // Tests run in order until one matches.
         let mut labels = vec![];
         let mut chosen = None;
+        let mut decided = true;
         let mut open = cx.clone();
         for (i, case) in s.cases.iter().enumerate() {
             let Some(test) = &case.test else {
@@ -300,12 +309,22 @@ impl<'a> Engine<'a, '_, '_> {
             }
             let value = self.expr(f, test, &open)?;
             match expr::binary(BinaryOperator::StrictEquality, &subject, &value) {
-                Val::Bool(true) if open.guards.len() == cx.guards.len() => chosen = Some(i),
+                Val::Bool(true) if decided => chosen = Some(i),
                 Val::Bool(false) => {}
-                _ => open = cx.guarded(format!("{name} matches no earlier case")),
+                _ => {
+                    decided = false;
+                    open = cx.guarded(format!("{name} matches no earlier case"));
+                }
             }
         }
-        let complete = s.cases.iter().any(|c| c.test.is_none());
+        let other = s.cases.iter().position(|c| c.test.is_none());
+        let complete = other.is_some();
+        if decided && chosen.is_none() {
+            chosen = other;
+            if chosen.is_none() {
+                return Ok(());
+            }
+        }
         let before = self.path.clone();
         // Cases that fall into each other form one alternative.
         let mut groups: Vec<Vec<usize>> = vec![vec![]];
@@ -391,8 +410,13 @@ impl<'a> Engine<'a, '_, '_> {
         };
         let first = self.steps.len();
         let mut tried = self.arm(&before, |e| e.block(f, &s.block.body, &inner))?;
-        if let Some(handler) = &s.handler {
-            let failed = tried.dead == Some(Exit::Throw);
+        if let Some(handler) = s
+            .handler
+            .as_ref()
+            .filter(|_| fallible(&f.unit, s.block.span))
+        {
+            let failed = tried.dead == Some(Exit::Throw)
+                && !(tried.returned || tried.broken || tried.skipped);
             let fallible = failed || self.steps.len() > first;
             // Inside the block only the first fallible step is certain.
             let mut seen = false;
@@ -610,27 +634,16 @@ impl<'a> Engine<'a, '_, '_> {
             }
             BindingPatternKind::AssignmentPattern(p) => {
                 let value = value.unwrap_or_else(|| Arg::new(Val::Undefined));
-                let result = match value.missing() {
-                    Some(false) => value,
-                    Some(true) => self.expr(f, &p.right, cx)?,
-                    None => {
-                        let name = compact(f.unit.slice(p.left.span()), 60);
-                        let other =
-                            self.expr(f, &p.right, &cx.guarded(format!("{name} === undefined")))?;
-                        // Keep the identity of the parameter for reports.
-                        let id = (value.id.clone(), value.home);
-                        let mut both = value.join(other);
-                        if !id.0.is_empty() && matches!(both.val, Val::Unknown) {
-                            (both.id, both.home) = id;
-                        }
-                        both
-                    }
-                };
+                let name = compact(f.unit.slice(p.left.span()), 60);
+                let result = self.or_default(f, value, &p.right, &name, cx)?;
                 self.bind(f, &p.left, Some(result), cx)?;
             }
             BindingPatternKind::ObjectPattern(p) => {
                 let value = value.unwrap_or_else(Arg::unknown);
                 for item in &p.properties {
+                    if item.computed {
+                        self.expr(f, item.key.to_expression(), cx)?;
+                    }
                     let key = f.unit.key(&item.key);
                     let part = self.get(f, &value, &key, item.span, cx)?;
                     self.bind(f, &item.value, Some(part), cx)?;
@@ -657,7 +670,7 @@ impl<'a> Engine<'a, '_, '_> {
         f: &Rc<Frame<'a>>,
         def: &Rc<Def<'a>>,
         args: Option<&[Arg<'a>]>,
-        home: Home,
+        fixed: &[Arg<'a>],
         cx: &Cx,
     ) -> Result<()> {
         let params = def.call.params();
@@ -675,6 +688,7 @@ impl<'a> Engine<'a, '_, '_> {
                     .get(i)
                     .cloned()
                     .unwrap_or_else(|| Arg::new(Val::Undefined)),
+                None if i < fixed.len() => fixed[i].clone(),
                 None => {
                     let name = p
                         .pattern
@@ -687,7 +701,7 @@ impl<'a> Engine<'a, '_, '_> {
                         .map_or(Kind::Unknown, |t| {
                             self.type_kind(&f.unit, &t.type_annotation)
                         });
-                    Arg::object(kind, name, home)
+                    Arg::object(kind, name, Home::Argument)
                 }
             };
             self.bind(f, &p.pattern, Some(value), cx)?;
@@ -697,7 +711,11 @@ impl<'a> Engine<'a, '_, '_> {
             let mut value = Arg::object(
                 Kind::Array,
                 id.into(),
-                if args.is_some() { Home::Local } else { home },
+                if args.is_some() {
+                    Home::Local
+                } else {
+                    Home::Argument
+                },
             );
             if let Some(args) = args {
                 for a in args.iter().skip(params.items.len()) {
@@ -708,6 +726,40 @@ impl<'a> Engine<'a, '_, '_> {
         }
         Ok(())
     }
+}
+
+/// Whether anything in the code can throw. Reading a property can, because its
+/// object may be absent.
+fn fallible(unit: &Unit, code: Span) -> bool {
+    unit.sem.nodes().iter().any(|n| {
+        let inside = code.contains_inclusive(n.kind().span());
+        let safe = match n.kind() {
+            AstKind::IdentifierReference(id) => unit.symbol(id).is_some() || id.name == "undefined",
+            AstKind::UnaryExpression(u) => {
+                matches!(
+                    u.operator,
+                    UnaryOperator::LogicalNot | UnaryOperator::Typeof
+                )
+            }
+            AstKind::BinaryExpression(b) => b.operator.is_equality(),
+            AstKind::BlockStatement(_)
+            | AstKind::ExpressionStatement(_)
+            | AstKind::ReturnStatement(_)
+            | AstKind::BreakStatement(_)
+            | AstKind::ContinueStatement(_)
+            | AstKind::EmptyStatement(_)
+            | AstKind::IfStatement(_)
+            | AstKind::BooleanLiteral(_)
+            | AstKind::NullLiteral(_)
+            | AstKind::NumericLiteral(_)
+            | AstKind::StringLiteral(_)
+            | AstKind::LogicalExpression(_)
+            | AstKind::ConditionalExpression(_)
+            | AstKind::ParenthesizedExpression(_) => true,
+            _ => false,
+        };
+        inside && !safe
+    })
 }
 
 /// Control never reaches the statement after this one.

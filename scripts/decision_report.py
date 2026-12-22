@@ -19,6 +19,11 @@ GATE = {
 }
 PROVIDERS = ("codex", "claude")
 GATE_ARMS = ("base", "new", "rg")
+# The settings of docs/decision-benchmark.md.
+FROZEN = {
+    "protocol": 1, "effort": "low", "seed": 20261221, "turns": 14, "actions": 4,
+    "models": {"codex": "gpt-6.3-astra", "claude": "claude-sonnet-5-5"},
+}
 METRICS = ("total", "uncached", "source_lines", "turns", "tool_calls", "elapsed_ms")
 
 
@@ -29,7 +34,7 @@ class Mismatch(ValueError):
 def merge(whole, part, path):
     """Extend one header by another. Tables may cover different names but must agree on shared ones."""
     for key, value in part.items():
-        if key in ("arms", "trials", "seed"):
+        if key in ("arms", "trials"):
             continue
         known = whole.setdefault(key, value)
         if isinstance(known, dict) and isinstance(value, dict):
@@ -56,6 +61,8 @@ def read(paths):
                 raise Mismatch(f"{path}: {row['key']} does not belong to its header")
             if row["status"] == "infrastructure":
                 lost[json.dumps(row, sort_keys=True)] = row
+            elif not all(isinstance(row[k], int) for k in ("total_tokens", "cache_read_tokens")):
+                raise Mismatch(f"{path}: {row['key']} has no complete token counters")
             elif rows.setdefault(row["key"], row) != row:
                 raise Mismatch(f"{path}: {row['key']} has two results")
     return list(rows.values()), list(lost.values()), config
@@ -161,8 +168,8 @@ def table(data):
 
 
 def compare(data, new, base):
-    names = sorted(set.intersection(*(
-        {t for t, rows in arms[arm].items() if rows} for arms in data.values() for arm in (new, base))))
+    cells = [{t for t, rows in arms[arm].items() if rows} for arms in data.values() for arm in (new, base)]
+    names = sorted(set.intersection(*cells)) if cells else []
     out = {"tasks": len(names)}
     if not names:
         return out
@@ -244,12 +251,15 @@ def main():
     data = group(rows)
     print("\n".join(table(data)))
     print(f"\nInfrastructure failures outside the counts: {len(lost)}, "
-          f"{sum(r['total_tokens'] or 0 for r in lost):,} known tokens")
+          f"{sum(r.get('known_total_tokens', r['total_tokens'] or 0) for r in lost):,} known tokens")
     for other in args.versus:
         if not all(other in arms and args.new in arms for arms in data.values()):
             continue
         result = compare(data, args.new, other)
         print(f"\n{args.new} against {other}, {result['tasks']} tasks")
+        if not result["tasks"]:
+            print("  no task has results for both arms and every provider")
+            continue
         for metric in METRICS:
             r = result[metric]
             print(f"  {metric:13} {percent(r['change'])}  95% [{percent(r['low'])}, {percent(r['high'])}]")
@@ -265,6 +275,7 @@ def main():
     if args.gate:
         protocol = decision_tasks.load()
         checks, missing = gate(rows, {t["id"]: t["set"] for t in protocol})
+        checks["the settings are those of the protocol"] = all(config[k] == v for k, v in FROZEN.items())
         checks["the journal was made with the current tasks"] = config["tasks"] == decision_tasks.digests(protocol)
         print()
         if missing:

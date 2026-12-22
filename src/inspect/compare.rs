@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 
 const FACTS: &[&str] = &["inputs", "sequence", "uses", "properties", "signature"];
 
+const FACT: usize = 240;
+
 fn plain(row: &Value, keys: &[&str]) -> String {
     let mut parts = vec![];
     for key in keys {
@@ -14,7 +16,40 @@ fn plain(row: &Value, keys: &[&str]) -> String {
             other => parts.push(format!("{key}={other}")),
         }
     }
-    parts.join(" ")
+    unplaced(&parts.join(" "))
+}
+
+/// Storage names carry the position of their declaration. Drop it.
+fn unplaced(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find([':', '^']) {
+        let (before, after) = rest.split_at(at);
+        out.push_str(before);
+        let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+        let line = digits(&after[1..]);
+        let tail = &after[1 + line..];
+        let column = tail.strip_prefix(':').map_or(0, digits);
+        if line > 0 && column > 0 {
+            rest = &tail[1 + column..];
+        } else {
+            out.push_str(&after[..1]);
+            rest = &after[1..];
+        }
+    }
+    out + rest
+}
+
+/// A long fact keeps its beginning and a mark of the whole.
+fn short(text: String) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    if text.chars().count() <= FACT {
+        return text;
+    }
+    let mut hash = DefaultHasher::new();
+    text.hash(&mut hash);
+    let start: String = text.chars().take(FACT).collect();
+    format!("{start}… #{:08x}", hash.finish() as u32)
 }
 
 /// Entries of `b` that keep their place relative to `a`, as pairs of indexes.
@@ -108,12 +143,18 @@ impl graph::Graph<'_> {
                 .into_iter()
                 .flatten()
                 .map(|r| {
+                    let mut r = r.clone();
+                    if r["transaction"].is_string() {
+                        // It is named by its line.
+                        r["transaction"] = json!(true);
+                    }
+                    let r = &r;
                     let mut text = plain(r, columns);
                     if key == "sequence" || key == "uses" {
                         let site = r.get("site").unwrap_or(r);
                         text = format!("{} {text}", strv(site, "path"));
                     }
-                    text.chars().take(240).collect()
+                    short(text)
                 })
                 .collect()
         };
@@ -148,10 +189,11 @@ impl graph::Graph<'_> {
         Ok(json!({
             "known":known,
             "gaps":gaps,
-            "holder":self.holder(d)?,
+            "holder":self.holder_of(d)?,
             "signature":d["detail"],
             "effects":kinds,
-            "sequence":list("sequence",&["kind","owner","expr","certain","repeats","condition","timing","caught"]),
+            "sequence":list("sequence",&["kind","owner","expr","certain","repeats","condition","timing","caught",
+                "scope","resource","method","url","identity","varies_with","may_vary_with","transaction"]),
             "inputs":list("inputs",&["name","scope","stable","reason"]),
             "uses":list("uses",&["owner","access","via"]),
             "files":files,
