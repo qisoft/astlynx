@@ -663,10 +663,11 @@ impl<'a> Engine<'a, '_, '_> {
                         v.kind.is_const()
                             && v.init.as_ref().is_some_and(|e| {
                                 let frozen = unit.slice(e.span()).starts_with("Object.freeze(");
+                                let closed = frozen || sealed(unit, *id);
                                 e.get_inner_expression().is_literal()
                                     || self
                                         .symbol(unit, *id)
-                                        .is_ok_and(|v| fixed_value(&v, frozen))
+                                        .is_ok_and(|v| fixed_value(&v, closed))
                             })
                     }
                     _ => false,
@@ -724,6 +725,44 @@ impl<'a> Engine<'a, '_, '_> {
     }
 }
 
+/// Every use only looks a property up or tests for one, and no other file can
+/// name the object. So nobody else ever holds it.
+fn sealed(unit: &Unit, id: SymbolId) -> bool {
+    let nodes = unit.sem.nodes();
+    let exported = nodes.ancestor_kinds(unit.declaration(id).0).any(|k| {
+        matches!(
+            k,
+            AstKind::ExportNamedDeclaration(_) | AstKind::ExportDefaultDeclaration(_)
+        )
+    });
+    let looks_up = |node: NodeId| {
+        let span = nodes.kind(node).span();
+        let (parent, kind) = unwrap_parent(unit, node);
+        match kind {
+            AstKind::BinaryExpression(b) => {
+                b.operator == BinaryOperator::In && b.right.span().contains_inclusive(span)
+            }
+            AstKind::StaticMemberExpression(_) | AstKind::ComputedMemberExpression(_) => {
+                let method = matches!(kind, AstKind::StaticMemberExpression(m)
+                    if ["includes", "indexOf", "hasOwnProperty", "join"].contains(&m.property.name.as_str()));
+                let object = match kind {
+                    AstKind::StaticMemberExpression(m) => m.object.span(),
+                    AstKind::ComputedMemberExpression(m) => m.object.span(),
+                    _ => return false,
+                };
+                let called = matches!(unwrap_parent(unit, parent).1, AstKind::CallExpression(c)
+                    if c.callee.span().contains_inclusive(kind.span()));
+                object.contains_inclusive(span)
+                    && (method || !called)
+                    && access(unit, node, &|_| false).0 == "read"
+            }
+            _ => false,
+        }
+    };
+    let mut uses = unit.sem.scoping().get_resolved_references(id);
+    !exported && uses.all(|r| r.is_type() || looks_up(r.node_id()))
+}
+
 /// Nothing can change this value. Freezing protects one level only.
 fn fixed_value(value: &Arg, frozen: bool) -> bool {
     let plain = |v: &Val| {
@@ -733,7 +772,7 @@ fn fixed_value(value: &Arg, frozen: bool) -> bool {
         )
     };
     match &value.val {
-        Val::Object(Kind::Literal(shape)) if frozen => {
+        Val::Object(Kind::Literal(shape) | Kind::Array(shape)) if frozen => {
             !shape.is_open()
                 && shape.any_getter().is_empty()
                 && shape.entries().iter().all(|(_, p)| plain(&p.val))

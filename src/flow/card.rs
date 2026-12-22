@@ -1,7 +1,7 @@
 //! Assembles the sections of an inspect card from one walk.
 use super::{
     resolve::Item,
-    source::{choose, extent, outline, surroundings, typings, writers, Excerpt, WHOLE_BODY},
+    source::{choose, extent, outline, surroundings, typings, writers, Excerpt, Scope, WHOLE_BODY},
     state::Uses,
     *,
 };
@@ -55,6 +55,8 @@ fn use_rows(uses: &Uses) -> Vec<Value> {
 
 pub(crate) struct Options<'q> {
     pub limit: usize,
+    /// The request names the sections that it wants.
+    pub narrow: bool,
     /// A language server resolved this call. Source, then target position.
     pub edge: Option<&'q Value>,
 }
@@ -125,7 +127,12 @@ pub(crate) fn card(
                 trace(&mut engine, def, fields, limit, v)?;
                 coverage["effects"] = json!(if engine.limited { "bounded" } else { "checked" });
                 if wants(&["source"]) {
-                    choose(&mut engine, def, !changing, &mut source);
+                    let scope = match (changing, options.narrow) {
+                        (true, _) => Scope::Own,
+                        (_, true) => Scope::Reached,
+                        _ => Scope::Whole,
+                    };
+                    choose(&mut engine, def, scope, &mut source)?;
                     writers(&mut engine, &v["inputs"], &mut source)?;
                 }
             } else {

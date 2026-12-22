@@ -141,6 +141,7 @@ impl graph::Graph<'_> {
         let fields = FACTS.iter().copied().collect();
         let options = flow::card::Options {
             limit: 200,
+            narrow: true,
             edge: None,
         };
         let known = self.parsed(d) && flow::card::card(self, d, &fields, &options, &mut card)?;

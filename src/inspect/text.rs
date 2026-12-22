@@ -199,7 +199,19 @@ fn source(v: &Value, out: &mut Vec<String>) {
             out.push(line);
         }
     }
-    let omitted = names(&v["source"]["omitted"]);
+    let own = strv(&v["location"], "path");
+    let omitted: Vec<_> = v["source"]["omitted"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|o| {
+            let path = match strv(o, "path") {
+                path if path == own => "",
+                path => path,
+            };
+            format!("{} {path}:{}-{}", strv(o, "name"), o["start"], o["end"])
+        })
+        .collect();
     if !omitted.is_empty() {
         out.push(format!("source not shown: {}", omitted.join(", ")));
     }

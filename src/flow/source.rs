@@ -8,6 +8,9 @@ const SOURCE: usize = 7_000;
 const CEILING: usize = 16_000;
 /// Longer lines are generated or minified.
 const WIDTH: usize = 400;
+/// A short file costs less than a second request for its rest.
+const WHOLE_FILE: usize = 30;
+const WHOLE_REACHED: usize = 15;
 /// Naming the rest of a file costs more than showing so few lines.
 const REST: usize = 3;
 pub(super) const WHOLE_BODY: usize = 170;
@@ -16,9 +19,14 @@ const CLASS_BODY: usize = 80;
 /// A longer helper without effects is only named.
 const PURE_BODY: usize = 8;
 /// Indirect bookkeeping beyond this size is only named.
-const BOOKKEEPING: usize = 10;
+const BOOKKEEPING: usize = 5;
+/// A shorter function is hardly more than a wrapper.
+const THIN_BODY: usize = 14;
 const USE_BODY: usize = 30;
 const WRITER_BODY: usize = 12;
+/// Lines of other methods that write the same fields.
+const PEERS: usize = 40;
+const PEER_FILE: usize = 150;
 const IMPORTS: usize = 14;
 const TYPE_BODY: usize = 20;
 
@@ -120,7 +128,8 @@ fn close_gaps(lines: &mut BTreeSet<usize>, gap: usize) {
 
 pub(super) struct Excerpt<'a> {
     pieces: Vec<Piece>,
-    omitted: Vec<String>,
+    /// Names of what is left out, with file, first and last line.
+    omitted: Vec<(String, String, usize, usize)>,
     left: usize,
     /// Bytes of all pieces, also of those that ignore the budget.
     spent: usize,
@@ -147,10 +156,19 @@ impl<'a> Excerpt<'a> {
         self.pieces.is_empty()
     }
 
-    fn omit(&mut self, name: &str) {
-        if !self.omitted.iter().any(|n| n == name) {
-            self.omitted.push(name.to_owned());
+    fn omit(&mut self, unit: &Unit, (first, last): (usize, usize), name: &str) {
+        let row = (name.to_owned(), unit.path.clone(), first, last);
+        if !self.omitted.contains(&row) {
+            self.omitted.push(row);
         }
+    }
+
+    /// Some shown line has this name in it.
+    fn mentions(&self, name: &str) -> bool {
+        self.pieces.iter().any(|p| {
+            let unit = &self.units[&p.path];
+            p.lines.iter().any(|&l| unit.line_text(l).contains(name))
+        })
     }
 
     fn shown(&self, path: &str, line: usize) -> bool {
@@ -172,6 +190,8 @@ impl<'a> Excerpt<'a> {
         if lines.is_empty() {
             return true;
         }
+        let ends = (lines.first(), lines.last());
+        let range = (*ends.0.unwrap(), *ends.1.unwrap());
         let mut total = total;
         let mut cost: usize = 40 + lines.iter().map(|&l| Self::cost(unit, l)).sum::<usize>();
         let used = self.spent;
@@ -190,12 +210,12 @@ impl<'a> Excerpt<'a> {
             total = total.or(Some(count));
             cost = CEILING.saturating_sub(used);
             if lines.is_empty() {
-                self.omitted.push(name.to_owned());
+                self.omit(unit, range, name);
                 return false;
             }
         }
         if cost > self.left && !force {
-            self.omit(name);
+            self.omit(unit, range, name);
             return false;
         }
         self.left = self.left.saturating_sub(cost);
@@ -269,7 +289,12 @@ impl<'a> Excerpt<'a> {
                     "parts":parts,"lines":text})
             })
             .collect();
-        json!({"items":items,"omitted":self.omitted})
+        // Another piece can hold the rest.
+        let omitted = self.omitted.iter().filter(|o| !self.shown(&o.1, o.3));
+        let omitted = omitted
+            .map(|(name, path, a, b)| json!({"name":name,"path":path,"start":a,"end":b}))
+            .collect::<Vec<_>>();
+        json!({"items":items,"omitted":omitted})
     }
 }
 
@@ -305,6 +330,10 @@ pub(super) fn writers<'a>(
     let changing = inputs["items"].as_array().into_iter().flatten();
     let before = out.omitted.len();
     for row in changing.filter(|r| r["stable"] == "no" && r["scope"] != "receiver") {
+        let line = row["read"]["line"].as_u64().unwrap_or(0) as usize;
+        if !out.shown(strv(&row["read"], "path"), line) {
+            continue;
+        }
         for w in row["writers"].as_array().into_iter().flatten().take(3) {
             let line = w["line"].as_u64().unwrap_or(0) as usize;
             let Some(unit) = engine.units.get(strv(w, "path"))? else {
@@ -356,24 +385,38 @@ pub(super) fn surroundings<'a>(
     Ok(())
 }
 
+/// What else than the declaration itself a card shows.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Scope {
+    /// The code that it reaches, and all of a short file.
+    Whole,
+    /// The code that it reaches.
+    Reached,
+    /// Nothing of the code that it calls.
+    Own,
+}
+
 /// Target first, then the code it reaches, nearest first.
 pub(super) fn choose<'a>(
     engine: &mut Engine<'a, '_, '_>,
     def: &Rc<Def<'a>>,
-    callees: bool,
+    scope: Scope,
     out: &mut Excerpt<'a>,
-) {
+) -> Result<()> {
     let unit = &def.unit;
     let (first, last) = extent(unit, def.span);
+    let count = unit.text.lines().count();
     let (lines, total) = match last - first < WHOLE_BODY {
+        true if scope == Scope::Whole && count <= WHOLE_FILE => ((1..=count).collect(), None),
         true => ((first..=last).collect(), None),
         false => (critical(unit, def, &engine.steps), Some(last - first + 1)),
     };
     out.add(unit, lines.clone(), "target", &def.name, total, true);
     imports(unit, &lines, out);
     types(unit, def.span, out);
-    if callees {
-        reached(engine, (def, last - first < 14), out);
+    let thin = last - first < THIN_BODY;
+    if scope != Scope::Own {
+        reached(engine, (def, thin), out);
     }
     // Declarations of the state that the shown code reads.
     for input in engine.inputs.clone() {
@@ -386,6 +429,107 @@ pub(super) fn choose<'a>(
             out.add(unit, lines, "state", &input.name, None, false);
         }
     }
+    peers(engine, def, thin, out)
+}
+
+/// The fields that a method writes, and what its class does with them elsewhere.
+fn peers<'a>(
+    engine: &mut Engine<'a, '_, '_>,
+    def: &Rc<Def<'a>>,
+    thin: bool,
+    out: &mut Excerpt<'a>,
+) -> Result<()> {
+    let Some(class) = &def.class else {
+        return Ok(());
+    };
+    let unit = &class.unit;
+    let mut names: Vec<String> = vec![];
+    for step in &engine.steps {
+        let near = step.chain.len() == 1 || thin && step.chain.len() == 2;
+        let resource = step.data.get("resource").and_then(Value::as_str);
+        let Some(field) = resource.and_then(|r| r.strip_prefix("this.")) else {
+            continue;
+        };
+        let field = field
+            .split(['.', '['])
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        if near && step.kind.starts_with("mutation.") && !names.contains(&field) {
+            names.push(field);
+        }
+    }
+    // The functions with the lines that write one of the fields.
+    let mut found: Vec<(Span, String, BTreeSet<usize>)> = vec![];
+    for name in names {
+        let Some(members::Member::Property(_, p)) = members::own_member(class, &name, false, false)
+        else {
+            continue;
+        };
+        let lines = unit.line(p.span.start)..=unit.line(p.span.end - 1);
+        out.add(unit, lines.collect(), "state", &name, None, false);
+        types(unit, p.span, out);
+        let private = matches!(
+            p.accessibility,
+            Some(TSAccessibility::Private | TSAccessibility::Protected)
+        );
+        // The rest of a short file is quickly read.
+        let long = unit.text.lines().count() > PEER_FILE;
+        if !(long && (private || name.starts_with('#'))) {
+            continue;
+        }
+        let uses = engine.member_uses(class, &name, false)?;
+        for u in uses
+            .rows
+            .iter()
+            .filter(|u| u.writes() && u.path == unit.path)
+        {
+            if out.shown(&u.path, u.line) {
+                continue;
+            }
+            let Some(span) = member_at(class, u.line) else {
+                continue;
+            };
+            match found.iter_mut().find(|(s, ..)| *s == span) {
+                Some((_, _, lines)) => drop(lines.insert(u.line)),
+                None => found.push((span, u.owner.clone(), BTreeSet::from([u.line]))),
+            }
+        }
+    }
+    let mut left = PEERS;
+    for (span, name, writes) in found {
+        let (first, last) = (unit.line(span.start), unit.line(span.end - 1));
+        let whole = last - first < WRITER_BODY;
+        let lines: BTreeSet<usize> = match whole {
+            true => (first..=last).collect(),
+            false => {
+                let near = writes.iter().flat_map(|l| l.saturating_sub(2)..=l + 2);
+                near.filter(|l| (first..=last).contains(l))
+                    .chain([first])
+                    .collect()
+            }
+        };
+        if lines.len() > left {
+            out.omit(unit, (first, last), &name);
+            continue;
+        }
+        left -= lines.len();
+        let total = (!whole).then_some(last - first + 1);
+        out.add(unit, lines, "peer", &name, total, false);
+    }
+    Ok(())
+}
+
+/// The method of a class around a line.
+fn member_at(class: &ClassRef, line: usize) -> Option<Span> {
+    let unit = &class.unit;
+    let mut methods = class.class.body.body.iter().filter_map(|item| match item {
+        ClassElement::MethodDefinition(m) if m.kind != MethodDefinitionKind::Constructor => {
+            Some(m.span)
+        }
+        _ => None,
+    });
+    methods.find(|s| (unit.line(s.start)..=unit.line(s.end - 1)).contains(&line))
 }
 
 /// The code that the target reaches, nearest first. The flag marks a target
@@ -404,6 +548,7 @@ fn reached<'a>(
         .iter()
         .filter_map(|s| s.data.get("implementation").and_then(Value::as_str))
         .collect();
+    let mut models: HashSet<(String, u32)> = HashSet::new();
     let mut inner: HashSet<(String, u32)> = HashSet::new();
     for step in &engine.steps {
         let mut behind = false;
@@ -413,13 +558,16 @@ fn reached<'a>(
                     strv(t, "path").to_owned(),
                     t["line"].as_u64().unwrap_or(0) as u32,
                 );
-                behind |= modeled.contains(&*format!("{}:{}", key.0, key.1));
                 if behind {
                     inner.insert(key);
                     continue;
                 }
-                let memory = step.kind.starts_with("mutation.") || step.kind == "dispatch";
-                if !memory && !step.quiet() {
+                if modeled.contains(&*format!("{}:{}", key.0, key.1)) {
+                    behind = true;
+                    models.insert(key.clone());
+                }
+                let acts = summary::outside(&step.kind);
+                if acts || matches!(step.kind.as_str(), "error" | "transaction") {
                     decisive.insert(key.clone());
                 }
                 let at = depth.entry(key).or_insert(i);
@@ -464,15 +612,24 @@ fn reached<'a>(
         let wrapped = thin && depth.get(&key) == Some(&0);
         let near = depth.get(&key).is_none_or(|&i| i == 0);
         if !near && !decisive.contains(&key) && b - a >= BOOKKEEPING {
-            out.omit(&name);
+            out.omit(&d.unit, (a, b), &name);
             continue;
         }
+        if models.contains(&key) && b - a >= WRITER_BODY {
+            out.omit(&d.unit, (a, b), &name);
+            continue;
+        }
+        // Without steps nothing tells who calls it.
         let pure = !depth.contains_key(&key);
-        if pure && (inner.contains(&key) || d.name == "constructor" || b - a >= PURE_BODY) {
-            out.omit(&name);
+        let far = inner.contains(&key) || !out.mentions(&d.name);
+        if pure && (far || d.name == "constructor" || b - a >= PURE_BODY) {
+            out.omit(&d.unit, (a, b), &name);
             continue;
         }
-        if b - a < CALLEE_BODY {
+        let count = d.unit.text.lines().count();
+        if count <= WHOLE_REACHED {
+            out.add(&d.unit, (1..=count).collect(), "callee", &name, None, false);
+        } else if b - a < CALLEE_BODY {
             let lines = (a..=b).collect();
             out.add(&d.unit, lines, "callee", &name, None, wrapped);
         } else {
@@ -528,6 +685,12 @@ pub(super) fn outline<'a>(class: &Rc<ClassRef<'a>>, out: &mut Excerpt<'a>) {
     lines.extend(members.map(|item| unit.line(item.span().start)));
     let total = Some(last - first + 1);
     out.add(unit, lines, "target", &class.name, total, true);
+    // What its fields hold.
+    for item in &class.class.body.body {
+        if let ClassElement::PropertyDefinition(p) = item {
+            types(unit, p.span, out);
+        }
+    }
 }
 
 /// Types of the same file that a piece of code is written in.

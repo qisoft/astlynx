@@ -704,11 +704,56 @@ fn the_card_shows_the_code_that_answers_the_next_question() {
     }
     // Long indirect bookkeeping is named instead.
     assert!(!shown.contains("this.a = 1"), "{v}");
-    // So is the code behind a modeled call. Its steps are listed.
-    assert_eq!(v["source"]["omitted"], json!(["Box.tidy", "insert"]), "{v}");
-    assert!(v["sequence"]
-        .to_string()
-        .contains("rows.get(name)?.push(row)"));
+    let omitted = v["source"]["omitted"].as_array().unwrap();
+    let omitted: Vec<_> = omitted
+        .iter()
+        .map(|o| (o["name"].as_str(), o["start"].as_u64()))
+        .collect();
+    assert_eq!(omitted, [(Some("Box.tidy"), Some(45))], "{v}");
+    // A short implementation tells whether the model is right.
+    assert!(shown.contains("rows.get(name)?.push(row)"), "{v}");
+}
+
+#[test]
+fn a_method_comes_with_the_other_writers_of_its_fields() {
+    let s = Sandbox::new();
+    s.write(
+        "a.ts",
+        &format!("type Task = {{\n id: string\n}}\nexport class Queue {{\n #tasks = new Set<Task>()\n size = 0\n add(t: Task) {{\n  this.#tasks.add(t)\n }}\n count() {{\n{}  return this.size\n }}\n clear() {{\n  this.#tasks.clear()\n }}\n}}\n", "  // filler\n".repeat(150)),
+    );
+    let v = s.query_with(&s.root, "inspect", "clear", &["--select", "source"]);
+    let shown = v["source"].to_string();
+    for text in ["#tasks = new Set", "id: string", "this.#tasks.add(t)"] {
+        assert!(shown.contains(text), "{text}: {v}");
+    }
+    assert!(!shown.contains("return this.size"), "{v}");
+}
+
+#[test]
+fn a_table_that_nobody_else_can_reach_is_constant() {
+    let stable = |code: &str| {
+        let s = Sandbox::new();
+        s.write(
+            "a.ts",
+            &format!("{code}\nexport function run(k){{ return RATES[k] }}\n"),
+        );
+        let v = s.query_with(&s.root, "inspect", "run", &["--select", "inputs"]);
+        v["inputs"]["items"][0]["stable"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(stable("const RATES: any = { a: 1 }"), "yes");
+    for code in [
+        "export const RATES: any = { a: 1 }",
+        "const RATES: any = { a: {} }",
+        "const RATES: any = { a: 1 }\nexport const all = globalThis.x ? RATES : 1",
+        "const RATES: any = { a: 1 }\nexport const all = RATES.valueOf()",
+        "const RATES: any = { a: 1 }\nexport { RATES }",
+        "const RATES: any = { a: 1 }\nexport function set(k){ RATES[k] = 2 }",
+    ] {
+        assert_ne!(stable(code), "yes", "{code}");
+    }
 }
 
 #[test]

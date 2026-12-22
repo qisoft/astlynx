@@ -498,7 +498,11 @@ impl graph::Graph<'_> {
         }
         let flow = parsed && {
             let edge = q.get("edge").filter(|e| e.is_object());
-            let options = flow::card::Options { limit, edge };
+            let options = flow::card::Options {
+                limit,
+                narrow: q.get("select").is_some(),
+                edge,
+            };
             flow::card::card(self, d, &fields, &options, &mut v)?
         };
         if !flow {
