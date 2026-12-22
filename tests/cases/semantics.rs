@@ -699,16 +699,16 @@ fn the_card_shows_the_code_that_answers_the_next_question() {
     );
     let v = s.query_with(&s.root, "inspect", "run", &[]);
     let shown = v["source"].to_string();
-    for text in [
-        "rows.get(name)?.push(row)",
-        "rate = next",
-        "step() { this.tidy() }",
-    ] {
+    for text in ["rate = next", "step() { this.tidy() }"] {
         assert!(shown.contains(text), "{text}: {v}");
     }
     // Long indirect bookkeeping is named instead.
     assert!(!shown.contains("this.a = 1"), "{v}");
-    assert_eq!(v["source"]["omitted"], json!(["Box.tidy"]), "{v}");
+    // So is the code behind a modeled call. Its steps are listed.
+    assert_eq!(v["source"]["omitted"], json!(["Box.tidy", "insert"]), "{v}");
+    assert!(v["sequence"]
+        .to_string()
+        .contains("rows.get(name)?.push(row)"));
 }
 
 #[test]

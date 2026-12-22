@@ -8,11 +8,13 @@ const SOURCE: usize = 7_000;
 const CEILING: usize = 16_000;
 /// Longer lines are generated or minified.
 const WIDTH: usize = 400;
-/// A short file costs less than a second request for its rest.
-const WHOLE_FILE: usize = 30;
-const WHOLE_REACHED: usize = 30;
+/// Naming the rest of a file costs more than showing so few lines.
+const REST: usize = 3;
 pub(super) const WHOLE_BODY: usize = 170;
 const CALLEE_BODY: usize = 45;
+const CLASS_BODY: usize = 80;
+/// A longer helper without effects is only named.
+const PURE_BODY: usize = 8;
 /// Indirect bookkeeping beyond this size is only named.
 const BOOKKEEPING: usize = 10;
 const USE_BODY: usize = 30;
@@ -209,22 +211,6 @@ impl<'a> Excerpt<'a> {
         true
     }
 
-    /// A declaration with its comment, or its whole file if that is short.
-    fn reached(
-        &mut self,
-        unit: &Rc<Unit<'a>>,
-        lines: BTreeSet<usize>,
-        role: &'static str,
-        name: &str,
-        total: Option<usize>,
-    ) -> bool {
-        let count = unit.text.lines().count();
-        if count <= WHOLE_REACHED && self.left > SOURCE / 3 {
-            return self.add(unit, (1..=count).collect(), role, name, None, false);
-        }
-        self.add(unit, lines, role, name, total, false)
-    }
-
     pub fn declaration(
         &mut self,
         unit: &Rc<Unit<'a>>,
@@ -259,7 +245,11 @@ impl<'a> Excerpt<'a> {
             .map(|(path, mut lines, parts)| {
                 let unit = &self.units[path];
                 let shown = lines.clone();
+                let count = unit.text.lines().count();
                 close_gaps(&mut lines, 1);
+                if lines.len() + REST >= count {
+                    lines.extend(1..=count);
+                }
                 lines.retain(|&l| {
                     let cost = if shown.contains(&l) {
                         0
@@ -270,7 +260,6 @@ impl<'a> Excerpt<'a> {
                     room -= if fits { cost } else { 0 };
                     fits
                 });
-                let count = unit.text.lines().count();
                 lines.retain(|&l| l >= 1 && l <= count);
                 let text: Vec<_> = lines
                     .iter()
@@ -358,12 +347,9 @@ pub(super) fn surroundings<'a>(
                 let (a, b) = extent(&unit, span);
                 lines.extend(a..=b);
             }
-            if count <= WHOLE_FILE {
-                lines = (1..=count).collect();
-            }
         }
         if bodies {
-            imports(&unit, out);
+            imports(&unit, &lines, out);
         }
         out.add(&unit, lines, "use", &u.owner, None, false);
     }
@@ -379,57 +365,59 @@ pub(super) fn choose<'a>(
 ) {
     let unit = &def.unit;
     let (first, last) = extent(unit, def.span);
-    let count = unit.text.lines().count();
-    if last - first < WHOLE_BODY {
-        let lines = if count <= WHOLE_FILE {
-            (1..=count).collect()
-        } else {
-            (first..=last).collect()
-        };
-        out.add(unit, lines, "target", &def.name, None, true);
-    } else {
-        let lines = critical(unit, def, &engine.steps);
-        out.add(
-            unit,
-            lines,
-            "target",
-            &def.name,
-            Some(last - first + 1),
-            true,
-        );
-    }
-    imports(unit, out);
+    let (lines, total) = match last - first < WHOLE_BODY {
+        true => ((first..=last).collect(), None),
+        false => (critical(unit, def, &engine.steps), Some(last - first + 1)),
+    };
+    out.add(unit, lines.clone(), "target", &def.name, total, true);
+    imports(unit, &lines, out);
     types(unit, def.span, out);
-    // Declarations of the state that the target reads.
+    if callees {
+        reached(engine, (def, last - first < 14), out);
+    }
+    // Declarations of the state that the shown code reads.
     for input in engine.inputs.clone() {
-        if let Source::Symbol(unit, id) = &input.source {
-            if !callees && unit.path != def.unit.path {
-                continue;
-            }
+        let Source::Symbol(unit, id) = &input.source else {
+            continue;
+        };
+        if out.shown(&input.site.path, input.site.line) {
             let line = unit.line(unit.sem.scoping().symbol_span(*id).start);
-            out.add(
-                unit,
-                BTreeSet::from([line]),
-                "state",
-                &input.name,
-                None,
-                false,
-            );
+            let lines = BTreeSet::from([line]);
+            out.add(unit, lines, "state", &input.name, None, false);
         }
     }
-    if !callees {
-        return;
-    }
+}
+
+/// The code that the target reaches, nearest first. The flag marks a target
+/// that is hardly more than a wrapper.
+fn reached<'a>(
+    engine: &mut Engine<'a, '_, '_>,
+    (def, thin): (&Rc<Def<'a>>, bool),
+    out: &mut Excerpt<'a>,
+) {
     let mut depth: BTreeMap<(String, u32), usize> = BTreeMap::new();
     // Definitions on the way to more than a change of memory or an open call.
     let mut decisive: HashSet<(String, u32)> = HashSet::new();
+    // What the code behind a modeled call does is told by its model.
+    let modeled: HashSet<_> = engine
+        .steps
+        .iter()
+        .filter_map(|s| s.data.get("implementation").and_then(Value::as_str))
+        .collect();
+    let mut inner: HashSet<(String, u32)> = HashSet::new();
     for step in &engine.steps {
+        let mut behind = false;
         for (i, link) in step.chain.iter().enumerate() {
             if let Some(t) = &link.target {
                 let key = (
                     strv(t, "path").to_owned(),
                     t["line"].as_u64().unwrap_or(0) as u32,
                 );
+                behind |= modeled.contains(&*format!("{}:{}", key.0, key.1));
+                if behind {
+                    inner.insert(key);
+                    continue;
+                }
                 let memory = step.kind.starts_with("mutation.") || step.kind == "dispatch";
                 if !memory && !step.quiet() {
                     decisive.insert(key.clone());
@@ -457,22 +445,36 @@ pub(super) fn choose<'a>(
             Some(c) => format!("{}.{}", c.name, d.name),
             // Part of a body that is listed under its own name.
             None if d.name.is_empty() && out.shown(&d.unit.path, a) => continue,
-            None if d.name.is_empty() => "callback".into(),
+            None if d.name.is_empty() => {
+                // The function around it was left out.
+                let around = |o: &Rc<Def>| {
+                    o.unit.path == d.unit.path
+                        && o.span != d.span
+                        && o.span.contains_inclusive(d.span)
+                };
+                if engine.visited.iter().any(around) {
+                    continue;
+                }
+                "callback".into()
+            }
             None => d.name.clone(),
         };
         // The body of a thin wrapper is the code in question.
         let key = (d.unit.path.clone(), d.unit.line(d.at) as u32);
-        let wrapped = last - first < 14 && depth.get(&key) == Some(&0);
+        let wrapped = thin && depth.get(&key) == Some(&0);
         let near = depth.get(&key).is_none_or(|&i| i == 0);
         if !near && !decisive.contains(&key) && b - a >= BOOKKEEPING {
             out.omit(&name);
             continue;
         }
-        let short = d.unit.text.lines().count() <= WHOLE_REACHED;
-        if wrapped && b - a < WHOLE_BODY && !short {
-            out.add(&d.unit, (a..=b).collect(), "callee", &name, None, true);
-        } else if b - a < CALLEE_BODY {
-            out.reached(&d.unit, (a..=b).collect(), "callee", &name, None);
+        let pure = !depth.contains_key(&key);
+        if pure && (inner.contains(&key) || d.name == "constructor" || b - a >= PURE_BODY) {
+            out.omit(&name);
+            continue;
+        }
+        if b - a < CALLEE_BODY {
+            let lines = (a..=b).collect();
+            out.add(&d.unit, lines, "callee", &name, None, wrapped);
         } else {
             let lines = critical(&d.unit, &d, &engine.steps);
             out.add(&d.unit, lines, "callee", &name, Some(b - a + 1), wrapped);
@@ -480,11 +482,27 @@ pub(super) fn choose<'a>(
     }
 }
 
-/// The names a file imports. An edit needs them as well as the body.
-fn imports<'a>(unit: &Rc<Unit<'a>>, out: &mut Excerpt<'a>) {
+/// The imports that the shown code uses. An edit needs them as well as the
+/// body.
+fn imports<'a>(unit: &Rc<Unit<'a>>, code: &BTreeSet<usize>, out: &mut Excerpt<'a>) {
     let mut lines = BTreeSet::new();
+    let scoping = unit.sem.scoping();
+    let used = |id: &BindingIdentifier| {
+        let symbol = id.symbol_id.get();
+        let mut uses = symbol
+            .into_iter()
+            .flat_map(|s| scoping.get_resolved_references(s));
+        uses.any(|r| {
+            let at = unit.sem.nodes().kind(r.node_id()).span().start;
+            code.contains(&unit.line(at))
+        })
+    };
     for item in &unit.program.body {
         if let Statement::ImportDeclaration(i) = item {
+            let mut names = i.specifiers.iter().flatten();
+            if !names.any(|s| used(s.local())) {
+                continue;
+            }
             lines.extend(unit.line(i.span.start)..=unit.line(i.span.end - 1));
         }
     }
@@ -497,31 +515,19 @@ fn imports<'a>(unit: &Rc<Unit<'a>>, out: &mut Excerpt<'a>) {
 pub(super) fn outline<'a>(class: &Rc<ClassRef<'a>>, out: &mut Excerpt<'a>) {
     let unit = &class.unit;
     let (first, last) = extent(unit, class.class.span);
-    if last - first < 2 * WHOLE_BODY {
+    if last - first < CLASS_BODY {
         let lines = (first..=last).collect();
         if out.add(unit, lines, "target", &class.name, None, false) {
             return;
         }
         out.omitted.clear();
     }
-    let mut lines = BTreeSet::from([first]);
-    lines.extend(first..=unit.line(class.class.body.span.start));
-    for item in &class.class.body.body {
-        let from = unit.line(item.span().start);
-        let to = match item {
-            ClassElement::MethodDefinition(m) => m
-                .value
-                .body
-                .as_ref()
-                .map_or(unit.line(m.span.end - 1), |b| unit.line(b.span.start)),
-            _ => unit.line(item.span().end - 1),
-        };
-        lines.extend(from..=to.min(from + 6));
-    }
+    // Heads only. A request for one of the members shows the rest.
+    let mut lines = BTreeSet::from([unit.line(class.class.span.start)]);
+    let members = class.class.body.body.iter();
+    lines.extend(members.map(|item| unit.line(item.span().start)));
     let total = Some(last - first + 1);
     out.add(unit, lines, "target", &class.name, total, true);
-    imports(unit, out);
-    types(unit, class.class.span, out);
 }
 
 /// Types of the same file that a piece of code is written in.
