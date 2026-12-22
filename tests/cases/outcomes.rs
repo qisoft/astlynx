@@ -283,7 +283,7 @@ const CASES: &[Case] = &[
     case(
         "a write through a list",
         "db.write",
-        MAYBE,
+        ONE,
         "export function run(){ const o = {on: false}; const all = [o]; all[0].on = true; if (o.on) db.insert(1) }",
     ),
     case(
@@ -331,7 +331,7 @@ const CASES: &[Case] = &[
     case(
         "a copy of a property that only has a setter",
         "db.write",
-        MAYBE,
+        ONE,
         "export function run(){ const o = {set x(v){ db.insert(1) }}; Object.assign(o, o) }",
     ),
     case(

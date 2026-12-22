@@ -30,11 +30,23 @@ impl<'a> Engine<'a, '_, '_> {
             _ => call.args.clone(),
         };
         let mut keys = vec![];
-        for a in &args {
-            identities(a, true, &mut vec![], &mut keys);
+        match self.platform(call) {
+            // Only its headers leave the process.
+            true => {
+                let mut options = args.iter().filter_map(sent);
+                if let Some(headers) = options.find_map(|shape| shape.prop("headers")) {
+                    identities(&headers, true, &mut vec![], &mut keys);
+                }
+            }
+            false => {
+                for a in &args {
+                    identities(a, true, &mut vec![], &mut keys);
+                }
+            }
         }
         // A request can also carry a plain number for its logs.
-        keys.sort_by_key(|(key, ..)| !key.to_ascii_lowercase().contains("idempoten"));
+        let plain = |key: &str| !key.to_ascii_lowercase().contains("idempoten");
+        keys.sort_by_key(|(key, ..)| plain(key));
         if kind == "network" {
             out.insert("method".into(), json!(verb(&call.name, &args)));
             let url = match args.first().map(|a| &a.val) {
@@ -45,18 +57,26 @@ impl<'a> Engine<'a, '_, '_> {
                 out.insert("url".into(), json!(compact(&url, 80)));
             }
         }
-        if let Some((key, value, always)) = keys.into_iter().next() {
-            let (unsure, fresh): (Vec<_>, Vec<_>) = value
-                .sources()
-                .into_iter()
-                .partition(|s| s.starts_with(MAYBE));
+        if let Some((key, ..)) = keys.first().cloned() {
+            // Nobody here knows which of several keys the service looks at.
+            keys.retain(|(other, ..)| plain(other) == plain(&key));
+            let all: BTreeSet<_> = keys.iter().flat_map(|(_, v, _)| v.sources()).collect();
+            let (unsure, fresh): (Vec<_>, Vec<_>) =
+                all.into_iter().partition(|s| s.starts_with(MAYBE));
             // Stable only if arguments and constants are all there is.
-            let known = value.constant()
-                || value.home == Home::Argument
-                || matches!(value.val, Val::Object(Kind::Builtin));
-            let repeat = if !fresh.is_empty() {
+            let known = |value: &Arg| {
+                value.constant()
+                    || value.home == Home::Argument
+                    || matches!(value.val, Val::Object(Kind::Builtin))
+            };
+            let mut each = keys.iter();
+            let stable = each.all(|(_, v, always)| *always && v.exact_text() && known(v));
+            let varies = |(_, v, _): &(Rc<str>, Arg, bool)| {
+                v.sources().iter().any(|s| !s.starts_with(MAYBE))
+            };
+            let repeat = if keys.iter().all(varies) {
                 "a repeated call can send another key"
-            } else if always && value.exact_text() && known && unsure.is_empty() {
+            } else if stable && fresh.is_empty() && unsure.is_empty() {
                 "a repeated call sends the same key for equal arguments"
             } else {
                 "unknown whether a repeated call sends the same key"
@@ -69,8 +89,97 @@ impl<'a> Engine<'a, '_, '_> {
         out
     }
 
+    /// The call goes to the request function of the platform.
+    fn platform(&self, call: &Call<'a>) -> bool {
+        call.name == "fetch"
+            && call.recv.as_ref().is_none_or(|r| r.home == Home::Global)
+            && matches!(
+                call.text.as_str(),
+                "fetch" | "globalThis.fetch" | "window.fetch" | "self.fetch"
+            )
+    }
+
+    /// The options as the platform reads them, which runs their getters. It
+    /// ignores properties that it does not know.
+    pub(super) fn options(&mut self, call: &Call<'a>, cx: &Cx) -> Result<Call<'a>> {
+        let mut call = call.clone();
+        let Some(given) = call.args.get(1).cloned() else {
+            return Ok(call);
+        };
+        call.args[1] = self.settled(&call, &given, Some(OPTIONS), cx)?;
+        Ok(call)
+    }
+
+    /// The object with the values of its getters.
+    fn settled(
+        &mut self,
+        call: &Call<'a>,
+        object: &Arg<'a>,
+        names: Option<&[&str]>,
+        cx: &Cx,
+    ) -> Result<Arg<'a>> {
+        let Val::Object(Kind::Literal(shape)) = &object.val else {
+            return Ok(object.clone());
+        };
+        let own = shape.names();
+        let all: Vec<Rc<str>> = match names {
+            Some(names) => names.iter().map(|n| Rc::from(*n)).collect(),
+            None => own.clone(),
+        };
+        let runs = |value: Arg<'a>| {
+            let shape = value.shared();
+            shape.is_some_and(|shape| !shape.any_getter().is_empty())
+        };
+        let nested = names.is_some() && shape.prop("headers").is_some_and(runs);
+        if !nested && !all.iter().any(|name| shape.has_getter(name)) {
+            return Ok(object.clone());
+        }
+        let next = self.shape();
+        if shape.is_open() {
+            next.publish();
+        }
+        for name in all {
+            if self.path.dead {
+                break;
+            }
+            let mut value = shape.prop(&name);
+            let getters = shape.getters(&name);
+            let certain = object.exact && getters.len() == 1 && !shape.is_loose(&name);
+            for c in &getters {
+                let link = call.link.clone();
+                if certain {
+                    value = Some(self.accessor(c, object, &[], link, cx)?);
+                    continue;
+                }
+                let inner = cx.guarded("the object has this accessor");
+                let found = self.aside(&object.sources(), |e| {
+                    e.accessor(c, object, &[], link, &inner)
+                })?;
+                value = Some(value.unwrap_or_else(Arg::unknown).join(found));
+            }
+            if let Some(mut value) = value {
+                if names.is_some() && &*name == "headers" {
+                    let inner = match object.exact {
+                        true => cx.clone(),
+                        false => cx.guarded("the object has headers"),
+                    };
+                    value = self.settled(call, &value, None, &inner)?;
+                }
+                next.put(name, value);
+            }
+        }
+        Ok(Arg {
+            val: Val::Object(Kind::Literal(next)),
+            ..object.clone()
+        })
+    }
+
     /// `new Request(input, options)`.
     pub(super) fn request_of(&mut self, call: &Call<'a>, cx: &Cx) -> Result<Arg<'a>> {
+        let call = &self.options(call, cx)?;
+        if self.path.dead {
+            return Ok(Arg::unknown());
+        }
         let shape = self.shape();
         match call.arg(0) {
             Some(a) if matches!(a.val, Val::Object(Kind::Request(_))) => overlay(&shape, a),
@@ -81,13 +190,39 @@ impl<'a> Engine<'a, '_, '_> {
             _ => shape.publish(),
         }
         if let Some(options) = call.arg(1) {
-            self.enumerate(call, options, cx)?;
             overlay(&shape, options);
         }
         let mut out = call.plain();
         out.val = Val::Object(Kind::Request(shape));
         out.exact = true;
         Ok(out)
+    }
+}
+
+/// What the platform reads from the options of a request, in the order of Node.
+const OPTIONS: &[&str] = &[
+    "method",
+    "headers",
+    "body",
+    "referrer",
+    "referrerPolicy",
+    "mode",
+    "credentials",
+    "cache",
+    "redirect",
+    "integrity",
+    "keepalive",
+    "signal",
+    "window",
+    "duplex",
+    "priority",
+];
+
+/// The options in an argument of a request.
+fn sent<'s, 'a>(value: &'s Arg<'a>) -> Option<&'s Rc<Shape<'a>>> {
+    match &value.val {
+        Val::Object(Kind::Literal(shape) | Kind::Request(shape)) => Some(shape),
+        _ => None,
     }
 }
 

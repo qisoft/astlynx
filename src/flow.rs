@@ -16,6 +16,7 @@ use std::{
 
 mod builtin;
 mod calls;
+mod candidates;
 pub(crate) mod card;
 mod control;
 mod either;
@@ -211,6 +212,8 @@ pub(crate) struct Step {
     pub late: bool,
     /// Runs before a promise settles that the inspected function returns.
     pub returned: bool,
+    /// The promise that carries its failure as long as nobody awaits it.
+    pub promise: String,
     /// Groups of steps without a fixed order, with the member it belongs to:
     /// the calls of a promise list, or the rounds of a loop.
     pub groups: Vec<(usize, usize)>,
@@ -327,6 +330,8 @@ struct Target<'a> {
     value: Arg<'a>,
     recv: Option<Arg<'a>>,
     name: String,
+    /// The receivers with their functions if there are several.
+    each: either::Callees<'a>,
 }
 
 /// A function given to other code, when it runs and its steps.
@@ -337,7 +342,8 @@ struct Outcome<'a> {
     steps: Vec<Step>,
     inputs: Vec<Input<'a>>,
     value: Arg<'a>,
-    diverges: bool,
+    /// Every way through it fails, or none of them ever ends.
+    diverges: Option<Fate>,
     /// Activation numbers used by the steps.
     ids: std::ops::Range<usize>,
     /// The memo key compares addresses. Keep what they point to.
@@ -481,7 +487,7 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
             if members::fixed(c, def.at) {
                 return members::class_value(c);
             }
-            let kind = Kind::Instance(c.clone(), true);
+            let kind = Kind::Instance(c.clone(), true, None);
             Arg::object(kind, "this".into(), Home::Receiver)
         });
         let frame = self.enter(def, code.scope.clone(), code.this.clone().or(own));
@@ -675,6 +681,7 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
             callee: None,
             late: false,
             returned: false,
+            promise: String::new(),
             groups: vec![],
             data: Map::new(),
         });

@@ -305,6 +305,7 @@ await check('one wins', async () => { const i = fresh(1); const r = await Promis
 await check('both fit', async () => { const i = fresh(5); await Promise.all([i.reserve('c', 'pen', 2), i.reserve('d', 'pen', 2)]); equal(i.available('pen'), 1); equal(i.reservations, 2) }, true)
 await check('failed insert', async () => { const i = fresh(2), insert = db.insert; db.insert = async () => { throw new Error('down') }; try { await rejects(() => i.reserve('e', 'pen', 2)) } finally { db.insert = insert } equal(i.available('pen'), 2); equal(i.reservations, 0) }, true)
 await check('failed insert with overlap', async () => { const i = fresh(3), insert = db.insert; let n = 0; db.insert = async (...a) => { await null; if (n++ === 0) throw new Error('down'); return insert.apply(db, a) }; try { await Promise.allSettled([i.reserve('f', 'pen', 1), i.reserve('g', 'pen', 1)]) } finally { db.insert = insert } equal(i.available('pen'), 2); equal(i.reservations, 1) }, true)
+await check('the losing call leaves nothing behind', async () => { const i = fresh(1), rows = (await db.select('reservations')).length; await Promise.allSettled([i.reserve('l1', 'pen', 1), i.reserve('l2', 'pen', 1)]); equal((await db.select('reservations')).length, rows + 1); await i.release('l2', 'pen').catch(() => {}); equal(i.available('pen'), 0); equal(i.reservations, 1) }, true)
 await check('release', async () => { const i = fresh(1); await i.reserve('h', 'pen', 1); await i.release('h', 'pen'); equal(i.available('pen'), 1); equal(i.reservations, 0) })
 '''
 [[task.reference]]
@@ -322,6 +323,15 @@ new = '''
       throw error
     }
     this.#reservations++'''
+[[task.mutant]]
+file = "src/inventory.ts"
+old = '''
+    await db.insert('reservations', { id: `${orderId}:${sku}`, sku, quantity })
+    this.#available.set(sku, left - quantity)'''
+new = '''
+    await db.insert('reservations', { id: `${orderId}:${sku}`, sku, quantity })
+    if (this.available(sku) < quantity) throw new OutOfStock(sku)
+    this.#available.set(sku, this.available(sku) - quantity)'''
 
 [[task]]
 id = "d10-queue-clear"

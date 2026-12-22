@@ -1,5 +1,8 @@
 //! Calls: which code runs, with which arguments, and what a caller sees of it.
-use super::{builtin::Method, names::member_name, promise::promise_of, resolve::*, walk::Use, *};
+use super::{
+    builtin::Method, either::Callees, names::member_name, promise::promise_of, resolve::*,
+    walk::Use, *,
+};
 
 pub(super) struct Site<'a> {
     callee: &'a Expression<'a>,
@@ -60,6 +63,8 @@ pub(super) struct Call<'a> {
     pub link: Link,
     pub new: bool,
     pub usage: Use,
+    /// The receivers with their functions if there are several.
+    pub each: Callees<'a>,
 }
 impl<'a> Call<'a> {
     /// Argument at a position. After a spread nothing is known.
@@ -84,6 +89,10 @@ impl<'a> Call<'a> {
             exact: false,
             ..Arg::new(Val::Object(Kind::Builtin))
         }
+    }
+    /// Identity of the promise that the call returns.
+    pub(super) fn promise(&self) -> String {
+        format!("{}:{}::promise", self.link.at(), self.link.column)
     }
     pub(super) fn opaque(&self) -> Arg<'a> {
         let mut out = Arg::new(Val::Unknown);
@@ -123,14 +132,22 @@ pub(super) fn optional<'a>(e: &'a Expression<'a>) -> Option<&'a Expression<'a>> 
                 optional(&c.callee)
             }
         }
-        inner => {
-            let m = inner.as_member_expression()?;
-            if m.optional() {
-                Some(m.object())
-            } else {
-                optional(m.object())
-            }
-        }
+        inner => before(inner.as_member_expression()?),
+    }
+}
+
+fn before<'a>(m: &'a MemberExpression<'a>) -> Option<&'a Expression<'a>> {
+    match m.optional() {
+        true => Some(m.object()),
+        false => optional(m.object()),
+    }
+}
+
+/// The member that a callee names, also as in `(a?.b)()`.
+fn member<'a>(callee: &'a Expression<'a>) -> Option<&'a MemberExpression<'a>> {
+    match callee.get_inner_expression() {
+        Expression::ChainExpression(c) => c.expression.as_member_expression(),
+        inner => inner.as_member_expression(),
     }
 }
 
@@ -148,19 +165,16 @@ impl<'a> Engine<'a, '_, '_> {
             optional(site.callee)
         };
         let Some(gate) = gate else {
-            return self.callee(f, site, cx, usage);
+            // Such a callee ends its own chain, so the call always happens.
+            let target = self.chain(f, site.callee, cx)?;
+            return self.callee(f, site, target, cx, usage);
         };
         // It runs once and before the check.
-        let target = if site.optional {
-            self.target(f, gate, cx)?
-        } else {
-            Target {
-                value: self.expr(f, gate, cx)?,
-                recv: None,
-                name: String::new(),
-            }
-        };
-        self.behind(f, gate, target, cx, |e, cx| e.callee(f, site, cx, usage))
+        let target = self.chain(f, gate, cx)?;
+        self.behind(f, gate, target, cx, |e, cx| {
+            let target = e.chain(f, site.callee, cx)?;
+            e.callee(f, site, target, cx, usage)
+        })
     }
 
     /// Run the part of a chain that needs the value of an optional link. The
@@ -207,6 +221,42 @@ impl<'a> Engine<'a, '_, '_> {
         known.map(|(_, _, target)| target.clone())
     }
 
+    /// Evaluate the value that an optional link checks. It can have such links
+    /// of its own.
+    pub(super) fn chain(
+        &mut self,
+        f: &Rc<Frame<'a>>,
+        link: &'a Expression<'a>,
+        cx: &Cx,
+    ) -> Result<Target<'a>> {
+        // Parentheses end a chain, but its receiver stays.
+        let gate = match link.get_inner_expression() {
+            Expression::ChainExpression(c) => c.expression.as_member_expression().and_then(before),
+            _ => optional(link),
+        };
+        let gate = gate.filter(|g| self.gated(f, g.span()).is_none());
+        let Some(gate) = gate else {
+            return self.target(f, link, cx);
+        };
+        let first = self.chain(f, gate, cx)?;
+        let mut found = None;
+        let value = self.behind(f, gate, first, cx, |e, cx| {
+            let target = e.target(f, link, cx)?;
+            let value = target.value.clone();
+            found = Some(target);
+            Ok(value)
+        })?;
+        Ok(match found {
+            Some(target) => Target { value, ..target },
+            None => Target {
+                value,
+                recv: None,
+                name: String::new(),
+                each: vec![],
+            },
+        })
+    }
+
     /// Evaluate what is called, without the call.
     fn target(
         &mut self,
@@ -219,21 +269,20 @@ impl<'a> Engine<'a, '_, '_> {
         }
         let inner = callee.get_inner_expression();
         let mut name = String::new();
+        let mut each = vec![];
         let (recv, value) = if let Expression::Super(_) = inner {
             (f.this.clone(), Arg::unknown())
-        } else if let Some((m, Expression::Super(_))) =
-            inner.as_member_expression().map(|m| (m, m.object()))
-        {
+        } else if let Some((m, Expression::Super(_))) = member(inner).map(|m| (m, m.object())) {
             name = member_name(m).unwrap_or_default();
             // Its type is known here, so no override can take the call.
             let this = f.this.clone().map(|mut this| {
-                if let Val::Object(Kind::Instance(_, open)) = &mut this.val {
+                if let Val::Object(Kind::Instance(_, open, _)) = &mut this.val {
                     *open = false;
                 }
                 this
             });
             (this, self.super_member(f, &name, m.span(), cx)?)
-        } else if let Some(m) = inner.as_member_expression() {
+        } else if let Some(m) = member(inner) {
             let object = self.expr(f, m.object(), cx)?;
             let mut key = member_name(m);
             let mut index = Arg::unknown();
@@ -246,7 +295,14 @@ impl<'a> Engine<'a, '_, '_> {
             let value = match (&key, &object.val) {
                 (Some(key), _) => {
                     name.clone_from(key);
-                    self.get(f, &object, key, m.span(), cx)?
+                    match object.either() {
+                        Some(parts) => {
+                            let found = self.callees(f, &parts, key, m.span(), cx)?;
+                            each = found.1;
+                            found.0
+                        }
+                        None => self.get(f, &object, key, m.span(), cx)?,
+                    }
                 }
                 _ if self.absent(f, &object, m.span(), cx) => Arg::unknown(),
                 (None, Val::Object(Kind::Literal(shape))) => self.choices(&object, shape),
@@ -256,13 +312,19 @@ impl<'a> Engine<'a, '_, '_> {
         } else {
             (None, self.expr(f, inner, cx)?)
         };
-        Ok(Target { value, recv, name })
+        Ok(Target {
+            value,
+            recv,
+            name,
+            each,
+        })
     }
 
     fn callee(
         &mut self,
         f: &Rc<Frame<'a>>,
         site: Site<'a>,
+        target: Target<'a>,
         cx: &Cx,
         usage: Use,
     ) -> Result<Arg<'a>> {
@@ -272,7 +334,8 @@ impl<'a> Engine<'a, '_, '_> {
             value,
             recv,
             mut name,
-        } = self.target(f, site.callee, cx)?;
+            each,
+        } = target;
         let mut args = vec![];
         if self.path.dead {
             return Ok(Arg::unknown());
@@ -344,6 +407,7 @@ impl<'a> Engine<'a, '_, '_> {
             link,
             new: site.new,
             usage,
+            each,
         };
         if matches!(inner, Expression::Super(_)) {
             return self.construct_parent(f, call, site.span, cx);
@@ -397,6 +461,7 @@ impl<'a> Engine<'a, '_, '_> {
             return Ok(call.opaque());
         }
         match &value.val {
+            Val::Func(c) if call.new => return self.construct_by(call, c, cx),
             Val::Func(c) => {
                 if let Some(out) = self.modeled(call, c, cx, named)? {
                     return Ok(out);
@@ -434,24 +499,20 @@ impl<'a> Engine<'a, '_, '_> {
             match call.name.as_str() {
                 "bind" => {
                     let mut next = Closure::new(c.def.clone(), c.scope.clone(), c.this.clone());
-                    if !c.fixed && !c.def.call.arrow() {
-                        next.this = call.arg(0).cloned();
-                    }
-                    next.fixed = true;
+                    next.this = c.with(call.arg(0).cloned());
+                    next.bind = Bind::Fixed;
                     next.bound = c.given(call.args.get(1..).unwrap_or_default());
                     return Ok(Arg::new(Val::Func(Rc::new(next))));
                 }
                 "call" | "apply" => {
-                    let args = if call.name == "call" {
-                        call.args.get(1..).unwrap_or_default().to_vec()
-                    } else {
-                        vec![Arg::new(Val::Rest)]
-                    };
+                    let mut args = vec![];
+                    match (call.name.as_str(), call.arg(1)) {
+                        ("call", _) => args.extend_from_slice(call.args.get(1..).unwrap_or(&[])),
+                        (_, Some(list)) => self.unpack(&list.clone(), cx, &mut args)?,
+                        _ => {}
+                    }
                     let args = c.given(&args);
-                    let this = match c.fixed || c.def.call.arrow() {
-                        true => c.this.clone(),
-                        false => call.arg(0).cloned(),
-                    };
+                    let this = c.with(call.arg(0).cloned());
                     let link = call.link.clone();
                     return self.enter_call(
                         &c.def.clone(),
@@ -471,7 +532,7 @@ impl<'a> Engine<'a, '_, '_> {
                 Val::Object(Kind::Interface(unit, ty)) => {
                     return self.declared(call, &unit, &ty, cx, named)
                 }
-                Val::Object(Kind::Instance(class, _)) => {
+                Val::Object(Kind::Instance(class, ..)) => {
                     return self.declared(call, &class.unit.clone(), &class.name.clone(), cx, named)
                 }
                 Val::Object(Kind::Array(_)) => {
@@ -535,7 +596,7 @@ impl<'a> Engine<'a, '_, '_> {
     }
 
     /// The spelling is a hint. It never beats a resolved import or object.
-    fn spelled(&self, call: &Call<'a>) -> Option<String> {
+    pub(super) fn spelled(&self, call: &Call<'a>) -> Option<String> {
         let own = self
             .effects(&call.unit)
             .and_then(|e| e.models.get(&call.text))
@@ -742,209 +803,5 @@ impl<'a> Engine<'a, '_, '_> {
             }
         }
         Ok(Some(out))
-    }
-
-    fn function(&mut self, call: &Call<'a>, c: &Rc<Closure<'a>>, cx: &Cx) -> Result<Arg<'a>> {
-        let recv = call.recv.as_ref();
-        if let (true, Some(Val::Object(Kind::Instance(class, true)))) =
-            (c.def.class.is_some(), recv.map(|r| &r.val))
-        {
-            // A subclass may be behind the object, and behind `this` as well.
-            let (mut others, more) =
-                self.implementers(&class.unit.clone(), &class.name.clone(), &c.def.name)?;
-            others.retain(|d| (&d.unit.path, d.at) != (&c.def.unit.path, c.def.at));
-            if !others.is_empty() {
-                let mut all = vec![c.clone()];
-                all.extend(
-                    others
-                        .into_iter()
-                        .map(|def| Rc::new(Closure::new(def, None, c.this.clone()))),
-                );
-                let choice = Choice {
-                    functions: all,
-                    ..Choice::default()
-                };
-                let (out, _) = self.alternatives(call, &choice, cx, more)?;
-                return Ok(out);
-            }
-        }
-        if c.def.call.body().is_none() {
-            return self.unresolved(call, "declaration without a body", cx);
-        }
-        self.enter_call(
-            &c.def.clone(),
-            c.scope.clone(),
-            c.receiver(call.recv.as_ref()),
-            &c.given(&call.args),
-            call.link.clone(),
-            cx,
-            call.usage,
-        )
-    }
-
-    fn report<'d>(
-        &mut self,
-        call: &Call<'a>,
-        all: impl Iterator<Item = &'d Rc<Def<'a>>>,
-        more: bool,
-    ) where
-        'a: 'd,
-    {
-        if self.silent > 0 || self.candidates.len() >= 32 {
-            return;
-        }
-        let rows: Vec<_> = all
-            .map(|d| {
-                let (line, column) = d.unit.pos(d.at);
-                let owner = d.class.as_ref().map(|c| c.name.clone()).unwrap_or_default();
-                json!({"path":d.unit.path,"line":line,"column":column,"name":d.name,"owner":owner})
-            })
-            .collect();
-        let mut distinct: Vec<Value> = vec![];
-        for row in rows {
-            if !distinct.contains(&row) {
-                distinct.push(row);
-            }
-        }
-        let rows = distinct;
-        let row =
-            json!({"site":call.link.json(),"via":call.link.via,"candidates":rows,"more":more});
-        if !self.candidates.contains(&row) {
-            self.candidates.push(row);
-        }
-    }
-
-    /// Every candidate stays visible. None of them is certain. The flag tells
-    /// that there are no others and all of them throw.
-    pub(super) fn alternatives(
-        &mut self,
-        call: &Call<'a>,
-        choice: &Choice<'a>,
-        cx: &Cx,
-        more: bool,
-    ) -> Result<(Arg<'a>, bool)> {
-        let all = &choice.functions;
-        let bodies = |c: &&Rc<Closure<'a>>| c.def.call.body().is_some();
-        let omitted = all
-            .iter()
-            .filter(bodies)
-            .count()
-            .saturating_sub(ALTERNATIVES);
-        let more = more || omitted > 0;
-        if !all.is_empty() {
-            self.report(call, all.iter().map(|c| &c.def), more);
-        }
-        let single = all.len() == 1 && choice.globals.is_empty() && !more;
-        let mut out: Option<Arg> = None;
-        let complete = !(more || choice.open) && choice.globals.is_empty();
-        let mut throws = complete && all.iter().all(|c| bodies(&c));
-        let activation = self.activation();
-        for (i, c) in all.iter().filter(bodies).enumerate().take(ALTERNATIVES) {
-            let label = match &c.def.class {
-                Some(class) if !class.name.is_empty() => format!("{}.{}", class.name, c.def.name),
-                _ => c.def.name.clone(),
-            };
-            let label = if label.is_empty() {
-                format!("the function at line {}", c.def.unit.line(c.def.at))
-            } else {
-                label
-            };
-            let guard = if single {
-                format!("{} selects {label}", call.text)
-            } else {
-                format!("{} is {label}", call.text)
-            };
-            let guard = Guard {
-                text: guard,
-                at: Some((activation, 0)),
-                branch: i,
-                of: 0,
-            };
-            let before = self.path.clone();
-            let mut value = Arg::unknown();
-            let end = self.arm(&before, &BTreeSet::new(), |e| {
-                value = e.enter_call(
-                    &c.def,
-                    c.scope.clone(),
-                    c.receiver(call.recv.as_ref()),
-                    &c.given(&call.args),
-                    call.link.clone(),
-                    &cx.under(guard),
-                    call.usage,
-                )?;
-                Ok(())
-            })?;
-            throws &= end.fails();
-            out = Some(match out {
-                Some(old) => old.join(value),
-                None => value,
-            });
-        }
-        for (i, path) in choice.globals.iter().enumerate() {
-            let inner = cx.under(Guard {
-                text: format!("{} is {path}", call.text),
-                at: Some((activation, 0)),
-                branch: ALTERNATIVES + i,
-                of: 0,
-            });
-            if let Some(value) = self.global(call, path, &inner)? {
-                out = Some(match out {
-                    Some(old) => old.join(value),
-                    None => value,
-                });
-            }
-        }
-        if choice.open || omitted > 0 {
-            self.limited |= omitted > 0;
-            let inner = cx.guarded(format!("{} is another function", call.text));
-            let reason = match omitted {
-                0 => "not every candidate is known".to_owned(),
-                n => format!("{n} more known candidates were not followed"),
-            };
-            let value = self.unresolved(call, &reason, &inner)?;
-            out = Some(match out {
-                Some(old) => old.join(value),
-                None => value,
-            });
-        }
-        Ok((out.unwrap_or_else(|| call.opaque()), throws))
-    }
-
-    /// The receiver has a declared type without an implementation of its own.
-    fn declared(
-        &mut self,
-        call: &Call<'a>,
-        unit: &Rc<Unit<'a>>,
-        ty: &str,
-        cx: &Cx,
-        named: bool,
-    ) -> Result<Arg<'a>> {
-        let (found, more) = self.implementers(unit, ty, &call.name)?;
-        if found.is_empty() {
-            if named {
-                if let Some(kind) = self.spelled(call) {
-                    return self.effectful(call, &kind, "call spelling model", cx);
-                }
-            }
-            return self.unresolved(call, "no implementation found for the declared type", cx);
-        }
-        let all: Vec<_> = found
-            .into_iter()
-            .map(|def| Rc::new(Closure::new(def, None, call.recv.clone())))
-            .collect();
-        self.effect(
-            call,
-            cx,
-            "dispatch",
-            "unknown",
-            "declared type, runtime implementation not proven",
-        );
-        self.escape(call, cx)?;
-        let choice = Choice {
-            functions: all,
-            ..Choice::default()
-        };
-        let (out, _) = self.alternatives(call, &choice, cx, more)?;
-        Ok(out)
     }
 }

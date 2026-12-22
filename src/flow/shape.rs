@@ -11,8 +11,13 @@ pub(crate) struct Shape<'a> {
     order: RefCell<Vec<Rc<str>>>,
     /// Other properties may exist.
     open: Cell<bool>,
-    /// Some way through the code removed an accessor.
-    loose: Cell<bool>,
+    /// Accessors that some way through the code removed or replaced.
+    loose: RefCell<HashSet<Rc<str>>>,
+    /// Properties that some way through the code, or code that runs later, has
+    /// written.
+    doubted: RefCell<HashSet<Rc<str>>>,
+    /// More objects may be behind it than the walk follows.
+    cut: bool,
     /// A write may throw because the object was frozen or sealed.
     frozen: Cell<bool>,
     /// Stands for an object that was not found. Nothing is ever known of it.
@@ -59,6 +64,7 @@ impl<'a> Shape<'a> {
     }
     pub fn one_of(all: [&Rc<Shape<'a>>; 2]) -> Self {
         let mut either: Vec<Rc<Shape<'a>>> = vec![];
+        let mut cut = all.iter().any(|shape| shape.cut);
         for shape in all {
             let parts = match shape.either.is_empty() {
                 true => std::slice::from_ref(shape),
@@ -78,9 +84,11 @@ impl<'a> Shape<'a> {
             either.iter().for_each(|p| p.blur());
             either.truncate(1);
             either.push(Rc::new(Self::unknown()));
+            cut = true;
         }
         Self {
             either,
+            cut,
             ..Self::default()
         }
     }
@@ -88,9 +96,16 @@ impl<'a> Shape<'a> {
     pub fn is_open(&self) -> bool {
         self.open.get() || self.either.iter().any(|p| p.is_open())
     }
-    /// An accessor may be gone.
-    pub fn is_loose(&self) -> bool {
-        self.loose.get() || self.either.iter().any(|p| p.is_loose())
+    /// The accessor may be gone.
+    pub fn is_loose(&self, name: &str) -> bool {
+        self.loose.borrow().contains(name) || self.either.iter().any(|p| p.is_loose(name))
+    }
+    /// The property may be missing although its value is known.
+    pub fn is_doubted(&self, name: &str) -> bool {
+        self.doubted.borrow().contains(name) || !self.either.is_empty()
+    }
+    pub fn is_cut(&self) -> bool {
+        self.cut
     }
     pub fn freeze(&self) {
         self.frozen.set(true);
@@ -181,7 +196,7 @@ impl<'a> Shape<'a> {
     pub fn has_getter(&self, name: &str) -> bool {
         !self.getters(name).is_empty()
     }
-    fn has_accessor(&self, name: &str) -> bool {
+    pub fn has_accessor(&self, name: &str) -> bool {
         self.getters.borrow().contains_key(name) || self.setters.borrow().contains_key(name)
     }
     pub fn any_getter(&self) -> Vec<Rc<Closure<'a>>> {
@@ -217,9 +232,13 @@ impl<'a> Shape<'a> {
         if self.blind || !self.either.is_empty() || self.has_accessor(&name) {
             return;
         }
+        if !certain {
+            self.doubted.borrow_mut().insert(name.clone());
+        }
+        let settled = certain && !self.doubted.borrow().contains(&name);
         let next = match self.prop(&name) {
+            old if settled && (old.is_none() || !self.is_open()) => value,
             Some(old) => old.join(value),
-            None if certain => value,
             None if self.is_open() => Arg::unknown().join(value),
             None => Arg::new(Val::Undefined).join(value),
         };
@@ -227,17 +246,26 @@ impl<'a> Shape<'a> {
     }
     pub fn remove(&self, name: &str, certain: bool) {
         self.either.iter().for_each(|p| p.remove(name, false));
+        self.doubted.borrow_mut().insert(name.into());
         if self.has_accessor(name) {
             match certain {
                 true => self.put(name.into(), Arg::new(Val::Undefined)),
-                false => self.loose.set(true),
+                false => self.loosen(name),
             }
         } else if let (Some(old), true) = (self.prop(name), self.either.is_empty()) {
             self.put(name.into(), old.join(Arg::new(Val::Undefined)));
         }
     }
+    /// Something may have taken the place of an accessor.
+    pub fn loosen(&self, name: &str) {
+        self.loose.borrow_mut().insert(name.into());
+    }
     pub fn accessor(&self, name: Rc<str>, set: bool, code: Rc<Closure<'a>>) {
         self.listed(&name);
+        let other = if set { &self.getters } else { &self.setters };
+        if !other.borrow().contains_key(&name) {
+            self.loose.borrow_mut().remove(&name);
+        }
         self.props.borrow_mut().remove(&name);
         let table = if set { &self.setters } else { &self.getters };
         table.borrow_mut().insert(name, code);
@@ -267,5 +295,8 @@ impl<'a> Shape<'a> {
             *value = std::mem::replace(value, Arg::unknown()).join(Arg::unknown());
         }
         self.props.replace(props);
+        let mut loose = self.loose.borrow_mut();
+        loose.extend(self.getters.borrow().keys().cloned());
+        loose.extend(self.setters.borrow().keys().cloned());
     }
 }

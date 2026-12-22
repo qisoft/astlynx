@@ -328,6 +328,17 @@ impl<'a> Engine<'a, '_, '_> {
                 }
             };
             self.bind(f, &p.pattern, Some(value), cx)?;
+            // Such a parameter of a constructor is a field as well.
+            if let (true, Some(id), Some(this)) = (
+                p.accessibility.is_some() || p.readonly,
+                p.pattern.get_binding_identifier(),
+                f.this.clone(),
+            ) {
+                let held = id.symbol_id.get().and_then(|id| f.find(id));
+                if let Some((_, held)) = held {
+                    self.write_field(&this, Some(&id.name), &held, cx);
+                }
+            }
         }
         if let Some(rest) = &params.rest {
             let id = if args.is_some() { "" } else { "arguments" };

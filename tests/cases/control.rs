@@ -240,7 +240,7 @@ const CASES: &[Case] = &[
     case(
         "a copy runs getters and setters",
         "event",
-        MAYBE,
+        ONE,
         "export function run(){ Object.assign({set value(v){ bus.emit(v) }}, {value: 1}) }",
     ),
     case(

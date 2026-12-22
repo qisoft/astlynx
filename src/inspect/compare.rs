@@ -165,6 +165,24 @@ impl graph::Graph<'_> {
                 })
                 .collect()
         };
+        // Who can change an input counts, not the line it does so on.
+        let others = |row: &Value, key: &str| {
+            let all = row[key].as_array().into_iter().flatten();
+            let all: BTreeSet<_> = all
+                .map(|r| plain(r, &["path", "owner", "access"]))
+                .collect();
+            match all.is_empty() {
+                true => String::new(),
+                false => format!(" {key}: {}", all.into_iter().collect::<Vec<_>>().join(", ")),
+            }
+        };
+        let rows = card["inputs"]["items"].as_array().into_iter().flatten();
+        let inputs: Vec<_> = rows
+            .map(|r| {
+                let text = plain(r, &["name", "scope", "stable", "reason"]);
+                short(text + &others(r, "writers") + &others(r, "escapes"))
+            })
+            .collect();
         let kinds: Vec<_> = card["effect_kinds"]
             .as_array()
             .into_iter()
@@ -227,7 +245,7 @@ impl graph::Graph<'_> {
             "effects":kinds,
             "sequence":list("sequence",&["kind","owner","expr","certain","repeats","condition","timing","caught",
                 "scope","resource","method","url","identity","varies_with","may_vary_with","transaction","via","arguments"]),
-            "inputs":list("inputs",&["name","scope","stable","reason"]),
+            "inputs":inputs,
             "properties":properties,
             "state":races,
             "uses":list("uses",&["owner","access","via"]),

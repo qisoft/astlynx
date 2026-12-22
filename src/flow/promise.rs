@@ -8,6 +8,7 @@ impl<'a> Engine<'a, '_, '_> {
     /// `then`, `catch` and `finally`.
     pub(super) fn promise(&mut self, call: &Call<'a>, cx: &Cx) -> Result<Arg<'a>> {
         let recv = call.recv.clone().unwrap_or_else(Arg::unknown);
+        let id = recv.id.clone();
         let fate = match &recv.val {
             Val::Object(Kind::Promise(_, fate)) => *fate,
             _ => Fate::Open,
@@ -25,6 +26,12 @@ impl<'a> Engine<'a, '_, '_> {
             Fate::Rejects => [false, true],
             Fate::Never => return Ok(promise_of(value, fate)),
         };
+        let handler = usize::from(call.name == "then");
+        if matches!(call.name.as_str(), "then" | "catch")
+            && call.arg(handler).is_some_and(Arg::callable)
+        {
+            self.handled(&id, true);
+        }
         // One promise either fulfills or rejects.
         let activation = self.activation();
         for (i, a) in call.args.iter().enumerate().take(2) {
@@ -54,6 +61,10 @@ impl<'a> Engine<'a, '_, '_> {
                     of: 2,
                 })
             };
+            if misses && alone {
+                // It fails before the callback runs.
+                self.risk();
+            }
             if !awaited {
                 // The code around has moved on when the callback fails.
                 inner.caught = false;
@@ -63,9 +74,10 @@ impl<'a> Engine<'a, '_, '_> {
             }
             let first = self.steps.len();
             let risks = self.risks.len();
-            let input = match handles {
-                [true, false] => value.clone(),
-                _ => Arg::unknown(),
+            let input = match (call.name.as_str(), handles) {
+                ("finally", _) => None,
+                (_, [true, false]) => Some(value.clone()),
+                _ => Some(Arg::unknown()),
             };
             let result = if self.overlaps || !awaited && call.usage != Use::Returned {
                 // Other code runs before the callback does.
@@ -81,12 +93,12 @@ impl<'a> Engine<'a, '_, '_> {
                 self.risks.truncate(risks);
             }
             // Anything else than a function is ignored.
-            let Some((given, fails)) = result else {
+            let Some((given, ended)) = result else {
                 continue;
             };
-            let next = match fails {
-                true => Fate::Rejects,
-                false => given.fate().doubted(),
+            let next = match ended {
+                Some(end) => end,
+                None => given.fate().doubted(),
             };
             for n in (0..2).filter(|n| handles[*n]) {
                 if call.name != "finally" {
@@ -101,20 +113,36 @@ impl<'a> Engine<'a, '_, '_> {
         let fate = ends.iter().map(|e| e.1).reduce(Fate::join);
         let values = ends.into_iter().filter(|e| e.1 != Fate::Rejects);
         let value = values.map(|e| e.0).reduce(Arg::join);
-        Ok(promise_of(
+        let mut next = promise_of(
             value.unwrap_or_else(Arg::unknown),
             fate.unwrap_or(Fate::Open),
-        ))
+        );
+        // A failure that nobody has handled goes on with it.
+        next.id = id;
+        Ok(next)
     }
 
-    /// Run a callback of a promise. The flag tells that it always throws.
+    /// Somebody waits for the promise and sees its failure. The flag tells that
+    /// it ends there.
+    pub(super) fn handled(&mut self, id: &str, caught: bool) {
+        if id.is_empty() {
+            return;
+        }
+        for step in self.steps.iter_mut().filter(|s| s.promise == id) {
+            step.caught |= caught;
+            step.promise.clear();
+        }
+    }
+
+    /// Run a callback of a promise. Returns its value and how it ends if it
+    /// never returns.
     fn handler(
         &mut self,
         call: &Call<'a>,
         a: &Arg<'a>,
-        input: Arg<'a>,
+        input: Option<Arg<'a>>,
         cx: &Cx,
-    ) -> Result<Option<(Arg<'a>, bool)>> {
+    ) -> Result<Option<(Arg<'a>, Option<Fate>)>> {
         let mut given = None;
         let before = self.path.clone();
         // The promise that the callback returns settles the next one.
@@ -123,10 +151,15 @@ impl<'a> Engine<'a, '_, '_> {
             Use::Returned => Use::Returned,
             _ => Use::Value,
         };
+        let (first, risk) = (self.steps.len(), self.risks.len());
         let end = self.arm(&before, &BTreeSet::new(), |e| {
             given = match &a.val {
                 Val::Func(c) => {
-                    Some(e.callback_on(call, c, c.receiver(None), &[input], cx, usage)?)
+                    // It gets one value or none. All others are undefined.
+                    let mut args: Vec<_> = input.into_iter().collect();
+                    let count = c.def.call.params().items.len().max(args.len());
+                    args.resize_with(count, || Arg::new(Val::Undefined));
+                    Some(e.callback_on(call, c, c.receiver(None), &args, cx, usage)?)
                 }
                 _ if a.callable() => {
                     e.unknown_callback(call, a, cx)?;
@@ -136,7 +169,11 @@ impl<'a> Engine<'a, '_, '_> {
             };
             Ok(())
         })?;
-        Ok(given.map(|given| (given, end.fails())))
+        let ended = end.fails().then(|| match self.stuck(&end, first, risk) {
+            true => Fate::Never,
+            false => Fate::Rejects,
+        });
+        Ok(given.map(|given| (given, ended)))
     }
 
     /// `new Promise(executor)`.
@@ -172,7 +209,8 @@ impl<'a> Engine<'a, '_, '_> {
             self.risks.truncate(mark);
         }
         // A throw in the executor rejects the promise.
-        let failed = std::mem::replace(&mut self.path, before).fails();
+        let end = std::mem::replace(&mut self.path, before);
+        let failed = end.fails() && !self.stuck(&end, first, mark);
         let fate = match state.prop(FATE).map(|fate| fate.val) {
             Some(Val::Bool(true)) => Fate::Fulfills,
             Some(Val::Bool(false)) => Fate::Rejects,
@@ -203,11 +241,20 @@ impl<'a> Engine<'a, '_, '_> {
         state.write(FATE.into(), fate, self.certain(state, cx));
     }
 
-    /// How `Promise.all` and its relatives settle for a list.
-    pub(super) fn settled_list(&self, call: &Call<'a>, path: &str) -> Fate {
+    /// How `Promise.all` and its relatives settle for a list. The new promise
+    /// takes over what those of the list fail with.
+    pub(super) fn settled_list(&mut self, call: &Call<'a>, path: &str, id: &str) -> Fate {
         let Some(items) = call.arg(0).and_then(|list| self.every_item(list)) else {
             return Fate::Open;
         };
+        for item in items.iter().filter(|item| !item.id.is_empty()) {
+            if path == "Promise.allSettled" {
+                self.handled(&item.id, true);
+                continue;
+            }
+            let own = self.steps.iter_mut().filter(|s| s.promise == item.id);
+            own.for_each(|s| id.clone_into(&mut s.promise));
+        }
         let rejects = |all: bool| match all {
             true => items.iter().all(Arg::rejects),
             false => items.iter().any(Arg::rejects),

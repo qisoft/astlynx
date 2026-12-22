@@ -97,7 +97,7 @@ impl<'a> Engine<'a, '_, '_> {
                     let value = self.expr(f, e, cx)?;
                     text = text.and_then(|text| match &value.val {
                         Val::Str(s) => Some(text + &**s),
-                        Val::Num(n) => Some(format!("{text}{n}")),
+                        Val::Num(n) => Some(text + &number(*n)),
                         _ => None,
                     });
                     text = text.filter(|t| t.len() <= MAX_TEXT);
@@ -161,7 +161,10 @@ impl<'a> Engine<'a, '_, '_> {
                                         kind == PropertyKind::Set,
                                         c.clone(),
                                     ),
-                                    (None, _) => shape.blur(),
+                                    (None, _) => {
+                                        self.limited = true;
+                                        shape.blur()
+                                    }
                                 }
                                 continue;
                             }
@@ -441,6 +444,9 @@ impl<'a> Engine<'a, '_, '_> {
             Expression::TSInstantiationExpression(p) => self.used(f, &p.expression, cx, usage)?,
             Expression::AwaitExpression(a) => {
                 let value = self.used(f, &a.argument, cx, Use::Awaited)?;
+                if matches!(value.val, Val::Object(Kind::Promise(..))) {
+                    self.handled(&value.id, cx.caught);
+                }
                 let link = self.link(&f.unit, a.span);
                 self.emit(cx, "await", "proven", "suspends", link);
                 self.suspend();
@@ -600,11 +606,23 @@ impl<'a> Engine<'a, '_, '_> {
         if self.absent(f, &value, list.span(), cx) {
             return Ok(());
         }
+        self.unpack(&value, cx, out)
+    }
+
+    /// The items of a list as arguments.
+    pub(super) fn unpack(&mut self, list: &Arg<'a>, cx: &Cx, out: &mut Vec<Arg<'a>>) -> Result<()> {
+        if list.nullish() == Some(true) {
+            return Ok(());
+        }
+        if let Some(items) = self.every_item(list) {
+            out.extend(items);
+            return Ok(());
+        }
         // Their positions are unknown, so no parameter can hold them.
-        for (_, item) in value.items().map(|i| i.entries()).unwrap_or_default() {
+        for (_, item) in list.items().map(|i| i.entries()).unwrap_or_default() {
             self.release(&item, "callback", cx, 0)?;
         }
-        let mut rest = value.part("[]");
+        let mut rest = list.part("[]");
         (rest.val, rest.exact) = (Val::Rest, false);
         out.push(rest);
         Ok(())
@@ -639,7 +657,12 @@ impl<'a> Engine<'a, '_, '_> {
                 continue;
             }
             let mut next = self.get(f, value, &name, span, cx)?;
-            if !value.exact {
+            let sure = value.exact && !source.is_doubted(&name);
+            if !sure && shape.has_accessor(&name) {
+                shape.loosen(&name);
+                continue;
+            }
+            if !sure {
                 // The object may be absent, as in ...(x && {a: 1}).
                 let old = shape.prop(&name);
                 next = old.unwrap_or_else(|| Arg::new(Val::Undefined)).join(next);
@@ -773,6 +796,24 @@ impl<'a> Engine<'a, '_, '_> {
         };
         let closure = Closure::new(Rc::new(def), Some(f.clone()), this);
         Arg::new(Val::Func(Rc::new(closure)))
+    }
+}
+
+/// A number as JavaScript prints it.
+fn number(n: f64) -> String {
+    if n == 0.0 {
+        return "0".into();
+    }
+    if n.is_infinite() {
+        return if n > 0.0 { "Infinity" } else { "-Infinity" }.into();
+    }
+    if n.is_nan() || (1e-6..1e21).contains(&n.abs()) {
+        return n.to_string();
+    }
+    let text = format!("{n:e}");
+    match text.contains("e-") {
+        true => text,
+        false => text.replace('e', "e+"),
     }
 }
 

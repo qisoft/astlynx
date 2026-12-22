@@ -314,19 +314,38 @@ impl graph::Graph<'_> {
         let pool = flow::Pool::new();
         let mut lookup = flow::card::Lookup::new(self, &pool);
         // The filters apply before the window, so no match is lost behind it.
-        let mut matching = |kind: &str| -> Result<(Vec<Value>, bool)> {
+        let mut matching = |kind: &str,
+                            scope: Option<(&str, &str)>,
+                            known: Option<&[Value]>|
+         -> Result<(Vec<Value>, bool)> {
             let mut rows = vec![];
             self.visit_rows(kind, name, scope, None, None, |row| {
                 let here = |key: &str| q.get(key).is_none_or(|n| row[key] == *n);
                 if !here("line") || !here("column") {
                     return Ok(true);
                 }
+                if let Some(known) = known {
+                    if row["detail"] != "property_identifier" || !self.parsed(&row) {
+                        return Ok(true);
+                    }
+                    let Some((line, column)) = lookup.literal(&row)? else {
+                        return Ok(true);
+                    };
+                    // A named function expression is a declaration already.
+                    let listed = |d: &Value| d["line"] == line && d["column"] == column;
+                    if known.iter().any(listed) {
+                        return Ok(true);
+                    }
+                }
                 if let Some(owner) = owner {
                     if self.holder(&mut lookup, &row)? != owner {
                         return Ok(true);
                     }
                 }
-                if kind == "references" && !(self.parsed(&row) && lookup.assigned(&row)?) {
+                if known.is_none()
+                    && kind == "references"
+                    && !(self.parsed(&row) && lookup.assigned(&row)?)
+                {
                     return Ok(true);
                 }
                 rows.push(row);
@@ -336,16 +355,23 @@ impl graph::Graph<'_> {
             rows.truncate(WINDOW);
             Ok((rows, more))
         };
-        let (mut rows, mut more) = matching("definitions")?;
+        let (mut rows, mut more) = matching("definitions", scope, None)?;
         let mut field = rows.is_empty();
+        // The same file can assign another function of this name to a property.
+        let paths: BTreeSet<_> = rows.iter().map(|r| strv(r, "path").to_owned()).collect();
+        for path in paths.iter().take(8) {
+            let (extra, cut) = matching("references", Some((path, "")), Some(&rows))?;
+            rows.extend(extra);
+            more |= cut;
+        }
         if field {
             // Functions assigned to a property are not declarations in the
             // index. Their names are references.
-            (rows, more) = matching("references")?;
+            (rows, more) = matching("references", scope, None)?;
             field = rows.is_empty();
         }
         if field || fields {
-            let (extra, cut) = matching("field")?;
+            let (extra, cut) = matching("field", scope, None)?;
             rows.extend(extra);
             more |= cut;
         }

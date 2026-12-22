@@ -256,10 +256,14 @@ def execute(root, code, tools, trusted=False):
             )
         except subprocess.TimeoutExpired:
             return {"crash": "timeout"}
-    found = [line.partition(nonce)[2] for line in ran.stdout.splitlines() if line.startswith(f"RESULT {nonce} ")]
+    # An error text can hold other line separators than this one.
+    found = [line.partition(nonce)[2] for line in ran.stdout.split("\n") if line.startswith(f"RESULT {nonce} ")]
     if len(found) != 1:
         return {"crash": ran.stderr[-600:] or "the program ended before its checks"}
-    result = json.loads(found[0])
+    try:
+        result = json.loads(found[0])
+    except json.JSONDecodeError as error:
+        return {"crash": f"unreadable result: {error}"}
     if "checks" in result and [c["name"] for c in result["checks"]] != names:
         return {"crash": "not every check ran exactly once"}
     return result

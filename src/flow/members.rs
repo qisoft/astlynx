@@ -133,7 +133,7 @@ impl<'a> Engine<'a, '_, '_> {
         }
         let value = self.declared_member(object, name);
         let replaced = self.replaced.get(&(bare(&object.id), name.to_owned()));
-        match replaced.filter(|_| of_class(object)) {
+        match replaced.filter(|_| of_class(object) && object.state().is_none()) {
             Some(other) => value.join(other.clone()),
             None => value,
         }
@@ -143,7 +143,7 @@ impl<'a> Engine<'a, '_, '_> {
     /// declared one.
     pub(super) fn replace_member(&mut self, object: &Arg<'a>, name: &str, value: &Arg<'a>) {
         let method = match &object.val {
-            Val::Object(Kind::Instance(class, _)) => self.class_member(class, name, false),
+            Val::Object(Kind::Instance(class, _, None)) => self.class_member(class, name, false),
             Val::Class(class) => self.static_member(class, name, false),
             _ => return,
         };
@@ -157,6 +157,50 @@ impl<'a> Engine<'a, '_, '_> {
             };
             self.replaced.insert(key, value);
             self.epoch += 1;
+        }
+    }
+
+    /// Write a field of an instance that this walk has created.
+    pub(super) fn write_field(
+        &mut self,
+        object: &Arg<'a>,
+        name: Option<&str>,
+        value: &Arg<'a>,
+        cx: &Cx,
+    ) {
+        let (Val::Object(Kind::Instance(..)), Some(state)) = (&object.val, object.state()) else {
+            return;
+        };
+        let state = state.clone();
+        self.epoch += 1;
+        let Some(name) = name else {
+            state.blur();
+            return state.mix(value.sources());
+        };
+        let certain = object.exact && self.certain(&state, cx);
+        if !certain && state.prop(name).is_none() {
+            let old = self.member(object, name);
+            state.put(name.into(), old);
+        }
+        state.write(name.into(), value.clone(), certain);
+    }
+
+    /// Other code can reach the object. It may change everything in it.
+    pub(super) fn publish(&mut self, value: &Arg<'a>) {
+        let mut seen = HashSet::new();
+        let mut next: Vec<_> = value.state().cloned().into_iter().collect();
+        while let Some(shape) = next.pop() {
+            if !seen.insert(Rc::as_ptr(&shape)) {
+                continue;
+            }
+            self.work += 1 + shape.len();
+            if !shape.is_open() {
+                shape.publish();
+                self.epoch += 1;
+            }
+            next.extend(shape.parts().iter().cloned());
+            let parts = shape.entries().into_iter();
+            next.extend(parts.filter_map(|(_, part)| part.state().cloned()));
         }
     }
 
@@ -206,13 +250,8 @@ impl<'a> Engine<'a, '_, '_> {
                             (value.id, value.home) = (part.id.clone(), part.home);
                         }
                     }
-                    if let (Val::Func(c), None) = (&value.val, name.strip_prefix('#')) {
-                        if !c.fixed && !c.def.call.arrow() {
-                            let this = Some(object.clone());
-                            let mut next = Closure::new(c.def.clone(), c.scope.clone(), this);
-                            next.bound.clone_from(&c.bound);
-                            value.val = Val::Func(Rc::new(next));
-                        }
+                    if !name.starts_with('#') {
+                        value = attached(value, object);
                     }
                     if self.stale(shape, name) {
                         // Another round or other code may have replaced it.
@@ -228,7 +267,7 @@ impl<'a> Engine<'a, '_, '_> {
                 }
                 part
             }
-            Val::Object(Kind::Instance(class, _)) => {
+            Val::Object(Kind::Instance(class, ..)) => {
                 let class = class.clone();
                 self.instance_member(object, &class, name, part)
             }
@@ -317,12 +356,14 @@ impl<'a> Engine<'a, '_, '_> {
             })
         };
         let owner = def.class.as_deref().unwrap_or(class);
-        let fixed = self.units.assigned(&def.name)
+        let bound = self.units.assigned(&def.name)
             || [class, owner]
                 .into_iter()
                 .any(|c| decorated(c) || helped(c));
         let mut closure = Closure::new(def.clone(), None, Some(object.clone()));
-        closure.fixed = fixed;
+        if bound {
+            closure.bind = Bind::Maybe;
+        }
         Arg::new(Val::Func(Rc::new(closure)))
     }
 
@@ -343,7 +384,23 @@ impl<'a> Engine<'a, '_, '_> {
         name: &str,
         part: Arg<'a>,
     ) -> Arg<'a> {
-        match self.class_member(class, name, false) {
+        let state = object.state().cloned();
+        let held = state.as_ref().and_then(|state| state.prop(name));
+        let own = object.home == Home::Local
+            && state.is_some_and(|state| !state.is_open() && !self.stale(&state, name));
+        let first = held.clone();
+        let known = |v: &Arg| matches!(v.val, Val::Object(_) | Val::Func(_) | Val::Any(_));
+        let member = self.class_member(class, name, false);
+        let method = matches!(member, Some(Member::Method(..)));
+        let held = match held {
+            Some(value) if own && (known(&value) || method) => return attached(value, object),
+            // Other code may have replaced it.
+            Some(value) if object.home == Home::Local && known(&value) => {
+                return attached(value, object).join(Arg::stored(part.id, part.home));
+            }
+            held => held.filter(known),
+        };
+        match member {
             Some(Member::Method(def, MethodDefinitionKind::Method)) => {
                 self.method_of(def, object, class)
             }
@@ -378,6 +435,9 @@ impl<'a> Engine<'a, '_, '_> {
                 });
                 let mut out = part;
                 let value = match (&kind, &p.value) {
+                    (Kind::Unknown | Kind::Interface(..), _) if held.is_some() => held,
+                    _ if held.as_ref().is_some_and(|v| v.shared().is_some()) => held,
+                    _ if p.readonly && first.is_some() => first,
                     (Kind::Unknown | Kind::Interface(..), Some(init)) => {
                         let value =
                             self.initializer(&owner.unit, init, false, Some(object.clone()));
@@ -436,12 +496,28 @@ impl<'a> Engine<'a, '_, '_> {
     }
 }
 
+/// A function that a call reaches through this object.
+fn attached<'a>(value: Arg<'a>, object: &Arg<'a>) -> Arg<'a> {
+    let Val::Func(c) = &value.val else {
+        return value;
+    };
+    if c.bind == Bind::Fixed || c.def.call.arrow() {
+        return value;
+    }
+    let mut next = Closure::new(c.def.clone(), c.scope.clone(), c.with(Some(object.clone())));
+    next.bound.clone_from(&c.bound);
+    Arg {
+        val: Val::Func(Rc::new(next)),
+        ..value
+    }
+}
+
 pub(super) fn of_class(object: &Arg) -> bool {
     matches!(object.val, Val::Class(_) | Val::Object(Kind::Instance(..)))
 }
 
 /// The identity of an object without the calls that returned it.
-fn bare(id: &str) -> String {
+pub(super) fn bare(id: &str) -> String {
     let mut parts = id.split('^');
     let mut out = parts.next().unwrap_or_default().to_owned();
     for part in parts {

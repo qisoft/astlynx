@@ -11,16 +11,37 @@ impl<'a> Engine<'a, '_, '_> {
         class: Rc<ClassRef<'a>>,
         cx: &Cx,
     ) -> Result<Arg<'a>> {
+        let fields = self.shape();
         let this = Arg::object(
-            Kind::Instance(class.clone(), false),
+            Kind::Instance(class.clone(), false, Some(fields)),
             format!("{}:{}::{}", call.link.at(), call.link.column, class.name),
             Home::Local,
         );
         // Its fields can keep any of them.
         let fresh = call.args.iter().flat_map(Arg::sources).collect();
         let this = Arg { fresh, ..this };
-        self.initialize(call, &class, &this, cx, 0)?;
-        Ok(this)
+        let other = self.initialize(call, &class, &this, cx, 0)?;
+        Ok(replaced_by(this, other))
+    }
+
+    /// `new` with a plain function. Its prototype is not followed.
+    pub(super) fn construct_by(
+        &mut self,
+        call: &Call<'a>,
+        c: &Rc<Closure<'a>>,
+        cx: &Cx,
+    ) -> Result<Arg<'a>> {
+        let shape = self.shape();
+        let id = format!("{}:{}::{}", call.link.at(), call.link.column, c.def.name);
+        let this = Arg::object(Kind::Literal(shape.clone()), id, Home::Local);
+        let args = c.given(&call.args);
+        let given = Some(this.clone());
+        let link = call.link.clone();
+        let usage = Use::Discarded;
+        let scope = c.scope.clone();
+        let value = self.enter_call(&c.def, scope, given, &args, link, cx, usage)?;
+        shape.publish();
+        Ok(replaced_by(this.clone(), constructed(value, &this)))
     }
 
     fn initialize(
@@ -30,16 +51,16 @@ impl<'a> Engine<'a, '_, '_> {
         this: &Arg<'a>,
         cx: &Cx,
         depth: usize,
-    ) -> Result<()> {
+    ) -> Result<Option<Arg<'a>>> {
         let id = (class.unit.path.clone(), class.class.span.start);
         if self.building.contains(&id) {
             let link = call.link.clone();
             self.emit(cx, "cycle", "inferred", "recursive construction", link);
-            return Ok(());
+            return Ok(None);
         }
         if depth > 6 || self.building.len() > MAX_DEPTH {
             self.limited = true;
-            return Ok(());
+            return Ok(None);
         }
         self.building.push(id);
         let result = self.build(call, class, this, cx, depth);
@@ -54,11 +75,14 @@ impl<'a> Engine<'a, '_, '_> {
         this: &Arg<'a>,
         cx: &Cx,
         depth: usize,
-    ) -> Result<()> {
+    ) -> Result<Option<Arg<'a>>> {
         let ctor = constructor(class);
+        let mut other = None;
         if ctor.is_none() {
             match self.superclass(class).map(|b| b.val) {
-                Some(Val::Class(base)) => self.initialize(call, &base, this, cx, depth + 1)?,
+                Some(Val::Class(base)) => {
+                    other = self.initialize(call, &base, this, cx, depth + 1)?;
+                }
                 Some(Val::Object(Kind::External(module, _))) if module != "events" => {
                     self.effect(call, cx, "dispatch", "unknown", "external base constructor");
                 }
@@ -70,7 +94,7 @@ impl<'a> Engine<'a, '_, '_> {
             self.fields(class, this, &call.link, cx)?;
         }
         if let Some(def) = ctor {
-            self.enter_call(
+            let value = self.enter_call(
                 &def,
                 None,
                 Some(this.clone()),
@@ -79,8 +103,11 @@ impl<'a> Engine<'a, '_, '_> {
                 cx,
                 Use::Discarded,
             )?;
+            if !self.path.dead {
+                other = constructed(value, this);
+            }
         }
-        Ok(())
+        Ok(other)
     }
 
     /// Initializers of the instance fields that a class declares itself.
@@ -102,7 +129,10 @@ impl<'a> Engine<'a, '_, '_> {
                 self.owner.push(class.name.clone());
                 let result = self.expr(&frame, value, cx);
                 self.owner.pop();
-                result?;
+                let held = result?;
+                if resolve::callable(value).is_none() {
+                    self.write_field(this, Some(&class.unit.key(&p.key)), &held, cx);
+                }
                 for step in &mut self.steps[first..] {
                     step.chain.insert(0, link.clone());
                 }
@@ -124,7 +154,12 @@ impl<'a> Engine<'a, '_, '_> {
             return Ok(this);
         };
         match self.superclass(&owner).map(|b| b.val) {
-            Some(Val::Class(base)) => self.initialize(&call, &base, &this, cx, 1)?,
+            Some(Val::Class(base)) => {
+                if self.initialize(&call, &base, &this, cx, 1)?.is_some() {
+                    let reason = "the base constructor returns another object";
+                    self.effect(&call, cx, "dispatch", "unknown", reason);
+                }
+            }
             Some(Val::Object(Kind::External(..))) => {
                 self.effect(
                     &call,
@@ -240,6 +275,10 @@ impl<'a> Engine<'a, '_, '_> {
                 self.handed = handed;
                 let risks = std::mem::replace(&mut self.risks, risks);
                 result?;
+                let diverges = path.fails().then(|| match self.stuck(&path, 0, 0) {
+                    true => Fate::Never,
+                    false => Fate::Rejects,
+                });
                 let mut returns = frame.returns.take();
                 let bare = def.call.arrow() && expression_body(&def.call);
                 if !(path.dead || bare) {
@@ -253,7 +292,7 @@ impl<'a> Engine<'a, '_, '_> {
                     steps,
                     inputs,
                     value,
-                    diverges: path.fails(),
+                    diverges,
                     ids: first..self.activations + 1,
                     keep: (frame, args.to_vec()),
                     visited: self.visited[before..].to_vec(),
@@ -272,10 +311,26 @@ impl<'a> Engine<'a, '_, '_> {
         let later = def.call.generator();
         let mut suspended = false;
         // Only an await in the surrounding code sees a rejection.
-        let settled = !is_async || matches!(usage, Use::Awaited | Use::Joined);
+        let awaited = matches!(usage, Use::Awaited | Use::Joined);
         // Nobody here sees a rejection, so a failure only ends the call.
         let swallowed = is_async && matches!(usage, Use::Discarded | Use::Value | Use::Settled);
         let mut failing = false;
+        // Each call creates its own objects.
+        let mut value = outcome.value.clone();
+        let promised = value.id.clone();
+        let given = |id: &str| {
+            args.iter()
+                .any(|a| !a.id.is_empty() && id.starts_with(&a.id))
+        };
+        if value.home == Home::Local && !value.id.is_empty() && !given(&value.id) {
+            value.id = format!("{}^{}:{}", value.id, link.line, link.column);
+        }
+        // The promise that its failures reject if nobody awaits it here.
+        let promise = match (awaited || usage == Use::Settled, is_async) {
+            (true, _) => String::new(),
+            (_, true) => format!("{}:{}::promise", link.at(), link.column),
+            _ => value.id.clone(),
+        };
         let first = self.steps.len();
         let risk = outcome.risks.first().copied();
         for (i, step) in outcome.steps.iter().enumerate() {
@@ -319,8 +374,15 @@ impl<'a> Engine<'a, '_, '_> {
             }
             // The handler of the caller is gone when a later callback fails.
             let now = matches!(step.timing, None | Some("iteration"));
-            let taken = cx.caught && settled || is_async && usage == Use::Settled;
-            step.caught |= now && taken;
+            let carried = !step.promise.is_empty();
+            if !carried || step.promise == promised {
+                let rejects = is_async || carried;
+                let seen = awaited || !rejects;
+                step.caught |= now && (cx.caught && seen || rejects && usage == Use::Settled);
+                if now && rejects {
+                    step.promise.clone_from(&promise);
+                }
+            }
             step.timing = cx.timing.or(step.timing);
             if later {
                 step.timing = step.timing.or(Some("iteration"));
@@ -350,9 +412,11 @@ impl<'a> Engine<'a, '_, '_> {
         for input in &outcome.inputs {
             self.influence(input);
         }
-        let fails = outcome.diverges && !later;
-        if fails && !is_async {
-            self.path.leave(Exit::Throw);
+        let fails = outcome.diverges.filter(|_| !later);
+        match fails.filter(|_| !is_async) {
+            Some(Fate::Never) => self.path.dead = true,
+            Some(_) => self.path.leave(Exit::Throw),
+            None => {}
         }
         if later {
             // The call only gives an iterator. Its return value ends the last
@@ -361,22 +425,13 @@ impl<'a> Engine<'a, '_, '_> {
             value.fresh.clone_from(&outcome.value.fresh);
             return Ok(value);
         }
-        let mut value = outcome.value.clone();
-        // Each call creates its own objects.
-        let given = |id: &str| {
-            args.iter()
-                .any(|a| !a.id.is_empty() && id.starts_with(&a.id))
-        };
-        if value.home == Home::Local && !value.id.is_empty() && !given(&value.id) {
-            value.id = format!("{}^{}:{}", value.id, link.line, link.column);
-        }
         Ok(match is_async {
             true => {
-                let fate = match fails {
-                    true => Fate::Rejects,
-                    false => value.fate().doubted(),
-                };
-                promise_of(value, fate)
+                let fate = fails.unwrap_or_else(|| value.fate().doubted());
+                Arg {
+                    id: promise,
+                    ..promise_of(value, fate)
+                }
             }
             false => value,
         })
@@ -506,6 +561,7 @@ impl<'a> Engine<'a, '_, '_> {
             Val::Object(Kind::Promise(inner, _)) => {
                 self.release_as(&inner.clone(), timing, many, cx, depth + 1)?;
             }
+            Val::Object(Kind::Instance(..)) => self.publish(value),
             Val::Object(Kind::Either(all)) => {
                 for part in all.iter() {
                     self.release_as(part, timing, many, cx, depth + 1)?;
@@ -514,6 +570,22 @@ impl<'a> Engine<'a, '_, '_> {
             _ => {}
         }
         Ok(())
+    }
+}
+
+/// What a constructor returns instead of the new object. Anything else than an
+/// object is ignored.
+fn constructed<'a>(value: Arg<'a>, this: &Arg<'a>) -> Option<Arg<'a>> {
+    let ignored = value.constant() && !matches!(value.val, Val::Func(_) | Val::Class(_));
+    (!(ignored || value.identical(this))).then_some(value)
+}
+
+/// An object that the constructor returns takes the place of the new one.
+fn replaced_by<'a>(this: Arg<'a>, other: Option<Arg<'a>>) -> Arg<'a> {
+    match other {
+        Some(other) if matches!(other.val, Val::Object(_)) && other.exact => other,
+        Some(other) => this.join(other),
+        None => this,
     }
 }
 
@@ -542,7 +614,7 @@ fn creates(value: &Arg) -> bool {
         Val::Func(c) => c.scope.is_some(),
         Val::Any(_) | Val::Object(Kind::Request(_) | Kind::Either(_)) => true,
         Val::Object(Kind::Promise(inner, _)) => creates(inner),
-        _ => value.shared().is_some(),
+        _ => value.state().is_some(),
     }
 }
 
@@ -588,7 +660,11 @@ fn signature<'a>(
     state: String,
 ) -> Option<(String, u32, String)> {
     let mut text = format!("{state}{:?}{}", scope.map(Rc::as_ptr), versions(scope));
-    for a in this.into_iter().chain(args) {
+    if let Some(this) = this {
+        describe(this, &mut text)?;
+    }
+    text.push('(');
+    for a in args {
         describe(a, &mut text)?;
     }
     Some((def.unit.path.clone(), def.at, text))
@@ -601,9 +677,13 @@ fn describe(a: &Arg, text: &mut String) -> Option<()> {
     let _ = match &a.val {
         Val::Func(c) => {
             let scope = c.scope.as_ref();
-            let at = (&c.def.unit.path, c.def.at, c.fixed, scope.map(Rc::as_ptr));
+            let at = (&c.def.unit.path, c.def.at, c.bind, scope.map(Rc::as_ptr));
             let _ = write!(text, "|f{at:?}{}(", versions(scope));
-            for part in c.this.iter().chain(&c.bound) {
+            if let Some(this) = &c.this {
+                describe(this, text)?;
+            }
+            text.push(';');
+            for part in &c.bound {
                 describe(part, text)?;
             }
             write!(text, ")")
@@ -623,9 +703,10 @@ fn describe(a: &Arg, text: &mut String) -> Option<()> {
                 Kind::Set(items) => format!("s{:p}", Rc::as_ptr(items)),
                 Kind::Promise(p, fate) => format!("p{:p}{fate:?}", Rc::as_ptr(p)),
                 Kind::Settle(state, rejects) => format!("x{:p}{rejects}", Rc::as_ptr(state)),
-                Kind::Instance(c, open) => {
+                Kind::Instance(c, open, fields) => {
                     let scope = c.scope.as_ref();
-                    let at = (c.class.span.start, open, scope.map(Rc::as_ptr));
+                    let fields = fields.as_ref().map(Rc::as_ptr);
+                    let at = (c.class.span.start, open, fields, scope.map(Rc::as_ptr));
                     format!("i{}{at:?}{}", c.unit.path, versions(scope))
                 }
                 Kind::Interface(u, n) => format!("t{}{n}", u.path),

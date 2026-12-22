@@ -28,6 +28,16 @@ impl Home {
     }
 }
 
+/// Whether the receiver of a function is set for good.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Bind {
+    Free,
+    /// The class or other code may have bound it.
+    Maybe,
+    /// The receiver comes from bind. No later call can replace it.
+    Fixed,
+}
+
 pub(crate) struct Closure<'a> {
     pub def: Rc<Def<'a>>,
     /// Bindings of the activation that created it.
@@ -35,8 +45,7 @@ pub(crate) struct Closure<'a> {
     pub this: Option<Arg<'a>>,
     /// Leading arguments fixed by bind.
     pub bound: Vec<Arg<'a>>,
-    /// The receiver comes from bind. No later call can replace it.
-    pub fixed: bool,
+    pub bind: Bind,
 }
 impl<'a> Closure<'a> {
     pub fn new(def: Rc<Def<'a>>, scope: Option<Rc<Frame<'a>>>, this: Option<Arg<'a>>) -> Self {
@@ -45,7 +54,7 @@ impl<'a> Closure<'a> {
             scope,
             this,
             bound: vec![],
-            fixed: false,
+            bind: Bind::Free,
         }
     }
     /// Calling either one does the same with the same bindings.
@@ -65,7 +74,7 @@ impl<'a> Closure<'a> {
             || (&self.def.unit.path, self.def.at) == (&other.def.unit.path, other.def.at)
                 && scope
                 && this
-                && self.fixed == other.fixed
+                && self.bind == other.bind
                 && self.bound.len() == other.bound.len()
                 && self
                     .bound
@@ -76,7 +85,7 @@ impl<'a> Closure<'a> {
     /// What `this` is in a call. A method that was read from an object and is
     /// called alone has lost it. Class bodies are strict, so nothing is left.
     pub fn receiver(&self, recv: Option<&Arg<'a>>) -> Option<Arg<'a>> {
-        let lost = recv.is_none() && !self.fixed && !self.def.call.arrow();
+        let lost = recv.is_none() && self.bind == Bind::Free && !self.def.call.arrow();
         match &self.this {
             Some(_) if lost && self.def.class.is_some() => Some(Arg::new(Val::Undefined)),
             Some(_) if lost => Some(Arg::unknown()),
@@ -91,6 +100,19 @@ impl<'a> Closure<'a> {
         match &self.this {
             Some(this) if literal(this) => self.receiver(None),
             this => this.clone(),
+        }
+    }
+    /// What `this` is when a caller names a receiver.
+    pub fn with(&self, this: Option<Arg<'a>>) -> Option<Arg<'a>> {
+        if self.def.call.arrow() {
+            return self.this.clone();
+        }
+        match (self.bind, &self.this) {
+            (Bind::Fixed, own) => own.clone(),
+            (Bind::Maybe, Some(own)) => {
+                Some(own.clone().join(this.unwrap_or(Arg::new(Val::Undefined))))
+            }
+            _ => this,
         }
     }
     pub fn given(&self, args: &[Arg<'a>]) -> Vec<Arg<'a>> {
@@ -143,8 +165,9 @@ pub(crate) enum Kind<'a> {
     Set(Rc<Shape<'a>>),
     /// The value it fulfills with.
     Promise(Rc<Arg<'a>>, Fate),
-    /// The flag marks a declared type. A subclass may be behind it.
-    Instance(Rc<ClassRef<'a>>, bool),
+    /// The flag marks a declared type. A subclass may be behind it. An
+    /// instance that the walk has created comes with its fields.
+    Instance(Rc<ClassRef<'a>>, bool, Option<Rc<Shape<'a>>>),
     /// Declared by a type that only names a shape.
     Interface(Rc<Unit<'a>>, String),
     /// Settles a promise that this code creates. The flag tells to reject it.
@@ -311,6 +334,13 @@ impl<'a> Arg<'a> {
             _ => None,
         }
     }
+    /// Everything that the walk remembers of the object.
+    pub fn state(&self) -> Option<&Rc<Shape<'a>>> {
+        match &self.val {
+            Val::Object(Kind::Instance(_, _, fields)) => fields.as_ref(),
+            _ => self.shared(),
+        }
+    }
     /// How an await of the value ends.
     pub fn fate(&self) -> Fate {
         match &self.val {
@@ -444,10 +474,17 @@ impl<'a> Arg<'a> {
             only.fresh.extend(fresh);
             return only;
         }
-        let val = match parts.len() > ALTERNATIVES {
-            true => Val::Unknown,
-            false => Val::Object(Kind::Either(Rc::new(parts))),
-        };
+        let rest = parts.iter().any(|p| matches!(p.val, Val::Rest));
+        if rest || parts.len() > ALTERNATIVES {
+            // Whoever uses the value reports that more of them exist.
+            parts.retain(|p| !matches!(p.val, Val::Rest));
+            parts.truncate(ALTERNATIVES);
+            parts.push(Self {
+                val: Val::Rest,
+                ..Self::unknown()
+            });
+        }
+        let val = Val::Object(Kind::Either(Rc::new(parts)));
         Self {
             exact: false,
             home,
@@ -459,8 +496,13 @@ impl<'a> Arg<'a> {
     /// Members of both have the same code.
     fn alike(&self, other: &Self) -> bool {
         match (&self.val, &other.val) {
-            (Val::Object(Kind::Instance(a, x)), Val::Object(Kind::Instance(b, y))) => {
-                a.class.span == b.class.span && a.unit.path == b.unit.path && x == y
+            (Val::Object(Kind::Instance(_, _, a)), Val::Object(Kind::Instance(_, _, b))) => {
+                let same = match (a, b) {
+                    (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                    (None, None) => self.id == other.id && self.home == other.home,
+                    _ => false,
+                };
+                same && self.same_class(other)
             }
             (Val::Object(Kind::Interface(a, x)), Val::Object(Kind::Interface(b, y))) => {
                 a.path == b.path && x == y
@@ -470,12 +512,22 @@ impl<'a> Arg<'a> {
             }
             (Val::Object(Kind::Namespace(a)), Val::Object(Kind::Namespace(b))) => a == b,
             (Val::Unknown, Val::Unknown) => self.id == other.id && self.home == other.home,
+            (Val::Rest, Val::Rest) => true,
             _ => self.identical(other),
+        }
+    }
+    /// Both are instances of one class.
+    pub fn same_class(&self, other: &Self) -> bool {
+        match (&self.val, &other.val) {
+            (Val::Object(Kind::Instance(a, x, _)), Val::Object(Kind::Instance(b, y, _))) => {
+                a.class.span == b.class.span && a.unit.path == b.unit.path && x == y
+            }
+            _ => false,
         }
     }
     /// Provably the same value.
     pub fn identical(&self, other: &Self) -> bool {
-        if let (Some(a), Some(b)) = (self.shared(), other.shared()) {
+        if let (Some(a), Some(b)) = (self.state(), other.state()) {
             return Rc::ptr_eq(a, b);
         }
         match (&self.val, &other.val) {
@@ -606,7 +658,7 @@ impl<'a> Arg<'a> {
             (Val::Str(a), Val::Str(b)) => a == b,
             (Val::Func(a), Val::Func(b)) => a.same(b),
             (Val::Object(Kind::Promise(..)), _) | (_, Val::Object(Kind::Promise(..))) => false,
-            (Val::Object(a), Val::Object(b)) => match (a.shared(), b.shared()) {
+            (Val::Object(_), Val::Object(_)) => match (self.state(), other.state()) {
                 (Some(a), Some(b)) => Rc::ptr_eq(a, b),
                 _ => self.id == other.id && !self.id.is_empty(),
             },

@@ -134,31 +134,42 @@ def claims(card, limited, expect):
     short = limited.get("effect_kinds")
 
     def count(kind, source=kinds, rows=card):
+        # Only a complete analysis says that something never happens. Pairs about
+        # an unresolved call check the reported gap on their own.
+        gap = rows.get("incomplete") or rows.get("unknown_count")
+        complete = not gap or "unknown" in expect
         if source is not None:
             hits = [k for k in source if k["kind"] == kind]
             if not hits:
-                return [0, 0]
+                return [0, 0] if complete else None
             high = [k["at_most"] for k in hits]
             return [sum(k["at_least"] for k in hits), -1 if None in high else sum(high)]
         # The old card lists sites. Read a condition as optional.
+        if "effects" not in rows:
+            return None
         hits = [e for e in items(rows, "effects") if e["kind"] == kind]
+        if not hits and (rows["effects"].get("more") or not complete):
+            return None
         return [sum("condition" not in e and "timing" not in e for e in hits), len(hits)]
 
     for key, want in expect.items():
         if key in ("sends", "writes"):
             kind = "event" if key == "sends" else "db.write"
             value = count(kind)
-            if value != count(kind, short, limited):
+            if value is not None and value != count(kind, short, limited):
                 value = "hidden by --limit 1"
             out[key] = value
         elif key == "clock":
-            out[key] = count("time")[1] != 0
+            time = count("time")
+            out[key] = None if time is None else time[1] != 0
         elif key == "can_differ":
             if "inputs" not in card:
                 out[key] = None
                 continue
             stable = {r["stable"] for r in items(card, "inputs")}
-            out[key] = "no" in stable or bool(count("time")[1] or count("random")[1])
+            varied = [count("time"), count("random")]
+            differs = "no" in stable or any(v and v[1] for v in varied)
+            out[key] = None if not differs and None in varied else differs
         elif key == "writer":
             writers = [w["owner"] for r in items(card, "inputs") for w in r.get("writers", [])]
             out[key] = want if want in writers else None

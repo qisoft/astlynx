@@ -107,11 +107,7 @@ impl<'a> Engine<'a, '_, '_> {
             false => calls::optional(m.object()),
         };
         if let Some(gate) = gate.filter(|g| self.gated(f, g.span()).is_none()) {
-            let target = Target {
-                value: self.expr(f, gate, cx)?,
-                recv: None,
-                name: String::new(),
-            };
+            let target = self.chain(f, gate, cx)?;
             return self.behind(f, gate, target, cx, |e, cx| e.member_expr(f, m, cx));
         }
         let object = self.expr(f, m.object(), cx)?;
@@ -197,8 +193,9 @@ impl<'a> Engine<'a, '_, '_> {
             });
         }
         self.receiver_read(f, object, name, span, cx);
+        self.limited |= object.shared().is_some_and(|shape| shape.is_cut());
         match &object.val {
-            Val::Object(Kind::Instance(class, _)) => {
+            Val::Object(Kind::Instance(class, ..)) => {
                 if let Some(Member::Method(def, MethodDefinitionKind::Get)) =
                     self.class_member(class, name, false)
                 {
@@ -209,7 +206,7 @@ impl<'a> Engine<'a, '_, '_> {
             }
             Val::Object(Kind::Literal(shape)) => {
                 let getters = shape.getters(name);
-                if let ([c], true) = (&getters[..], object.exact && !shape.is_loose()) {
+                if let ([c], true) = (&getters[..], object.exact && !shape.is_loose(name)) {
                     let link = self.link(&f.unit, span);
                     return self.accessor(c, object, &[], link, cx);
                 }
@@ -304,7 +301,7 @@ impl<'a> Engine<'a, '_, '_> {
             );
             return;
         }
-        let Val::Object(Kind::Instance(class, _)) = &object.val else {
+        let Val::Object(Kind::Instance(class, ..)) = &object.val else {
             return;
         };
         if object.home == Home::Local
@@ -533,12 +530,14 @@ impl<'a> Engine<'a, '_, '_> {
             self.epoch += 1;
         }
         if let Val::Object(Kind::Literal(shape)) = &object.val {
+            self.limited |= shape.is_cut();
             let setters = match &name {
                 Some(name) => shape.setters(name),
                 // The key may name any of them.
                 None => shape.any_setter(),
             };
-            let certain = name.is_some() && object.exact && !shape.is_loose();
+            let fixed = |name: &String| object.exact && !shape.is_loose(name);
+            let certain = name.as_ref().is_some_and(fixed);
             if let ([c], true) = (&setters[..], certain) {
                 let link = self.link(&f.unit, span);
                 self.accessor(c, &object, &[value], link, cx)?;
@@ -578,7 +577,7 @@ impl<'a> Engine<'a, '_, '_> {
                 return Ok(());
             }
         }
-        if let (Val::Object(Kind::Instance(class, _)), Some(name)) = (&object.val, &name) {
+        if let (Val::Object(Kind::Instance(class, ..)), Some(name)) = (&object.val, &name) {
             if let Some(Member::Method(def, _)) = self.class_member(class, name, true) {
                 let link = self.link(&f.unit, span);
                 self.enter_call(&def, None, Some(object), &[value], link, cx, Use::Discarded)?;
@@ -588,6 +587,7 @@ impl<'a> Engine<'a, '_, '_> {
         if let Some(name) = &name {
             self.replace_member(&object, name, &value);
         }
+        self.write_field(&object, name.as_deref(), &value, cx);
         // A callback stored on a surviving object runs later.
         if object.home != Home::Local {
             self.release(&value, "stored_callback", cx, 0)?;

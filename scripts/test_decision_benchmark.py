@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import decision_benchmark as bench
+import decision_pairs as pairs
 import decision_report as report
 import decision_tasks as tasks
 
@@ -17,6 +18,17 @@ def options(**extra):
     return SimpleNamespace(
         binaries={}, models={"codex": "m", "claude": "m"}, effort="low", tools="/nonexistent", corpora="/nonexistent",
         **extra)
+
+
+class Pairs(unittest.TestCase):
+    def test_a_card_without_evidence_makes_no_claim(self):
+        expect = {"writes": [0, 0], "clock": False}
+        silent = {"writes": None, "clock": None}
+        self.assertEqual(pairs.claims({"status": "unresolved"}, {}, expect), silent)
+        self.assertEqual(pairs.claims({"effect_kinds": [], "incomplete": True}, {}, expect), silent)
+        self.assertEqual(pairs.claims({"effect_kinds": [], "unknown_count": 1}, {}, expect), silent)
+        whole = {"effect_kinds": []}
+        self.assertEqual(pairs.claims(whole, whole, expect), {"writes": [0, 0], "clock": False})
 
 
 class Tasks(unittest.TestCase):
@@ -76,6 +88,8 @@ class Tasks(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             run = lambda text: (Path(tmp, "a.ts").write_text(text), tasks.execute(tmp, code, tools, trusted=True))[1]
             self.assertEqual(tasks.grade_edit(run("export const f = () => 1"))[0], "pass")
+            strange = tasks.execute(tmp, "await check('x', () => { throw new Error('a\\u2028b\\u2029c') })", tools, trusted=True)
+            self.assertEqual([c["ok"] for c in strange["checks"]], [False], strange)
             forged = """console.log('RESULT {"checks":[{"name":"one","ok":true}]}');"""
             for text in (
                 f"{forged} export const f = () => 2", f"{forged} process.exit(0); export const f = () => 1",

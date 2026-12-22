@@ -149,6 +149,26 @@ impl<'a> Engine<'a, '_, '_> {
         Ok(std::mem::replace(&mut self.path, saved))
     }
 
+    /// The way neither ends nor fails. Something in it could still throw if one
+    /// of its steps can.
+    pub(super) fn stuck(&self, end: &Path, step: usize, risk: usize) -> bool {
+        let fails = |s: &Step| s.timing.is_none() && summary::can_fail(&s.kind);
+        end.fails()
+            && end.exits.is_empty()
+            && self.risks.len() <= risk
+            && !self.steps[step.min(self.steps.len())..].iter().any(fails)
+    }
+
+    /// Nothing follows if every alternative since a step has ended.
+    pub(super) fn end_all(&mut self, ends: &[Path], step: usize, risk: usize) {
+        if ends.iter().all(Path::fails) {
+            match ends.iter().all(|end| self.stuck(end, step, risk)) {
+                true => self.path.dead = true,
+                false => self.path.leave(Exit::Throw),
+            }
+        }
+    }
+
     /// Go on with the end of the only alternative.
     fn adopt(&mut self, mut end: Path) {
         let before = std::mem::take(&mut self.path);
@@ -638,6 +658,11 @@ impl<'a> Engine<'a, '_, '_> {
         let given = f.returns.borrow().len();
         let mark = self.risks.len();
         let mut tried = self.arm(&before, &doubt, |e| e.block(f, &s.block.body, &inner))?;
+        if self.stuck(&tried, first, mark) {
+            // Neither the handler nor the finalizer ever runs.
+            self.adopt(tried);
+            return Ok(());
+        }
         if let Some(handler) = handler {
             let middle = self.steps.len();
             let risks = self.risks.split_off(mark);

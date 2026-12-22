@@ -54,13 +54,13 @@ const CASES: &[Case] = &[
     case(
         "a method that the instance replaces",
         "db.write",
-        MAYBE,
+        ONE,
         "class C { save(){} }\nexport function run(){ const c = new C(); c.save = () => db.insert(1); c.save() }",
     ),
     case(
         "and one that its constructor replaces",
         "db.write",
-        MAYBE,
+        ONE,
         "class C { constructor(){ this.save = () => db.insert(1) } save(){} }\nfunction make(){ return new C() }\nexport function run(){ make().save() }",
     ),
     case(

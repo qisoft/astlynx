@@ -208,7 +208,7 @@ impl<'a> Engine<'a, '_, '_> {
                         .map(|(k, _)| k.to_string()),
                 );
             }
-            Val::Object(Kind::Instance(class, _)) => {
+            Val::Object(Kind::Instance(class, ..)) => {
                 let mut at = Some(class);
                 for _ in 0..8 {
                     let Some(class) = at.take() else { break };
@@ -484,7 +484,7 @@ impl<'a> Engine<'a, '_, '_> {
                 .map(|(class, fixed)| match fixed {
                     true => class_value(&class),
                     false => {
-                        let kind = Kind::Instance(class, true);
+                        let kind = Kind::Instance(class, true, None);
                         Arg::object(kind, "this".into(), Home::Receiver)
                     }
                 });
@@ -513,7 +513,7 @@ impl<'a> Engine<'a, '_, '_> {
                 _ => None,
             };
             match kind {
-                Some(Kind::Instance(other, _)) => {
+                Some(Kind::Instance(other, ..)) => {
                     if self.related(class, &other) {
                         uses.rows.push(row);
                     } else {

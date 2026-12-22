@@ -120,7 +120,7 @@ impl<'a> Engine<'a, '_, '_> {
                 let found = self.follow_symbol(unit, symbol);
                 match self.settle(Some(found)) {
                     Some(Found::Symbol(unit, id)) => match unit.declaration(id).1 {
-                        AstKind::Class(c) => Kind::Instance(self.class_ref(&unit, c), true),
+                        AstKind::Class(c) => Kind::Instance(self.class_ref(&unit, c), true, None),
                         AstKind::TSInterfaceDeclaration(d) => {
                             Kind::Interface(unit.clone(), d.id.name.to_string())
                         }

@@ -488,6 +488,14 @@ impl<'a, 'g, 'db> Lookup<'a, 'g, 'db> {
             return Ok(None);
         };
         let nodes = unit.sem.nodes();
+        if let Some(AstKind::StaticMemberExpression(m)) =
+            unit.names().get(&at).map(|&node| nodes.kind(node))
+        {
+            return Ok(match m.object.get_inner_expression() {
+                Expression::Identifier(id) => Some(id.name.to_string()),
+                _ => None,
+            });
+        }
         let property = nodes
             .iter()
             .find(|n| matches!(n.kind(), AstKind::ObjectProperty(p) if p.key.span().start == at));
@@ -502,6 +510,35 @@ impl<'a, 'g, 'db> Lookup<'a, 'g, 'db> {
                 _ => None,
             },
         )
+    }
+
+    /// Position of the name of a function that is assigned right here, or of the
+    /// function if it has none.
+    pub fn literal(&mut self, row: &Value) -> Result<Option<(usize, usize)>> {
+        let Some((unit, at)) = self.node(row)? else {
+            return Ok(None);
+        };
+        let Some(&node) = unit.names().get(&at) else {
+            return Ok(None);
+        };
+        let nodes = unit.sem.nodes();
+        let AstKind::StaticMemberExpression(target) = nodes.kind(node) else {
+            return Ok(None);
+        };
+        let AstKind::AssignmentExpression(a) = nodes.parent_kind(node) else {
+            return Ok(None);
+        };
+        if a.left.span() != target.span {
+            return Ok(None);
+        }
+        Ok(match a.right.get_inner_expression() {
+            Expression::FunctionExpression(f) => {
+                let start = f.id.as_ref().map_or(f.span.start, |id| id.span.start);
+                Some(unit.pos(start))
+            }
+            Expression::ArrowFunctionExpression(f) => Some(unit.pos(f.span.start)),
+            _ => None,
+        })
     }
 
     /// The name receives a function, as in `target.name = function () {}`.

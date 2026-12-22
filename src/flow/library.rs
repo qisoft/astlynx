@@ -1,5 +1,12 @@
 //! What platform objects and installed packages do.
-use super::{builtin::Method, calls::Call, members::of_class, promise::promise_of, walk::Use, *};
+use super::{
+    builtin::Method,
+    calls::Call,
+    members::{of_class, Member},
+    promise::promise_of,
+    walk::Use,
+    *,
+};
 
 /// Objects inside of objects that a copy or a text includes.
 const MAX_SERIALIZED: usize = 32;
@@ -28,7 +35,20 @@ impl<'a> Engine<'a, '_, '_> {
     ) -> Result<Arg<'a>> {
         let recv = call.recv.clone().unwrap_or_else(Arg::unknown);
         let item = self.element(&recv, None);
-        let reduces = call.name.starts_with("reduce");
+        let reduces = matches!(call.name.as_str(), "reduce" | "reduceRight");
+        if reduces && call.args.len() == 1 && !matches!(call.args[0].val, Val::Rest) {
+            // Without a start value an empty list is an error.
+            if self.vacant(&recv) {
+                let link = call.link.clone();
+                let reason = "reduce of an empty list without a start value";
+                self.emit(cx, "error", "inferred", reason, link);
+                self.path.leave(Exit::Throw);
+                return Ok(Arg::unknown());
+            }
+            if self.every_item(&recv).is_none() {
+                self.risk();
+            }
+        }
         let mut returned = None;
         // The callback of an empty list never runs.
         let callback = builtin::callback(&call.name).filter(|_| !self.vacant(&recv));
@@ -163,9 +183,9 @@ impl<'a> Engine<'a, '_, '_> {
         let returned = self.again(|e| match &a.val {
             Val::Func(c) => {
                 // It takes the place of the object that has the method.
-                let this = match this.filter(|_| !(c.fixed || c.def.call.arrow())) {
+                let this = match this {
                     None => c.receiver(None),
-                    given => given.cloned(),
+                    given => c.with(given.cloned()),
                 };
                 let usage = Use::Value;
                 e.callback_on(call, c, this, args, &cx, usage).map(Some)
@@ -195,6 +215,7 @@ impl<'a> Engine<'a, '_, '_> {
             link: call.link.clone(),
             new: false,
             usage: Use::Value,
+            each: vec![],
         };
         match &a.val {
             Val::Any(all) => {
@@ -382,20 +403,29 @@ impl<'a> Engine<'a, '_, '_> {
                         out = promise_of(out, fate);
                     }
                     "Promise.reject" => {
-                        let caught = cx.caught && matches!(call.usage, Use::Awaited | Use::Joined);
+                        let awaited = matches!(call.usage, Use::Awaited | Use::Joined);
                         let inner = Cx {
-                            caught,
+                            caught: cx.caught && awaited,
                             ..cx.clone()
                         };
                         self.effect(call, &inner, "error", "proven", "rejected promise");
                         out = promise_of(Arg::unknown(), Fate::Rejects);
+                        if let (false, Some(step)) = (awaited, self.steps[first..].last_mut()) {
+                            out.id = call.promise();
+                            step.promise.clone_from(&out.id);
+                        }
                     }
                     _ if path.starts_with("Promise.") => {
                         let inner = Arg {
                             fresh: call.fresh(),
                             ..Arg::unknown()
                         };
-                        out = promise_of(inner, self.settled_list(call, path));
+                        let id = call.promise();
+                        let fate = self.settled_list(call, path, &id);
+                        out = Arg {
+                            id,
+                            ..promise_of(inner, fate)
+                        };
                     }
                     "structuredClone" => {
                         out.val = Val::Unknown;
@@ -408,19 +438,22 @@ impl<'a> Engine<'a, '_, '_> {
                 let target = call.arg(0).cloned().unwrap_or_else(Arg::unknown);
                 if path == "Object.assign" {
                     for source in call.args.iter().skip(1) {
-                        self.enumerate(call, source, cx)?;
-                        self.receive(call, &target, source, cx)?;
+                        self.copy(call, &target, source, cx)?;
                     }
-                }
-                let shape = match &target.val {
-                    Val::Object(Kind::Literal(shape)) => Some(shape),
-                    _ => target.items(),
-                };
-                if let Some(shape) = shape {
-                    self.epoch += 1;
-                    shape.blur();
-                    let sources = call.args.iter().skip(1).flat_map(Arg::sources);
-                    shape.mix(sources.collect::<Vec<_>>());
+                    if self.path.dead {
+                        return Ok(Some(target));
+                    }
+                } else {
+                    if let Some(shape) = target.state() {
+                        self.epoch += 1;
+                        shape.blur();
+                        let sources = call.args.iter().skip(1).flat_map(Arg::sources);
+                        shape.mix(sources.collect::<Vec<_>>());
+                    }
+                    // A new accessor runs with any later use of the object.
+                    for a in call.args.iter().skip(1) {
+                        self.release(a, "callback", cx, 0)?;
+                    }
                 }
                 let link = call.link.clone();
                 if let Some(step) = self.emit(
@@ -439,6 +472,13 @@ impl<'a> Engine<'a, '_, '_> {
                 Ok(Some(target))
             }
             "network" => {
+                let call = &match path {
+                    "fetch" => self.options(call, cx)?,
+                    _ => call.clone(),
+                };
+                if self.path.dead {
+                    return Ok(Some(Arg::unknown()));
+                }
                 self.effect(call, cx, "network", "inferred", "call spelling model");
                 self.escape(call, cx)?;
                 let mut reply = call.opaque();
@@ -469,9 +509,14 @@ impl<'a> Engine<'a, '_, '_> {
         let Val::Object(Kind::Literal(shape)) = &value.val else {
             return Ok(());
         };
-        for c in shape.any_getter() {
+        let each = shape.names().into_iter().flat_map(|name| {
+            let known = value.exact && !shape.is_loose(&name);
+            let all = shape.getters(&name).into_iter();
+            all.map(move |c| (c, known))
+        });
+        for (c, known) in each.collect::<Vec<_>>() {
             let link = call.link.clone();
-            if value.exact {
+            if known {
                 self.accessor(&c, value, &[], link, cx)?;
             } else {
                 let inner = cx.guarded("the object has this accessor");
@@ -568,7 +613,7 @@ impl<'a> Engine<'a, '_, '_> {
         };
         for name in shape.names() {
             let getters = shape.getters(&name);
-            let known = value.exact && !shape.is_loose() && getters.len() == 1;
+            let known = value.exact && !shape.is_loose(&name) && getters.len() == 1;
             for c in &getters {
                 let link = call.link.clone();
                 let given = if known {
@@ -593,36 +638,140 @@ impl<'a> Engine<'a, '_, '_> {
         Ok(fresh)
     }
 
-    /// Copied properties run the setters of the target.
+    /// `Object.assign`: every property of the source is read and then written.
+    fn copy(&mut self, call: &Call<'a>, target: &Arg<'a>, source: &Arg<'a>, cx: &Cx) -> Result<()> {
+        if source.nullish() == Some(true) || matches!(source.val, Val::Bool(_) | Val::Num(_)) {
+            return Ok(());
+        }
+        let from = match &source.val {
+            Val::Object(Kind::Literal(from)) => Some(from.clone()),
+            _ => None,
+        };
+        if from.as_ref().is_none_or(|from| from.is_open()) {
+            // It can have any property, and every setter can run.
+            self.receive_any(call, target, source, cx)?;
+        }
+        let Some(from) = from else { return Ok(()) };
+        for name in from.names() {
+            if self.path.dead {
+                return Ok(());
+            }
+            let value = from.prop(&name);
+            let getters = from.getters(&name);
+            let one = |e: &mut Self, cx: &Cx| {
+                let value = match (value, &getters[..]) {
+                    (None, [c]) => e.accessor(c, source, &[], call.link.clone(), cx)?,
+                    // A property with a setter only reads as undefined.
+                    (None, []) => Arg::new(Val::Undefined),
+                    (value, all) => {
+                        let mut value = value.unwrap_or_else(Arg::unknown);
+                        for c in all {
+                            let link = call.link.clone();
+                            value = value.join(e.accessor(c, source, &[], link, cx)?);
+                        }
+                        value
+                    }
+                };
+                e.receive(call, target, &name, value.clone(), cx)?;
+                Ok(value)
+            };
+            if source.exact && !(from.is_loose(&name) || from.is_doubted(&name)) {
+                one(self, cx)?;
+            } else {
+                let inner = cx.guarded("the source has this property");
+                self.aside(&source.sources(), |e| one(e, &inner))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Write one copied property.
     fn receive(
+        &mut self,
+        call: &Call<'a>,
+        target: &Arg<'a>,
+        name: &Rc<str>,
+        value: Arg<'a>,
+        cx: &Cx,
+    ) -> Result<()> {
+        if self.path.dead {
+            return Ok(());
+        }
+        if let Some(parts) = target.either() {
+            for part in parts.iter() {
+                let inner = cx.guarded("this object is the target");
+                self.receive(call, part, name, value.clone(), &inner)?;
+            }
+            return Ok(());
+        }
+        let link = call.link.clone();
+        let class = match &target.val {
+            Val::Object(Kind::Instance(class, ..)) => Some(class.clone()),
+            _ => None,
+        };
+        if let Some(class) = class {
+            if let Some(Member::Method(def, _)) = self.class_member(&class, name, true) {
+                let this = Some(target.clone());
+                self.enter_call(&def, None, this, &[value], link, cx, Use::Discarded)?;
+                return Ok(());
+            }
+        }
+        if let Val::Object(Kind::Literal(shape)) = &target.val {
+            if shape.is_frozen() {
+                self.risk();
+            }
+            let setters = shape.setters(name);
+            if let ([c], true) = (&setters[..], target.exact && !shape.is_loose(name)) {
+                self.accessor(c, target, &[value], link, cx)?;
+                return Ok(());
+            }
+            for c in &setters {
+                let inner = cx.guarded("the object has this accessor");
+                let args = std::slice::from_ref(&value);
+                self.aside(&target.sources(), |e| {
+                    e.accessor(c, target, args, link.clone(), &inner)
+                })?;
+            }
+            self.epoch += 1;
+            let mut value = value.clone();
+            if target.home != Home::Local {
+                self.settle_in(&mut value, target, name);
+            }
+            shape.write(name.clone(), value, self.certain(shape, cx));
+        } else if let Some(items) = target.items() {
+            self.epoch += 1;
+            items.publish();
+            self.hold(items, &value);
+        }
+        self.replace_member(target, name, &value);
+        self.write_field(target, Some(name), &value, cx);
+        if target.home != Home::Local {
+            self.release(&value, "stored_callback", cx, 0)?;
+        }
+        Ok(())
+    }
+
+    /// Some properties of the source are not known.
+    fn receive_any(
         &mut self,
         call: &Call<'a>,
         target: &Arg<'a>,
         source: &Arg<'a>,
         cx: &Cx,
     ) -> Result<()> {
-        let Val::Object(Kind::Literal(shape)) = &target.val else {
-            return Ok(());
-        };
-        let inner = cx.guarded("the source has this property");
-        for name in shape.names() {
-            let value = match &source.val {
-                Val::Object(Kind::Literal(from)) if !from.is_open() => match from.prop(&name) {
-                    Some(value) => value,
-                    None if from.has_getter(&name) => Arg::unknown(),
-                    // A property with a setter only reads as undefined.
-                    None if from.names().contains(&name) => Arg::new(Val::Undefined),
-                    None => continue,
-                },
-                Val::Undefined | Val::Null => continue,
-                _ => Arg::unknown(),
-            };
-            for c in shape.setters(&name) {
-                let args = std::slice::from_ref(&value);
+        if let Val::Object(Kind::Literal(shape)) = &target.val {
+            let inner = cx.guarded("the source has this property");
+            for c in shape.any_setter() {
                 self.aside(&source.sources(), |e| {
-                    e.accessor(&c, target, args, call.link.clone(), &inner)
+                    let link = call.link.clone();
+                    e.accessor(&c, target, &[Arg::unknown()], link, &inner)
                 })?;
             }
+        }
+        if let Some(state) = target.state() {
+            self.epoch += 1;
+            state.blur();
+            state.mix(source.sources());
         }
         Ok(())
     }

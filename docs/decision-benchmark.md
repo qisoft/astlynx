@@ -90,6 +90,9 @@ All of these were made after the development baseline and before any confirmatio
 - d07 now checks address, method and body of both requests. An edit with a perfect key could have charged through the wrong endpoint.
 - The gate compares projects and driver with the current files as well, and a daemon that ends without a reply counts as a broken tool, not as a mistake of the model.
 - An unbounded label of a semantic pair needs a program that repeats the effect. Returned callbacks are called for it.
+- A pair counts as silent when an incomplete or missing summary says nothing about an effect. It used to be read as a claim of none.
+- d09 now looks for a stored row of the losing call. An edit that stores first and checks later had passed. h12 checks keys that differ only in type, as its prompt demands, again without showing a candidate. Both have a mutant that proves the check.
+- Results are split at line feeds only, and one that cannot be read counts as a crash of the edited code.
 
 ## Semantic pairs
 
