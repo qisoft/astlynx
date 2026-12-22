@@ -118,6 +118,9 @@ pub(super) struct Label {
 
 /// The member of a group of repeated steps, instead of a position in a list.
 pub(super) const ROUND: usize = usize::MAX;
+/// Members of the group that a handler or a finalizer forms with its block.
+pub(super) const TRIED: usize = usize::MAX - 1;
+const FINAL: usize = usize::MAX - 2;
 
 impl<'a> Engine<'a, '_, '_> {
     /// Run one alternative and return the reachability at its end. The sources
@@ -134,10 +137,14 @@ impl<'a> Engine<'a, '_, '_> {
         };
         start.fresh.extend(fresh.iter().cloned());
         let saved = std::mem::replace(&mut self.path, start);
-        let region = self.here.region;
+        let here = self.here;
         self.here.region = self.activation();
         let result = run(self);
-        self.here.region = region;
+        self.here.region = match self.here.era == here.era {
+            true => here.region,
+            // Nothing after a suspension is in one piece with what was before.
+            false => self.activation(),
+        };
         result?;
         Ok(std::mem::replace(&mut self.path, saved))
     }
@@ -356,9 +363,9 @@ impl<'a> Engine<'a, '_, '_> {
                 if s.r#await {
                     let link = self.link(&f.unit, s.right.span());
                     self.emit(cx, "await", "proven", "for await", link);
+                    self.suspend();
                 }
-                if right.nullish() == Some(true) {
-                    self.absent(f, &right, s.right.span(), cx);
+                if self.absent(f, &right, s.right.span(), cx) {
                     return Ok(());
                 }
                 let item = self.element(&right, None);
@@ -629,9 +636,11 @@ impl<'a> Engine<'a, '_, '_> {
         };
         let first = self.steps.len();
         let given = f.returns.borrow().len();
+        let mark = self.risks.len();
         let mut tried = self.arm(&before, &doubt, |e| e.block(f, &s.block.body, &inner))?;
         if let Some(handler) = handler {
             let middle = self.steps.len();
+            let risks = self.risks.split_off(mark);
             let failed = tried.fails();
             let caught = self.arm(&before, &doubt, |e| {
                 let cx = if failed {
@@ -644,13 +653,15 @@ impl<'a> Engine<'a, '_, '_> {
                 }
                 e.block(f, &handler.body.body, &cx)
             })?;
+            self.follow(first..middle, risks.first().copied());
             if caught.fails() && !failed {
                 // It only throws again. Whoever returns has passed the block.
                 for step in &mut self.steps[first..middle] {
                     step.caught &= cx.caught;
                 }
+                drop(self.risks.splice(mark..mark, risks));
             } else {
-                self.interrupted(first..middle);
+                self.interrupted(first..middle, risks.first().copied());
             }
             tried.exits.remove(&Exit::Throw);
             if failed {
@@ -664,10 +675,12 @@ impl<'a> Engine<'a, '_, '_> {
         if let Some(last) = &s.finalizer {
             let pending = f.returns.borrow().len();
             let steps = self.steps.len();
+            let risk = self.risks.get(mark).copied();
             let done = self.arm(&before, &BTreeSet::new(), |e| e.block(f, &last.body, cx))?;
+            self.follow(first..steps, risk);
             if done.leaves() && fallible(&f.unit, s.block.span) {
                 // It goes on after a failure as well.
-                self.interrupted(first..steps);
+                self.interrupted(first..steps, risk);
                 for step in &mut self.steps[first..steps] {
                     step.caught |= done.dead && step.timing.is_none();
                 }
@@ -689,23 +702,44 @@ impl<'a> Engine<'a, '_, '_> {
     }
 
     /// Inside a block whose failure does not end the call only the first
-    /// fallible step is certain.
-    fn interrupted(&mut self, block: std::ops::Range<usize>) {
+    /// fallible step is certain, and only if nothing before it can throw.
+    pub(super) fn interrupted(&mut self, block: std::ops::Range<usize>, risk: Option<usize>) {
+        for i in self.unfinished(block, risk) {
+            let step = &mut self.steps[i];
+            (step.sure, step.once) = (false, false);
+        }
+    }
+
+    /// What follows a block here also runs if the block did not get to its end.
+    fn follow(&mut self, block: std::ops::Range<usize>, risk: Option<usize>) {
+        let group = self.activation();
+        let next = block.end;
+        for i in self.unfinished(block, risk) {
+            self.steps[i].groups.push((group, TRIED));
+        }
+        for step in &mut self.steps[next..] {
+            step.groups.push((group, FINAL));
+        }
+    }
+
+    /// Steps of a block that a failure of the block can leave out.
+    fn unfinished(&self, block: std::ops::Range<usize>, risk: Option<usize>) -> Vec<usize> {
         let mut seen: Vec<usize> = vec![];
+        let mut out = vec![];
         for i in block {
             let step = &self.steps[i];
             // The calls of a promise list do not stop each other.
             let stops =
                 |s: &usize| summary::overlap(&self.steps[*s], step) != Some(summary::TOGETHER);
-            let stopped = seen.iter().any(stops);
+            let stopped = risk.is_some_and(|r| r <= i) || seen.iter().any(stops);
             if !step.local() && step.kind != "read" {
                 seen.push(i);
             }
             if stopped {
-                let step = &mut self.steps[i];
-                (step.sure, step.once) = (false, false);
+                out.push(i);
             }
         }
+        out
     }
 }
 

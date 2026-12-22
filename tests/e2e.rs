@@ -25,6 +25,8 @@ mod find;
 mod graph;
 #[path = "cases/inspect.rs"]
 mod inspect;
+#[path = "cases/later.rs"]
+mod later;
 #[path = "cases/outcomes.rs"]
 mod outcomes;
 #[path = "cases/route.rs"]

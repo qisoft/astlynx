@@ -166,6 +166,10 @@ class ToolCrash(RuntimeError):
 
 
 PANIC = 101  # exit code of a Rust program that panicked
+LOST = 69  # exit code of astlynx when its daemon ended without a reply
+# Older binaries only print what went wrong with the connection.
+LOST_TEXT = ("EOF while parsing a value at line 1 column 0", "Connection reset by peer", "Broken pipe",
+             "Connection refused", "cannot connect, try astlynx serve")
 
 
 class Project:
@@ -229,6 +233,8 @@ class Tools:
         )
         if done.returncode < 0 or done.returncode == PANIC:
             raise ToolCrash(f"{Path(args[0]).name} ended with {done.returncode}")
+        if arm and (done.returncode == LOST or done.returncode and any(t in done.stderr for t in LOST_TEXT)):
+            raise ToolCrash(f"{Path(args[0]).name} lost its daemon")
         if done.returncode not in codes:
             detail = (done.stderr or done.stdout).strip().replace(str(self.project.root), "ROOT")
             raise ToolError(f"{Path(args[0]).name} failed: {detail[:400]}")
@@ -520,13 +526,9 @@ def schedule(selected, arms, providers, trials, seed):
 
 
 def fingerprint(options, selected):
-    here = Path(__file__).parent
     return {
         "protocol": PROTOCOL,
-        "tasks": tasks.digests(selected),
-        "projects": {name: tasks.identity(name) for name in sorted({t["project"] for t in selected})},
-        "driver": tasks.digest([here / f"{n}.py" for n in (
-            "decision_benchmark", "decision_tasks", "benchmark_session", "benchmark_tools", "benchmark_providers")]),
+        **tasks.instrument(selected),
         "binaries": {k: hashlib.sha256(Path(v).read_bytes()).hexdigest() for k, v in options.binaries.items()},
         "models": options.models, "effort": options.effort, "arms": options.arms, "trials": options.trials,
         "providers": options.providers, "seed": options.seed, "turns": TURNS, "actions": ACTIONS,

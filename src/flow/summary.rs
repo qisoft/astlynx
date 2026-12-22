@@ -158,6 +158,9 @@ pub(super) fn can_fail(kind: &str) -> bool {
     )
 }
 
+/// Handlers and finalizers run even if the block did not get to the step.
+const UNFINISHED: &str = "the block may have ended before";
+
 /// Members of one promise list run at the same time.
 pub(super) const TOGETHER: &str = "same time";
 
@@ -169,17 +172,26 @@ pub(super) fn overlap(a: &Step, b: &Step) -> Option<&'static str> {
         let Some((_, other)) = b.groups.iter().find(|(id, _)| id == group) else {
             continue;
         };
+        if *member == control::TRIED && member != other {
+            found = Some(UNFINISHED);
+            continue;
+        }
         if member != other {
             return Some(TOGETHER);
         }
         if *member == control::ROUND {
-            found = Some("earlier round");
+            found = found.or(Some("earlier round"));
         }
     }
     found
 }
 
+/// The same round never runs both. An earlier round can have run the other one.
 fn excluded(a: &Step, b: &Step) -> bool {
+    let looped = |g: &&(usize, usize)| g.1 == control::ROUND && b.groups.contains(g);
+    if a.groups.iter().any(|g| looped(&g)) {
+        return false;
+    }
     a.guards
         .iter()
         .any(|g| b.guards.iter().any(|o| g.excludes(o)))
@@ -189,8 +201,15 @@ pub(crate) fn sequence(steps: &[Step]) -> Sequence {
     let mut rows = vec![];
     let mut failures: Vec<Value> = vec![];
     let mut awaits = vec![];
+    // One row for each of them is enough.
+    let mut racing = BTreeSet::new();
     // Nobody waits for these, so they may be done at any later point.
-    let loose = |s: &Step| matches!(s.timing, Some("promise" | "not awaited"));
+    let pending = |s: &Step| match s.timing {
+        Some("promise" | "not awaited") => Some("not awaited"),
+        Some("iteration") => Some("during an iteration"),
+        _ => None,
+    };
+    let loose = |s: &Step| pending(s).is_some();
     let lasting = |s: &Step| (durable(s) || shared(s)) && (s.timing.is_none() || loose(s));
     // Effects that stay, by the number of their row.
     let kept: Vec<(usize, &Step)> = steps
@@ -226,7 +245,7 @@ pub(crate) fn sequence(steps: &[Step]) -> Sequence {
         if shared(step)
             && step.kind != "mutation.increment"
             && step.timing.is_none()
-            && awaits.len() < 16
+            && !racing.contains(&resource)
         {
             let mut latest = None;
             let all = resource.and_then(|id| reads.get(&root(id)));
@@ -249,6 +268,7 @@ pub(crate) fn sequence(steps: &[Step]) -> Sequence {
                     row["read_again"] = latest.site().json();
                 }
                 awaits.push(row);
+                racing.insert(resource);
                 break;
             }
         }
@@ -263,7 +283,7 @@ pub(crate) fn sequence(steps: &[Step]) -> Sequence {
                 .iter()
                 .filter(|(_, d)| !excluded(d, step))
                 .filter_map(|(i, d)| {
-                    let why = overlap(d, step).or(loose(d).then_some("not awaited"));
+                    let why = overlap(d, step).or(pending(d));
                     if loose(d) && *i > n {
                         return None;
                     }
@@ -271,8 +291,10 @@ pub(crate) fn sequence(steps: &[Step]) -> Sequence {
                     if !before && why.is_none() {
                         return None;
                     }
-                    let mut row = json!({"step":i,"kind":d.kind,"certain":before && d.sure});
-                    if let (false, Some(why)) = (before, why) {
+                    let certain = before && d.sure && why != Some(UNFINISHED);
+                    let mut row = json!({"step":i,"kind":d.kind,"certain":certain});
+                    let told = !before || why == Some(UNFINISHED);
+                    if let (true, Some(why)) = (told, why) {
                         row["why"] = json!(why);
                     }
                     // The spelling of a transaction does not prove a rollback,
@@ -289,7 +311,6 @@ pub(crate) fn sequence(steps: &[Step]) -> Sequence {
         }
         rows.push(row);
     }
-    awaits.dedup_by(|a, b| a["resource"] == b["resource"]);
     Sequence {
         rows,
         failures,

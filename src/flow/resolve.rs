@@ -255,11 +255,8 @@ impl<'a> Engine<'a, '_, '_> {
         } else {
             (Home::Captured, name.clone())
         };
-        let blank = Arg {
-            id: label.clone(),
-            home,
-            ..Arg::unknown()
-        };
+        let blank = Arg::stored(label.clone(), home);
+        let label = blank.id.clone();
         // Breaks cycles between initializers.
         self.globals.insert(key.clone(), blank.clone());
         let (_, kind) = unit.declaration(id);
@@ -344,6 +341,7 @@ impl<'a> Engine<'a, '_, '_> {
                 if own {
                     value.id = label.clone();
                     value.home = home;
+                    self.settle_parts(&value, 0);
                 }
                 value
             }
@@ -367,11 +365,7 @@ impl<'a> Engine<'a, '_, '_> {
         }
         if unit.sem.scoping().symbol_is_mutated(id) && matches!(value.val, Val::Func(_)) {
             // Another function may have replaced the declared one.
-            value = value.join(Arg {
-                id: label,
-                home,
-                ..Arg::unknown()
-            });
+            value = value.join(Arg::stored(label, home));
         }
         self.globals.insert(key, value.clone());
         Ok(value)

@@ -1,6 +1,7 @@
 //! What a name can hold during a walk. Joining two values keeps only what is
 //! true for both.
 use super::*;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// Where an object lives relative to the inspected call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -107,6 +108,30 @@ pub(crate) struct Choice<'a> {
     pub open: bool,
 }
 
+/// How a promise settles, as far as it is certain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fate {
+    Open,
+    Fulfills,
+    Rejects,
+    Never,
+}
+impl Fate {
+    pub fn join(self, other: Self) -> Self {
+        match self == other {
+            true => self,
+            false => Fate::Open,
+        }
+    }
+    /// Code that can always fail has run before.
+    pub fn doubted(self) -> Self {
+        match self {
+            Fate::Fulfills => Fate::Open,
+            other => other,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum Kind<'a> {
     Unknown,
@@ -116,8 +141,8 @@ pub(crate) enum Kind<'a> {
     Array(Rc<Shape<'a>>),
     Map(Rc<Shape<'a>>),
     Set(Rc<Shape<'a>>),
-    /// The value it fulfills with. The flag tells that it certainly rejects.
-    Promise(Rc<Arg<'a>>, bool),
+    /// The value it fulfills with.
+    Promise(Rc<Arg<'a>>, Fate),
     /// The flag marks a declared type. A subclass may be behind it.
     Instance(Rc<ClassRef<'a>>, bool),
     /// Declared by a type that only names a shape.
@@ -129,6 +154,8 @@ pub(crate) enum Kind<'a> {
     Literal(Rc<Shape<'a>>),
     Namespace(String),
     External(String, String),
+    /// One of several objects of different kinds.
+    Either(Rc<Vec<Arg<'a>>>),
 }
 
 #[derive(Clone)]
@@ -187,9 +214,24 @@ impl Val<'_> {
 pub(super) const ALTERNATIVES: usize = 6;
 /// Functions that one value keeps apart.
 const MAX_CHOICES: usize = 16;
+/// Longest identity of a storage. Every copy of a value has its own.
+const MAX_ID: usize = 400;
+/// Contents that decide what an object depends on.
+const MAX_CONTENTS: usize = 1_000;
 
 /// Marks a source that may or may not differ between calls.
 pub(crate) const MAYBE: &str = "unknown stability of ";
+
+/// An identity of limited length. Different long names stay different.
+fn identity(id: String) -> String {
+    if id.len() <= MAX_ID {
+        return id;
+    }
+    let mut hash = DefaultHasher::new();
+    id.hash(&mut hash);
+    let end = (0..MAX_ID - 40).rev().find(|i| id.is_char_boundary(*i));
+    format!("{}…{:016x}", &id[..end.unwrap_or(0)], hash.finish())
+}
 
 #[derive(Clone)]
 pub(crate) struct Arg<'a> {
@@ -199,6 +241,8 @@ pub(crate) struct Arg<'a> {
     pub home: Home,
     /// False when several objects may be behind the name.
     pub exact: bool,
+    /// A declared type or a check tells that it is neither null nor undefined.
+    pub present: bool,
     /// Sources that differ between calls and flow into this value.
     pub fresh: BTreeSet<String>,
 }
@@ -209,17 +253,37 @@ impl<'a> Arg<'a> {
             id: String::new(),
             home: Home::Local,
             exact: true,
+            present: false,
             fresh: BTreeSet::new(),
         }
     }
+    /// Nothing is known, not even whether the next call gets the same.
     pub fn unknown() -> Self {
-        Self::new(Val::Unknown)
+        Self {
+            fresh: BTreeSet::from([format!("{MAYBE}a value")]),
+            ..Self::new(Val::Unknown)
+        }
     }
     pub fn object(kind: Kind<'a>, id: String, home: Home) -> Self {
         Self {
-            id,
+            id: identity(id),
             home,
             ..Self::new(Val::Object(kind))
+        }
+    }
+    /// A value of which only the storage is known.
+    pub fn stored(id: String, home: Home) -> Self {
+        Self {
+            id: identity(id),
+            home,
+            ..Self::new(Val::Unknown)
+        }
+    }
+    /// The objects that the value may be.
+    pub fn either(&self) -> Option<Rc<Vec<Self>>> {
+        match &self.val {
+            Val::Object(Kind::Either(all)) => Some(all.clone()),
+            _ => None,
         }
     }
     /// Same storage region, unknown shape.
@@ -229,7 +293,7 @@ impl<'a> Arg<'a> {
             id: if self.id.is_empty() {
                 String::new()
             } else {
-                format!("{}{name}", self.id)
+                identity(format!("{}{name}", self.id))
             },
             ..self.clone()
         }
@@ -240,15 +304,35 @@ impl<'a> Arg<'a> {
             _ => None,
         }
     }
-    fn shared(&self) -> Option<&Rc<Shape<'a>>> {
+    /// Properties or items that several names can share.
+    pub fn shared(&self) -> Option<&Rc<Shape<'a>>> {
         match &self.val {
             Val::Object(kind) => kind.shared(),
             _ => None,
         }
     }
-    /// A promise that certainly rejects.
+    /// How an await of the value ends.
+    pub fn fate(&self) -> Fate {
+        match &self.val {
+            Val::Object(Kind::Promise(_, fate)) => *fate,
+            Val::Object(Kind::Array(_) | Kind::Map(_) | Kind::Set(_)) => Fate::Fulfills,
+            _ if self.constant() => Fate::Fulfills,
+            _ => Fate::Open,
+        }
+    }
     pub fn rejects(&self) -> bool {
-        matches!(self.val, Val::Object(Kind::Promise(_, true)))
+        self.fate() == Fate::Rejects
+    }
+    /// Reading a property of it can throw.
+    pub fn doubtful(&self) -> bool {
+        let open = match &self.val {
+            Val::Unknown | Val::Rest | Val::Object(Kind::Unknown) => true,
+            Val::Object(Kind::Literal(_)) => !self.exact,
+            Val::Object(Kind::Either(all)) => all.iter().any(Self::doubtful),
+            _ => false,
+        };
+        let own = matches!(self.home, Home::Local | Home::Argument | Home::Unknown);
+        open && own && !self.present && self.nullish().is_none()
     }
     /// Size of its texts. Copies of a value have their own.
     pub fn weight(&self) -> usize {
@@ -280,6 +364,9 @@ impl<'a> Arg<'a> {
     }
     /// The value may be a function that was not found.
     pub fn callable(&self) -> bool {
+        if let Some(all) = self.either() {
+            return all.iter().any(Self::callable);
+        }
         matches!(
             self.val,
             Val::Unknown
@@ -312,6 +399,80 @@ impl<'a> Arg<'a> {
     pub fn exact_text(&self) -> bool {
         self.exact || matches!(self.val, Val::Object(Kind::Builtin))
     }
+    /// The kind of the object decides which code its members have.
+    fn dispatches(&self) -> bool {
+        matches!(
+            self.val,
+            Val::Object(
+                Kind::Instance(..)
+                    | Kind::Interface(..)
+                    | Kind::External(..)
+                    | Kind::Namespace(_)
+                    | Kind::Request(_)
+                    | Kind::Either(_)
+            )
+        )
+    }
+    /// The value is one of both objects.
+    fn one_of(self, other: Self, present: bool) -> Self {
+        let mut parts: Vec<Self> = vec![];
+        let home = self.home.max(other.home);
+        let fresh = self.fresh.clone();
+        for a in [self, other] {
+            let all = a
+                .either()
+                .map_or_else(|| vec![a.clone()], |all| all.to_vec());
+            for part in all {
+                let known = parts.iter_mut().find(|p| p.alike(&part));
+                match known {
+                    Some(known) => {
+                        // The same code. The object itself is another one.
+                        known.exact &= known.id == part.id && part.exact;
+                        if known.home < part.home {
+                            (known.id, known.home) = (part.id, part.home);
+                        }
+                        known.fresh.extend(part.fresh);
+                        known.present &= part.present;
+                    }
+                    None => parts.push(part),
+                }
+            }
+        }
+        if parts.len() == 1 {
+            let mut only = parts.pop().unwrap();
+            (only.exact, only.present) = (false, present);
+            only.fresh.extend(fresh);
+            return only;
+        }
+        let val = match parts.len() > ALTERNATIVES {
+            true => Val::Unknown,
+            false => Val::Object(Kind::Either(Rc::new(parts))),
+        };
+        Self {
+            exact: false,
+            home,
+            present,
+            fresh,
+            ..Self::new(val)
+        }
+    }
+    /// Members of both have the same code.
+    fn alike(&self, other: &Self) -> bool {
+        match (&self.val, &other.val) {
+            (Val::Object(Kind::Instance(a, x)), Val::Object(Kind::Instance(b, y))) => {
+                a.class.span == b.class.span && a.unit.path == b.unit.path && x == y
+            }
+            (Val::Object(Kind::Interface(a, x)), Val::Object(Kind::Interface(b, y))) => {
+                a.path == b.path && x == y
+            }
+            (Val::Object(Kind::External(a, x)), Val::Object(Kind::External(b, y))) => {
+                a == b && x == y
+            }
+            (Val::Object(Kind::Namespace(a)), Val::Object(Kind::Namespace(b))) => a == b,
+            (Val::Unknown, Val::Unknown) => self.id == other.id && self.home == other.home,
+            _ => self.identical(other),
+        }
+    }
     /// Provably the same value.
     pub fn identical(&self, other: &Self) -> bool {
         if let (Some(a), Some(b)) = (self.shared(), other.shared()) {
@@ -327,23 +488,59 @@ impl<'a> Arg<'a> {
             _ => !self.id.is_empty() && self.id == other.id && self.exact && other.exact,
         }
     }
-    /// What a value built from this one depends on. Sources that are merely
-    /// not known to be stable carry the mark MAYBE.
+    /// What a value built from this one depends on, its contents included.
+    /// Sources that are merely not known to be stable carry the mark MAYBE.
     pub fn sources(&self) -> BTreeSet<String> {
-        let mut out = self.fresh.clone();
+        let mut out = BTreeSet::new();
+        self.trace(&mut out, &mut HashSet::new(), &mut 0);
+        out
+    }
+    fn trace(
+        &self,
+        out: &mut BTreeSet<String>,
+        seen: &mut HashSet<*const Shape<'a>>,
+        count: &mut usize,
+    ) {
+        *count += 1;
+        out.extend(self.fresh.iter().cloned());
         let open = matches!(
             self.home,
             Home::Captured | Home::Receiver | Home::Module | Home::Global | Home::Unknown
         );
-        if open && !self.constant() && out.is_empty() {
-            let name = if self.id.is_empty() {
-                "a value"
-            } else {
-                &self.id
-            };
-            out.insert(format!("{MAYBE}{name}"));
+        let name = match self.id.is_empty() {
+            true => "a value",
+            false => &self.id,
+        };
+        if open {
+            // Its contents belong to the same storage.
+            if !self.constant() && self.fresh.is_empty() {
+                out.insert(format!("{MAYBE}{name}"));
+            }
+            return;
         }
-        out
+        match &self.val {
+            Val::Object(Kind::Promise(inner, _)) => return inner.trace(out, seen, count),
+            Val::Object(Kind::Either(all)) => {
+                return all.iter().for_each(|part| part.trace(out, seen, count));
+            }
+            // The fields of an object of this walk are not followed.
+            Val::Unknown | Val::Object(Kind::Unknown | Kind::Instance(..))
+                if self.home == Home::Local && !self.id.is_empty() && self.fresh.is_empty() =>
+            {
+                out.insert(format!("{MAYBE}{name}"));
+            }
+            _ => {}
+        }
+        let Some(shape) = self.shared().filter(|s| seen.insert(Rc::as_ptr(s))) else {
+            return;
+        };
+        shape.contents(out, &mut |value, out| {
+            if *count < MAX_CONTENTS {
+                value.trace(out, seen, count);
+            } else {
+                out.insert(format!("{MAYBE}{name}"));
+            }
+        });
     }
     pub fn describe(&self) -> Option<String> {
         Some(match &self.val {
@@ -399,6 +596,8 @@ impl<'a> Arg<'a> {
         Some(out)
     }
     pub fn join(mut self, other: Self) -> Self {
+        let there = |a: &Self| a.present || a.nullish() == Some(false);
+        let present = there(&self) && there(&other);
         self.fresh.extend(other.fresh.iter().cloned());
         let same = match (&self.val, &other.val) {
             (Val::Undefined, Val::Undefined) | (Val::Null, Val::Null) => true,
@@ -422,13 +621,14 @@ impl<'a> Arg<'a> {
                 id: String::new(),
                 home: self.home.max(other.home),
                 exact: false,
+                present,
                 fresh: self.fresh,
             };
         }
         // An await treats any other value as a promise that fulfills with it.
         let settled = |a: &Self| match &a.val {
-            Val::Object(Kind::Promise(inner, rejects)) => ((**inner).clone(), *rejects),
-            _ => (a.clone(), false),
+            Val::Object(Kind::Promise(inner, fate)) => ((**inner).clone(), *fate),
+            _ => (a.clone(), a.fate()),
         };
         let promise = |a: &Self| matches!(a.val, Val::Object(Kind::Promise(..)));
         if promise(&self) || promise(&other) {
@@ -437,10 +637,13 @@ impl<'a> Arg<'a> {
                 exact: false,
                 home: self.home.max(other.home),
                 fresh: self.fresh,
-                ..Self::new(Val::Object(Kind::Promise(Rc::new(a.join(b)), x && y)))
+                ..Self::new(Val::Object(Kind::Promise(Rc::new(a.join(b)), x.join(y))))
             };
         }
         let absent = |a: &Self| matches!(a.val, Val::Undefined | Val::Null);
+        if !absent(&self) && !absent(&other) && (self.dispatches() || other.dispatches()) {
+            return self.one_of(other, present);
+        }
         // Either object may be the one, so both have to agree on a property. A
         // list without known items adds nothing to an unknown value.
         let shapes = match (self.shared(), other.shared()) {
@@ -458,6 +661,13 @@ impl<'a> Arg<'a> {
             }
             _ => None,
         });
+        // Both have no code of their own, or nothing tells that they do not.
+        let text = |a: &Self| {
+            let known = matches!(a.val, Val::Bool(_) | Val::Num(_) | Val::Str(_));
+            known || matches!(a.val, Val::Object(Kind::Builtin))
+        };
+        let plain = text(&self) && text(&other);
+        let vague = !absent(&self) && !absent(&other) && text(&self) != text(&other);
         let mut kept = if absent(&self) || (other.home > self.home && !absent(&other)) {
             Self {
                 fresh: self.fresh,
@@ -467,13 +677,16 @@ impl<'a> Arg<'a> {
             self
         };
         kept.exact = false;
+        kept.present = present;
         let both = shapes.zip(kind.or_else(|| match &kept.val {
             Val::Object(kind) => kind.shared().map(|_| kind.clone()),
             _ => None,
         }));
         if let Some(((a, b), kind)) = both {
             kept.val = Val::Object(kind.with(Rc::new(Shape::one_of([&a, &b]))));
-        } else if !matches!(kept.val, Val::Object(_) | Val::Func(_) | Val::Any(_)) {
+        } else if plain {
+            kept.val = Val::Object(Kind::Builtin);
+        } else if vague || !matches!(kept.val, Val::Object(_) | Val::Func(_) | Val::Any(_)) {
             kept.val = Val::Unknown;
         }
         kept

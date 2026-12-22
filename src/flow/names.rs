@@ -30,11 +30,7 @@ impl<'a> Engine<'a, '_, '_> {
                 // The function around may have written it in the meantime.
                 let home = arg.home;
                 let id = id.name.to_string();
-                return Ok(arg.join(Arg {
-                    id,
-                    home,
-                    ..Arg::unknown()
-                }));
+                return Ok(arg.join(Arg::stored(id, home)));
             }
             return Ok(arg);
         }
@@ -74,12 +70,21 @@ impl<'a> Engine<'a, '_, '_> {
             return;
         }
         let (home, id, link) = (input.home, input.id.clone(), input.site.clone());
-        if !self.inputs.iter().any(|i| i.id == id) && self.inputs.len() < 64 {
-            self.inputs.push(input);
-        }
+        self.influence(&input);
         if let Some(step) = self.emit(cx, "read", "proven", "nonlocal read", link) {
             step.scope = Some(home);
             step.data.insert("resource".into(), json!(id));
+        }
+    }
+
+    /// Every input is listed once. More of them than fit stay unknown.
+    pub(super) fn influence(&mut self, input: &Input<'a>) {
+        if self.inputs.iter().any(|i| i.id == input.id) {
+            return;
+        }
+        match self.inputs.len() < MAX_INPUTS {
+            true => self.inputs.push(input.clone()),
+            false => self.limited = true,
         }
     }
 
@@ -167,6 +172,8 @@ impl<'a> Engine<'a, '_, '_> {
             let reason = "uses a property of an absent value";
             self.emit(cx, "error", "inferred", reason, link);
             self.path.leave(Exit::Throw);
+        } else if object.doubtful() {
+            self.risk();
         }
         absent
     }
@@ -182,6 +189,12 @@ impl<'a> Engine<'a, '_, '_> {
     ) -> Result<Arg<'a>> {
         if self.absent(f, object, span, cx) {
             return Ok(Arg::unknown());
+        }
+        if let Some(parts) = object.either() {
+            let text = compact(f.unit.slice(span), 60);
+            return self.each_part(&parts, &text, cx, |e, part, cx| {
+                e.get(f, part, name, span, cx)
+            });
         }
         self.receiver_read(f, object, name, span, cx);
         match &object.val {
@@ -246,7 +259,7 @@ impl<'a> Engine<'a, '_, '_> {
         span: Span,
         cx: &Cx,
     ) {
-        let id = format!("{}.{name}", object.id);
+        let id = object.part(&format!(".{name}")).id;
         if matches!(id.as_str(), "process.env" | "import.meta.env") {
             return;
         }
@@ -502,6 +515,18 @@ impl<'a> Engine<'a, '_, '_> {
         if self.absent(f, &object, m.span(), cx) {
             return Ok(());
         }
+        if let Some(parts) = object.either() {
+            let text = compact(f.unit.slice(m.span()), 60);
+            self.each_part(&parts, &text, cx, |e, part, cx| {
+                let place = Place::Member(m, part.clone(), name.clone());
+                e.store(f, place, value.clone(), kind, span, cx)?;
+                Ok(Arg::new(Val::Undefined))
+            })?;
+            return Ok(());
+        }
+        if object.shared().is_some_and(|shape| shape.is_frozen()) {
+            self.risk();
+        }
         if let Some(items) = object.items() {
             items.publish();
             self.hold(items, &value);
@@ -519,6 +544,10 @@ impl<'a> Engine<'a, '_, '_> {
                 self.accessor(c, &object, &[value], link, cx)?;
                 return Ok(());
             }
+            if setters.is_empty() && name.as_ref().is_none_or(|n| shape.has_getter(n)) {
+                // Modules are strict. There a write without a setter throws.
+                self.risk();
+            }
             for c in &setters {
                 let link = self.link(&f.unit, span);
                 let inner = cx.guarded("the object has this accessor");
@@ -528,8 +557,14 @@ impl<'a> Engine<'a, '_, '_> {
                 })?;
             }
             self.epoch += 1;
+            if object.home != Home::Local {
+                self.settle_in(&mut value, &object, name.as_deref().unwrap_or("[]"));
+            }
             match &name {
-                None => shape.blur(),
+                None => {
+                    shape.blur();
+                    shape.mix(value.sources());
+                }
                 Some(name) => {
                     let certain = self.certain(shape, cx);
                     shape.write(name.as_str().into(), value.clone(), certain)
@@ -549,6 +584,9 @@ impl<'a> Engine<'a, '_, '_> {
                 self.enter_call(&def, None, Some(object), &[value], link, cx, Use::Discarded)?;
                 return Ok(());
             }
+        }
+        if let Some(name) = &name {
+            self.replace_member(&object, name, &value);
         }
         // A callback stored on a surviving object runs later.
         if object.home != Home::Local {
@@ -611,6 +649,7 @@ impl<'a> Engine<'a, '_, '_> {
             Home::Module => format!("{}::{}", f.unit.path, id.name),
             _ => id.name.to_string(),
         };
+        let resource = Arg::stored(resource, home).id;
         if let Some(step) = self.emit(cx, kind, "proven", "write in source", link) {
             step.scope = Some(home);
             step.data.insert("target".into(), json!(id.name.as_str()));
@@ -636,7 +675,7 @@ impl<'a> Engine<'a, '_, '_> {
     ) {
         let link = self.link(&f.unit, span);
         let resource = match name {
-            Some(name) if !object.id.is_empty() => format!("{}.{name}", object.id),
+            Some(name) => object.part(&format!(".{name}")).id,
             _ => object.id.clone(),
         };
         let evidence = if kind.starts_with("mutation.") && object.home != Home::Unknown {

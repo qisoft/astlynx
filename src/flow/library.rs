@@ -1,5 +1,22 @@
 //! What platform objects and installed packages do.
-use super::{builtin::Method, calls::Call, promise::promise_of, walk::Use, *};
+use super::{builtin::Method, calls::Call, members::of_class, promise::promise_of, walk::Use, *};
+
+/// Objects inside of objects that a copy or a text includes.
+const MAX_SERIALIZED: usize = 32;
+
+/// Functions of the platform that throw for some values.
+fn throwing(path: &str, args: &[Arg]) -> bool {
+    match path {
+        "JSON.parse" | "decodeURI" | "decodeURIComponent" | "BigInt" | "atob" | "URL"
+        | "RegExp" | "structuredClone" => true,
+        // Only an object can contain itself.
+        "JSON.stringify" => {
+            let plain = |a: &Arg| a.constant() || matches!(a.val, Val::Object(Kind::Builtin));
+            !args.first().is_none_or(plain)
+        }
+        _ => false,
+    }
+}
 
 impl<'a> Engine<'a, '_, '_> {
     pub(super) fn builtin(
@@ -145,8 +162,13 @@ impl<'a> Engine<'a, '_, '_> {
         let cx = cx.repeated(false);
         let returned = self.again(|e| match &a.val {
             Val::Func(c) => {
-                let this = c.receiver(this);
-                e.callback_on(call, c, this, args, &cx).map(Some)
+                // It takes the place of the object that has the method.
+                let this = match this.filter(|_| !(c.fixed || c.def.call.arrow())) {
+                    None => c.receiver(None),
+                    given => given.cloned(),
+                };
+                let usage = Use::Value;
+                e.callback_on(call, c, this, args, &cx, usage).map(Some)
             }
             // A text or a plain value takes the place of an optional one.
             _ if required || a.callable() => e.unknown_callback(call, a, &cx).map(|()| None),
@@ -267,16 +289,31 @@ impl<'a> Engine<'a, '_, '_> {
         };
         match kind.as_str() {
             "" => {
-                let reads = ["Object.values", "Object.entries", "JSON.stringify"];
-                if reads.contains(&path) || path == "structuredClone" {
-                    if let Some(value) = call.arg(0) {
-                        self.enumerate(call, value, cx)?;
-                        if path == "JSON.stringify" {
-                            self.own_json(call, value, cx)?;
-                        }
-                    }
-                }
                 let mut out = call.plain();
+                let first = self.steps.len();
+                match (path, call.arg(0)) {
+                    ("Object.values" | "Object.entries", Some(value)) => {
+                        self.enumerate(call, value, cx)?
+                    }
+                    ("JSON.stringify", Some(value)) => {
+                        // A replacer can leave out any part.
+                        let replacer = call.arg(1).filter(|a| a.nullish() != Some(true));
+                        let cx = match replacer {
+                            Some(_) => &cx.guarded("the replacer keeps this part"),
+                            None => cx,
+                        };
+                        let written = self.serialize(call, value, true, cx, &mut vec![])?;
+                        out.fresh.extend(written);
+                    }
+                    ("structuredClone", Some(value)) => {
+                        let copied = self.serialize(call, value, false, cx, &mut vec![])?;
+                        out.fresh.extend(copied);
+                    }
+                    _ => {}
+                }
+                if throwing(path, &call.args) {
+                    self.risk();
+                }
                 match path {
                     "Object.keys" | "Object.values" | "Object.entries" | "Array.from"
                     | "Array.of" => {
@@ -314,6 +351,8 @@ impl<'a> Engine<'a, '_, '_> {
                         let parses = path == "JSON.parse";
                         let args = [Arg::unknown(), Arg::unknown()];
                         let value = self.each_item(call, call.arg(1), None, &args, false, cx)?;
+                        // It runs in turn with the getters.
+                        self.grouped(first, control::ROUND);
                         out.fresh.extend(value.into_iter().flat_map(|v| v.fresh));
                         if parses {
                             out.val = Val::Unknown;
@@ -321,6 +360,7 @@ impl<'a> Engine<'a, '_, '_> {
                     }
                     "Object.freeze" | "Object.seal" => {
                         if let Some(a) = call.arg(0) {
+                            a.shared().iter().for_each(|shape| shape.freeze());
                             out = a.clone();
                         }
                     }
@@ -338,7 +378,8 @@ impl<'a> Engine<'a, '_, '_> {
                     }
                     "Promise.resolve" => {
                         out = call.arg(0).cloned().unwrap_or_else(Arg::unknown);
-                        out = promise_of(out, false);
+                        let fate = out.fate();
+                        out = promise_of(out, fate);
                     }
                     "Promise.reject" => {
                         let caught = cx.caught && matches!(call.usage, Use::Awaited | Use::Joined);
@@ -347,14 +388,14 @@ impl<'a> Engine<'a, '_, '_> {
                             ..cx.clone()
                         };
                         self.effect(call, &inner, "error", "proven", "rejected promise");
-                        out = promise_of(Arg::unknown(), true);
+                        out = promise_of(Arg::unknown(), Fate::Rejects);
                     }
                     _ if path.starts_with("Promise.") => {
                         let inner = Arg {
                             fresh: call.fresh(),
                             ..Arg::unknown()
                         };
-                        out = promise_of(inner, path == "Promise.all" && self.all_of(call));
+                        out = promise_of(inner, self.settled_list(call, path));
                     }
                     "structuredClone" => {
                         out.val = Val::Unknown;
@@ -378,6 +419,8 @@ impl<'a> Engine<'a, '_, '_> {
                 if let Some(shape) = shape {
                     self.epoch += 1;
                     shape.blur();
+                    let sources = call.args.iter().skip(1).flat_map(Arg::sources);
+                    shape.mix(sources.collect::<Vec<_>>());
                 }
                 let link = call.link.clone();
                 if let Some(step) = self.emit(
@@ -400,7 +443,7 @@ impl<'a> Engine<'a, '_, '_> {
                 self.escape(call, cx)?;
                 let mut reply = call.opaque();
                 reply.val = Val::Object(Kind::Builtin);
-                Ok(Some(promise_of(reply, false)))
+                Ok(Some(promise_of(reply, Fate::Open)))
             }
             "log" | "timer" | "process" => {
                 self.effect(call, cx, &kind, "inferred", "built-in");
@@ -440,24 +483,114 @@ impl<'a> Engine<'a, '_, '_> {
         Ok(())
     }
 
-    /// A serialized object can supply its own text.
-    fn own_json(&mut self, call: &Call<'a>, value: &Arg<'a>, cx: &Cx) -> Result<()> {
-        let Val::Object(Kind::Literal(_)) = &value.val else {
-            return Ok(());
-        };
-        match self.member(value, "toJSON").val {
-            Val::Func(c) if value.exact => {
-                self.callback_on(call, &c, Some(value.clone()), &[], cx)?;
-            }
-            Val::Func(c) => {
-                let inner = cx.guarded("the object has this method");
-                self.aside(&value.sources(), |e| {
-                    e.callback_on(call, &c, Some(value.clone()), &[], &inner)
-                })?;
-            }
-            _ => {}
+    /// Copy or print a value with everything in it. Its getters run, and an
+    /// object can supply something else for a text. Returns what the values
+    /// from its own code depend on.
+    fn serialize(
+        &mut self,
+        call: &Call<'a>,
+        value: &Arg<'a>,
+        text: bool,
+        cx: &Cx,
+        around: &mut Vec<*const Shape<'a>>,
+    ) -> Result<BTreeSet<String>> {
+        let mut fresh = BTreeSet::new();
+        if self.path.dead {
+            return Ok(fresh);
         }
-        Ok(())
+        self.work += 1;
+        if around.len() > MAX_SERIALIZED || self.work > MAX_WORK {
+            self.limited = true;
+            return Ok(fresh);
+        }
+        let sources = value.sources();
+        let certain = value.exact || !matches!(value.val, Val::Object(_));
+        let inner = match certain {
+            true => cx.clone(),
+            false => cx.guarded("this object is the value"),
+        };
+        let own = match &value.val {
+            Val::Object(Kind::Literal(_) | Kind::Instance(..)) if text => {
+                self.member(value, "toJSON").val
+            }
+            _ => Val::Undefined,
+        };
+        if let Val::Func(c) = &own {
+            let this = Some(value.clone());
+            let mut given = Arg::unknown();
+            let before = self.path.clone();
+            let end = self.arm(&before, &sources, |e| {
+                given = e.callback_on(call, c, this, &[], &inner, Use::Value)?;
+                Ok(())
+            })?;
+            if certain && end.fails() {
+                self.path.leave(Exit::Throw);
+                return Ok(fresh);
+            }
+            fresh.extend(given.sources());
+            // The result has no second chance to replace itself.
+            fresh.extend(self.serialize_parts(call, &given, text, &inner, around)?);
+            if certain {
+                return Ok(fresh);
+            }
+        } else if matches!(own, Val::Any(_)) {
+            self.unknown_callback(call, &Arg::new(own), &inner)?;
+        }
+        fresh.extend(self.serialize_parts(call, value, text, &inner, around)?);
+        Ok(fresh)
+    }
+
+    fn serialize_parts(
+        &mut self,
+        call: &Call<'a>,
+        value: &Arg<'a>,
+        text: bool,
+        cx: &Cx,
+        around: &mut Vec<*const Shape<'a>>,
+    ) -> Result<BTreeSet<String>> {
+        let mut fresh = BTreeSet::new();
+        let shape = match &value.val {
+            Val::Object(Kind::Literal(shape) | Kind::Array(shape)) => shape.clone(),
+            Val::Object(Kind::Map(shape) | Kind::Set(shape)) if !text => shape.clone(),
+            _ => return Ok(fresh),
+        };
+        if around.contains(&Rc::as_ptr(&shape)) {
+            // A text cannot contain itself.
+            if text {
+                self.risk();
+            }
+            return Ok(fresh);
+        }
+        around.push(Rc::as_ptr(&shape));
+        let cx = match value.items().is_some() && self.every_item(value).is_none() {
+            true => &cx.repeated(false),
+            false => cx,
+        };
+        for name in shape.names() {
+            let getters = shape.getters(&name);
+            let known = value.exact && !shape.is_loose() && getters.len() == 1;
+            for c in &getters {
+                let link = call.link.clone();
+                let given = if known {
+                    self.accessor(c, value, &[], link, cx)?
+                } else {
+                    let inner = cx.guarded("the object has this accessor");
+                    self.aside(&value.sources(), |e| {
+                        e.accessor(c, value, &[], link, &inner)
+                    })?
+                };
+                fresh.extend(given.sources());
+                fresh.extend(self.serialize(call, &given, text, cx, around)?);
+            }
+            if let Some(part) = shape
+                .prop(&name)
+                .filter(|p| p.shared().is_some() || of_class(p))
+            {
+                fresh.extend(self.serialize(call, &part, text, cx, around)?);
+            }
+        }
+        around.pop();
+        Ok(fresh)
     }
 
     /// Copied properties run the setters of the target.

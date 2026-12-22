@@ -225,9 +225,10 @@ Make `charge` (src/payments.ts) safe to repeat for the same order and amount. Ch
 [task.test]
 code = '''
 import { charge, refund } from './src/payments'
-const keys = []
-globalThis.fetch = async (_u, init) => { keys.push(init.headers['idempotency-key']); return new Response('{"id":"c","amount":1}') }
+const keys = [], sent = []
+globalThis.fetch = async (url, init) => { keys.push(init.headers['idempotency-key']); sent.push([init.method, new URL(url).pathname, JSON.parse(init.body)]); return new Response('{"id":"c","amount":1}') }
 const key = async (f) => { keys.length = 0; await f(); equal(keys.length, 1); return keys[0] }
+await check('requests', async () => { await charge('o', 5); await refund('p', 6); equal(sent, [['POST', '/charges', { orderId: 'o', amount: 5 }], ['POST', '/refunds', { orderId: 'p', amount: 6 }]]) }, true)
 await check('repeat', async () => { const a = await key(() => charge('o', 5)); equal(typeof a, 'string'); equal(await key(() => charge('o', 5)), a) }, true)
 await check('other order', async () => equal(await key(() => charge('o', 5)) === await key(() => charge('p', 5)), false), true)
 await check('other amount', async () => equal(await key(() => charge('o', 5)) === await key(() => charge('o', 6)), false), true)
@@ -244,6 +245,14 @@ new = "stableKey('charge', orderId, String(amount))"
 file = "src/payments.ts"
 old = "nextId('charge')"
 new = "stableKey(orderId, String(amount))"
+[[task.mutant]]
+file = "src/payments.ts"
+old = "'/charges', { orderId, amount }, nextId('charge')"
+new = "'/refunds', { orderId, amount }, stableKey('charge', orderId, String(amount))"
+[[task.mutant]]
+file = "src/payments.ts"
+old = "'/charges', { orderId, amount }, nextId('charge')"
+new = "'/charges', { orderId }, stableKey('charge', orderId, String(amount))"
 
 [[task]]
 id = "d08-stale-quote"

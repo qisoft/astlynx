@@ -134,8 +134,10 @@ impl<'a> Engine<'a, '_, '_> {
         Ok(())
     }
 
-    pub(super) fn snapshot(&self, f: &Rc<Frame<'a>>) -> HashMap<SymbolId, Arg<'a>> {
-        f.binds.borrow().clone()
+    pub(super) fn snapshot(&mut self, f: &Rc<Frame<'a>>) -> HashMap<SymbolId, Arg<'a>> {
+        let binds = f.binds.borrow();
+        self.work += binds.len() / 16;
+        binds.clone()
     }
     pub(super) fn swap(
         &self,
@@ -212,6 +214,10 @@ impl<'a> Engine<'a, '_, '_> {
         value: Option<Arg<'a>>,
         cx: &Cx,
     ) -> Result<()> {
+        let mut value = value;
+        if let (Some(value), Some(t)) = (&mut value, &pattern.type_annotation) {
+            value.present |= types::definite(&t.type_annotation);
+        }
         match &pattern.kind {
             BindingPatternKind::BindingIdentifier(id) => {
                 let Some(symbol) = id.symbol_id.get() else {

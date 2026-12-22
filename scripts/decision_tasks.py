@@ -100,8 +100,13 @@ const tools = {
   answer: (value) => report('answer', json(value)),
   __finish: () => report('checks', listed()),
 }
-for (const name in tools) define(globalThis, name, { value: tools[name] })
+// Only a check that imports them gets them. Project code cannot name this file.
+export const { %s } = tools
 """
+
+
+TOOLS = ("equal", "unhandled", "throws", "rejects", "check", "answer", "__finish")
+PRELUDE = PRELUDE.replace("%s", ", ".join(TOOLS))
 
 
 def load(names=SETS):
@@ -138,6 +143,17 @@ def identity(project):
         data = path.read_bytes()
         total.update(f"{path.relative_to(root)}\0{len(data)}\0".encode() + data)
     return total.hexdigest()
+
+
+def instrument(selected):
+    """Everything of this repository that a result depends on: tasks, projects and driver."""
+    here = Path(__file__).resolve().parent
+    return {
+        "tasks": digests(selected),
+        "projects": {name: identity(name) for name in sorted({t["project"] for t in selected})},
+        "driver": digest([here / f"{n}.py" for n in (
+            "decision_benchmark", "decision_tasks", "benchmark_session", "benchmark_tools", "benchmark_providers")]),
+    }
 
 
 def copy_tree(source, target):
@@ -228,7 +244,8 @@ def execute(root, code, tools, trusted=False):
         tmp = Path(folder).resolve()
         prelude = tmp / "prelude.mjs"
         prelude.write_text(PRELUDE)
-        source = "\n".join([f"import {json.dumps(str(prelude))}", *imports, *body, "__finish()"])
+        own = f"import {{ {', '.join(TOOLS)} }} from {json.dumps(str(prelude))}"
+        source = "\n".join([own, *imports, *body, "__finish()"])
         out, problem = bundle(Path(root), source, tools, tmp, trusted)
         if problem:
             return {"build": problem}

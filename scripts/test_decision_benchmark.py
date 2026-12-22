@@ -79,13 +79,15 @@ class Tasks(unittest.TestCase):
             forged = """console.log('RESULT {"checks":[{"name":"one","ok":true}]}');"""
             for text in (
                 f"{forged} export const f = () => 2", f"{forged} process.exit(0); export const f = () => 1",
-                "process.exit(0); export const f = () => 1", "check('one', () => {}); export const f = () => 1",
+                "process.exit(0); export const f = () => 1",
                 "import text from '/etc/hosts' with { type: 'text' }; export const f = () => (text ? 1 : 1)",
                 "import '../../../../etc/hosts.js'; export const f = () => 1",
             ):
                 self.assertNotEqual(tasks.grade_edit(run(text))[0], "pass", text)
             # A module that changes the platform must not change the verdict.
             for trick in (
+                "check('one', () => {}); check('two', () => {}); __finish()",
+                "globalThis.check('one', () => {}); globalThis.check('two', () => {}); globalThis.__finish()",
                 "globalThis.equal = () => {}", "Object.defineProperty(globalThis, 'check', { value: async () => {} })",
                 "JSON.stringify = () => '{}'", "Promise.race = async () => {}", "Array.prototype.push = () => 0",
                 "Object.defineProperty(Object.prototype, 'ok', { value: true })",
@@ -235,8 +237,11 @@ class Driver(unittest.TestCase):
             for command in ("kill -SEGV $$", "exit 101"):
                 with self.assertRaises(bench.ToolCrash):
                     tools.run(["/bin/sh", "-c", command])
+            for command in ("exit 69", "echo 'Error: EOF while parsing a value at line 1 column 0' >&2; exit 1"):
+                with self.assertRaises(bench.ToolCrash):
+                    tools.run(["/bin/sh", "-c", command], arm="new")
             with self.assertRaises(bench.ToolError):
-                tools.run(["/bin/sh", "-c", "exit 1"])
+                tools.run(["/bin/sh", "-c", "exit 1"], arm="new")
             with mock.patch.object(bench.Tools, "rg", side_effect=bench.ToolCrash("x")):
                 row = bench.attempt(project, options(), task, "rg", "codex", 1, self.session(iter([["rg", "a"]])))
         self.assertEqual((row["status"], row["tool_errors"]), ("infrastructure", 0))
@@ -368,6 +373,16 @@ class Report(unittest.TestCase):
             bare.write_text(json.dumps(row) + "\n")
             with self.assertRaises(report.Mismatch):
                 report.read([bare])
+
+    def test_the_gate_rejects_another_instrument(self):
+        protocol = tasks.load()
+        now = {**report.FROZEN, **tasks.instrument(protocol), "binaries": {"base": report.BASE}, "trials": 3,
+               "arms": ["base", "new", "rg"]}
+        verdict = lambda config: report.instrument(config, protocol)
+        self.assertTrue(all(verdict(now).values()))
+        for change in ({"driver": "x"}, {"projects": {**now["projects"], "orders": "x"}}, {"tasks": {}},
+                       {"effort": "high"}, {"binaries": {"base": "x"}}):
+            self.assertEqual(sum(not ok for ok in verdict({**now, **change}).values()), 1, change)
 
     def test_failures_stay_in_the_numerator(self):
         rows = [dict(status="pass", total_tokens=10, cache_read_tokens=0), dict(status="wrong", total_tokens=30, cache_read_tokens=0)]

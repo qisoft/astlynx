@@ -35,7 +35,10 @@ for (const call of CALLS) {
   let result, failed = false;
   try { result = call() } catch { failed = true }
   Array.prototype.push = push;
-  runs.push({result: typeof result === 'function' ? 'function' : result, failed, log: [...log],
+  const own = [...log];
+  // A returned callback can run any number of times. Two are enough to see it.
+  if (typeof result === 'function') { result(); result() }
+  runs.push({result: typeof result === 'function' ? 'function' : result, failed, log: own, all: [...log],
     targets: targets.size});
 }
 console.log(JSON.stringify(runs));
@@ -67,6 +70,11 @@ def bounds(runs, kind):
     return [min(counts), max(counts)]
 
 
+def repeats(runs, kind):
+    """No limit can be observed, but some call or its callback must do it more than once."""
+    return any(sum(e[0] == kind for e in r["all"]) > 1 for r in runs if not r["failed"])
+
+
 def truth(variant, runs):
     """What the executed calls show for each expected fact."""
     expect, found = variant["expect"], {}
@@ -77,8 +85,9 @@ def truth(variant, runs):
             found[key] = any(e[0] == "clock" for r in runs for e in r["log"])
         elif key in ("sends", "writes"):
             low, high = bounds(runs, key[:-1])
-            # An unbounded count cannot be observed. The rest must be exact.
-            found[key] = [low, -1 if want[1] == -1 and high >= want[0] else high]
+            if want[1] == -1 and repeats(runs, key[:-1]):
+                high = -1
+            found[key] = [low, high]
         elif key == "same_target":
             found[key] = runs[0]["targets"] == 1
         elif key == "order":

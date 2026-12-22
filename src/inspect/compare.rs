@@ -226,7 +226,7 @@ impl graph::Graph<'_> {
             "signature":d["detail"],
             "effects":kinds,
             "sequence":list("sequence",&["kind","owner","expr","certain","repeats","condition","timing","caught",
-                "scope","resource","method","url","identity","varies_with","may_vary_with","transaction"]),
+                "scope","resource","method","url","identity","varies_with","may_vary_with","transaction","via","arguments"]),
             "inputs":list("inputs",&["name","scope","stable","reason"]),
             "properties":properties,
             "state":races,

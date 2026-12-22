@@ -253,7 +253,7 @@ name = "values that change on the way"
 symbol = "run"
 [[pair.variant]]
 source = "function run(n:number){let ready=false;for(let i=0;i<n;i++){if(ready)db.insert(1);ready=true}}"
-calls = ["run(1)", "run(2)"]
+calls = ["run(1)", "run(3)"]
 expect = { writes = [0, -1] }
 [[pair.variant]]
 source = "function run(x:boolean){let on=true;if(x)on=false;if(on)db.insert(1)}"

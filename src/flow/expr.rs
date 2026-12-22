@@ -282,9 +282,12 @@ impl<'a> Engine<'a, '_, '_> {
             }
             Expression::UpdateExpression(u) => {
                 let place = self.place(f, &u.argument, cx)?;
-                self.read_place(f, &place, cx)?;
-                self.store(f, place, Arg::unknown(), "mutation.increment", u.span, cx)?;
-                Arg::unknown()
+                let old = self.read_place(f, &place, cx)?;
+                let mut next = Arg::new(Val::Unknown);
+                next.fresh = old.sources();
+                let kind = "mutation.increment";
+                self.store(f, place, next.clone(), kind, u.span, cx)?;
+                next
             }
             Expression::UnaryExpression(u) => {
                 if u.operator == UnaryOperator::Delete {
@@ -440,8 +443,11 @@ impl<'a> Engine<'a, '_, '_> {
                 let value = self.used(f, &a.argument, cx, Use::Awaited)?;
                 let link = self.link(&f.unit, a.span);
                 self.emit(cx, "await", "proven", "suspends", link);
-                if value.rejects() {
-                    self.path.leave(Exit::Throw);
+                self.suspend();
+                match value.fate() {
+                    Fate::Rejects => self.path.leave(Exit::Throw),
+                    Fate::Never => self.path.dead = true,
+                    _ => {}
                 }
                 flat(value)
             }
@@ -451,6 +457,7 @@ impl<'a> Engine<'a, '_, '_> {
                 }
                 let link = self.link(&f.unit, y.span);
                 self.emit(cx, "await", "proven", "yields", link);
+                self.suspend();
                 Arg::unknown()
             }
             Expression::ChainExpression(c) => match &c.expression {
@@ -495,11 +502,16 @@ impl<'a> Engine<'a, '_, '_> {
         let mut out = self.fresh_object(f, Kind::Array(items.clone()), a.span, "array");
         let start = self.steps.len();
         let group = self.activation();
+        let several =
+            |e: &ArrayExpressionElement| matches!(e, ArrayExpressionElement::SpreadElement(_));
+        let overlaps = self.overlaps;
+        self.overlaps |= overlap && (a.elements.len() > 1 || a.elements.iter().any(several));
         for (i, item) in a.elements.iter().enumerate() {
             let first = self.steps.len();
             let value = match item {
                 ArrayExpressionElement::SpreadElement(s) => {
                     let list = self.expr(f, &s.argument, cx)?;
+                    self.absent(f, &list, s.span, cx);
                     self.hold_items(&items, &list);
                     list
                 }
@@ -520,6 +532,7 @@ impl<'a> Engine<'a, '_, '_> {
                 }
             }
         }
+        self.overlaps = overlaps;
         if overlap {
             self.interleave(start);
         }
@@ -536,6 +549,7 @@ impl<'a> Engine<'a, '_, '_> {
         let (late, first): (Vec<_>, Vec<_>) = all.into_iter().partition(|s| s.late);
         self.steps.extend(first);
         self.steps.extend(late);
+        self.risks.iter_mut().for_each(|r| *r = (*r).min(from));
         self.handed.retain(|(_, _, range)| range.end <= from);
     }
 
@@ -583,6 +597,9 @@ impl<'a> Engine<'a, '_, '_> {
             return Ok(());
         }
         let value = self.expr(f, list, cx)?;
+        if self.absent(f, &value, list.span(), cx) {
+            return Ok(());
+        }
         // Their positions are unknown, so no parameter can hold them.
         for (_, item) in value.items().map(|i| i.entries()).unwrap_or_default() {
             self.release(&item, "callback", cx, 0)?;

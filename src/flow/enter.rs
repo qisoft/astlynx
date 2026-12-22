@@ -16,6 +16,9 @@ impl<'a> Engine<'a, '_, '_> {
             format!("{}:{}::{}", call.link.at(), call.link.column, class.name),
             Home::Local,
         );
+        // Its fields can keep any of them.
+        let fresh = call.args.iter().flat_map(Arg::sources).collect();
+        let this = Arg { fresh, ..this };
         self.initialize(call, &class, &this, cx, 0)?;
         Ok(this)
     }
@@ -176,7 +179,12 @@ impl<'a> Engine<'a, '_, '_> {
         self.contract(&def.name, cx, link.clone());
         // What decides about this call decides about its writes as well.
         let control = self.path.written();
-        let state = format!("{} {} {control:?}", self.epoch, self.here.era);
+        let around = self.overlaps;
+        self.overlaps |= matches!(usage, Use::Value | Use::Discarded);
+        let state = format!(
+            "{} {} {} {control:?}",
+            self.epoch, self.here.era, self.overlaps
+        );
         let key = signature(def, scope.as_ref(), this.as_ref(), args, state);
         // Decisions of a repeated call are made anew.
         let mut shift = 0;
@@ -190,6 +198,7 @@ impl<'a> Engine<'a, '_, '_> {
             None => {
                 if self.stack.len() > MAX_DEPTH || self.frames >= MAX_FRAMES {
                     self.limited = true;
+                    self.overlaps = around;
                     self.emit(cx, "dispatch", "unknown", "analysis depth limit", link);
                     return Ok(Arg::unknown());
                 }
@@ -209,6 +218,7 @@ impl<'a> Engine<'a, '_, '_> {
                 let path = Path::under(control.clone());
                 let path = std::mem::replace(&mut self.path, path);
                 let handed = std::mem::take(&mut self.handed);
+                let risks = std::mem::take(&mut self.risks);
                 self.stack.push(id.clone());
                 self.owner.push(def.name.clone());
                 let gates = std::mem::take(&mut self.gates);
@@ -228,6 +238,7 @@ impl<'a> Engine<'a, '_, '_> {
                 let inputs = std::mem::replace(&mut self.inputs, inputs);
                 let path = std::mem::replace(&mut self.path, path);
                 self.handed = handed;
+                let risks = std::mem::replace(&mut self.risks, risks);
                 result?;
                 let mut returns = frame.returns.take();
                 let bare = def.call.arrow() && expression_body(&def.call);
@@ -246,6 +257,7 @@ impl<'a> Engine<'a, '_, '_> {
                     ids: first..self.activations + 1,
                     keep: (frame, args.to_vec()),
                     visited: self.visited[before..].to_vec(),
+                    risks,
                     quiet: Cell::new(self.silent > 0),
                 });
                 if let Some(key) = key {
@@ -254,6 +266,7 @@ impl<'a> Engine<'a, '_, '_> {
                 outcome
             }
         };
+        self.overlaps = around;
         let is_async = def.call.is_async();
         let sure = self.sure(cx);
         let later = def.call.generator();
@@ -263,7 +276,9 @@ impl<'a> Engine<'a, '_, '_> {
         // Nobody here sees a rejection, so a failure only ends the call.
         let swallowed = is_async && matches!(usage, Use::Discarded | Use::Value | Use::Settled);
         let mut failing = false;
-        for step in &outcome.steps {
+        let first = self.steps.len();
+        let risk = outcome.risks.first().copied();
+        for (i, step) in outcome.steps.iter().enumerate() {
             if self.steps.len() >= MAX_STEPS {
                 self.limited = true;
                 break;
@@ -310,10 +325,13 @@ impl<'a> Engine<'a, '_, '_> {
             if later {
                 step.timing = step.timing.or(Some("iteration"));
             }
-            if swallowed && (suspended || failing) {
+            failing |= risk.is_some_and(|r| r <= i);
+            // A call inside may have suspended before this one did.
+            let after = suspended || step.late;
+            if swallowed && (after || failing) {
                 // The caller may also return before the promise settles.
                 (step.sure, step.once) = (false, false);
-                if suspended && usage == Use::Discarded {
+                if after && usage == Use::Discarded {
                     step.timing = step.timing.or(Some("not awaited"));
                 }
             }
@@ -325,10 +343,12 @@ impl<'a> Engine<'a, '_, '_> {
             }
             self.steps.push(step);
         }
+        if !(swallowed || later) {
+            let risks = outcome.risks.iter().map(|r| first + r);
+            self.risks.extend(risks);
+        }
         for input in &outcome.inputs {
-            if self.inputs.len() < 64 && !self.inputs.iter().any(|i| i.id == input.id) {
-                self.inputs.push(input.clone());
-            }
+            self.influence(input);
         }
         let fails = outcome.diverges && !later;
         if fails && !is_async {
@@ -352,8 +372,11 @@ impl<'a> Engine<'a, '_, '_> {
         }
         Ok(match is_async {
             true => {
-                let rejects = fails || value.rejects();
-                promise_of(value, rejects)
+                let fate = match fails {
+                    true => Fate::Rejects,
+                    false => value.fate().doubted(),
+                };
+                promise_of(value, fate)
             }
             false => value,
         })
@@ -419,11 +442,7 @@ impl<'a> Engine<'a, '_, '_> {
                             .pattern
                             .get_binding_identifier()
                             .map_or_else(|| "argument".into(), |id| id.name.to_string());
-                        Arg {
-                            id: name,
-                            home: Home::Unknown,
-                            ..Arg::unknown()
-                        }
+                        Arg::stored(name, Home::Unknown)
                     })
                     .collect();
                 for (known, arg) in c.bound.iter().zip(&mut args) {
@@ -448,6 +467,7 @@ impl<'a> Engine<'a, '_, '_> {
                     target: None,
                 };
                 let before = self.path.clone();
+                let risks = self.risks.len();
                 self.again(|e| {
                     e.enter_call(
                         &c.def,
@@ -460,6 +480,7 @@ impl<'a> Engine<'a, '_, '_> {
                     )
                 })?;
                 self.path = before;
+                self.risks.truncate(risks);
                 let range = first..self.steps.len();
                 self.handed.push((c.clone(), timing, range));
             }
@@ -484,6 +505,11 @@ impl<'a> Engine<'a, '_, '_> {
             }
             Val::Object(Kind::Promise(inner, _)) => {
                 self.release_as(&inner.clone(), timing, many, cx, depth + 1)?;
+            }
+            Val::Object(Kind::Either(all)) => {
+                for part in all.iter() {
+                    self.release_as(part, timing, many, cx, depth + 1)?;
+                }
             }
             _ => {}
         }
@@ -514,11 +540,9 @@ fn returned<'a>(all: Vec<(Arg<'a>, BTreeSet<String>)>, known: &BTreeSet<String>)
 fn creates(value: &Arg) -> bool {
     match &value.val {
         Val::Func(c) => c.scope.is_some(),
-        Val::Any(_) | Val::Object(Kind::Literal(_) | Kind::Request(_)) => true,
+        Val::Any(_) | Val::Object(Kind::Request(_) | Kind::Either(_)) => true,
         Val::Object(Kind::Promise(inner, _)) => creates(inner),
-        _ => value
-            .items()
-            .is_some_and(|items| items.entries().iter().any(|(_, item)| creates(item))),
+        _ => value.shared().is_some(),
     }
 }
 
@@ -597,7 +621,7 @@ fn describe(a: &Arg, text: &mut String) -> Option<()> {
                 Kind::Array(items) => format!("a{:p}", Rc::as_ptr(items)),
                 Kind::Map(items) => format!("m{:p}", Rc::as_ptr(items)),
                 Kind::Set(items) => format!("s{:p}", Rc::as_ptr(items)),
-                Kind::Promise(p, rejects) => format!("p{:p}{rejects}", Rc::as_ptr(p)),
+                Kind::Promise(p, fate) => format!("p{:p}{fate:?}", Rc::as_ptr(p)),
                 Kind::Settle(state, rejects) => format!("x{:p}{rejects}", Rc::as_ptr(state)),
                 Kind::Instance(c, open) => {
                     let scope = c.scope.as_ref();
@@ -607,6 +631,7 @@ fn describe(a: &Arg, text: &mut String) -> Option<()> {
                 Kind::Interface(u, n) => format!("t{}{n}", u.path),
                 Kind::Literal(shape) => format!("l{:p}", Rc::as_ptr(shape)),
                 Kind::Request(shape) => format!("r{:p}", Rc::as_ptr(shape)),
+                Kind::Either(all) => format!("y{:p}", Rc::as_ptr(all)),
                 Kind::Namespace(p) => format!("n{p}"),
                 Kind::External(m, n) => format!("e{m}:{n}"),
             };
@@ -615,7 +640,11 @@ fn describe(a: &Arg, text: &mut String) -> Option<()> {
         Val::Unknown => write!(text, "|?"),
         _ => write!(text, "|{:?}", a.describe()),
     };
-    let _ = write!(text, "#{}{}{:?}{:?}", a.id, a.exact, a.home, a.fresh);
+    let _ = write!(
+        text,
+        "#{}{}{}{:?}{:?}",
+        a.id, a.exact, a.present, a.home, a.fresh
+    );
     (text.len() < 4 * MAX_TEXT).then_some(())
 }
 

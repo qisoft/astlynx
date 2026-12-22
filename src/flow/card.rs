@@ -328,7 +328,7 @@ fn trace<'a>(
             _ => 3,
         });
         if has(&["inputs"]) {
-            section(v, "inputs", rows, engine.inputs.len() >= 64, limit);
+            section(v, "inputs", rows, engine.limited, limit);
         }
     }
     let kinds: BTreeSet<&str> = steps
@@ -405,6 +405,9 @@ fn trace<'a>(
                 "observed":count,"more":more && count > limit});
         }
         if !s.awaits.is_empty() {
+            if s.awaits.len() > limit {
+                v["output_limited"] = json!(true);
+            }
             v["state_across_await"] = json!(s.awaits.into_iter().take(limit).collect::<Vec<_>>());
         }
     }

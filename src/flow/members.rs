@@ -127,6 +127,72 @@ impl<'a> Engine<'a, '_, '_> {
     }
 
     pub(super) fn member(&mut self, object: &Arg<'a>, name: &str) -> Arg<'a> {
+        if let Some(parts) = object.either() {
+            let all = parts.iter().map(|part| self.member(part, name));
+            return all.reduce(Arg::join).unwrap_or_else(Arg::unknown);
+        }
+        let value = self.declared_member(object, name);
+        let replaced = self.replaced.get(&(bare(&object.id), name.to_owned()));
+        match replaced.filter(|_| of_class(object)) {
+            Some(other) => value.join(other.clone()),
+            None => value,
+        }
+    }
+
+    /// An instance or a class gets a function, or something else in place of a
+    /// declared one.
+    pub(super) fn replace_member(&mut self, object: &Arg<'a>, name: &str, value: &Arg<'a>) {
+        let method = match &object.val {
+            Val::Object(Kind::Instance(class, _)) => self.class_member(class, name, false),
+            Val::Class(class) => self.static_member(class, name, false),
+            _ => return,
+        };
+        let method = matches!(method, Some(Member::Method(..)));
+        let known = matches!(value.val, Val::Func(_) | Val::Any(_));
+        if known || method {
+            let key = (bare(&object.id), name.to_owned());
+            let value = match self.replaced.remove(&key) {
+                Some(old) => old.join(value.clone()),
+                None => value.clone(),
+            };
+            self.replaced.insert(key, value);
+            self.epoch += 1;
+        }
+    }
+
+    /// An object that becomes a part of another one lives as long.
+    pub(super) fn settle_in(&mut self, value: &mut Arg<'a>, object: &Arg<'a>, name: &str) {
+        if value.home != Home::Local || !matches!(value.val, Val::Object(_)) {
+            return;
+        }
+        let part = object.part(&format!(".{name}"));
+        (value.id, value.home) = (part.id, part.home);
+        self.settle_parts(value, 0);
+    }
+
+    /// The same for everything that the object already holds.
+    pub(super) fn settle_parts(&mut self, object: &Arg<'a>, depth: usize) {
+        let Some(shape) = object.shared().filter(|_| depth < MAX_DEPTH).cloned() else {
+            return;
+        };
+        let parts = match shape.parts() {
+            [] => std::slice::from_ref(&shape),
+            parts => parts,
+        };
+        for shape in parts {
+            self.work += 1 + shape.len();
+            for (name, mut value) in shape.entries() {
+                if value.home == Home::Local && matches!(value.val, Val::Object(_)) {
+                    let part = object.part(&format!(".{name}"));
+                    (value.id, value.home) = (part.id, part.home);
+                    shape.put(name, value.clone());
+                    self.settle_parts(&value, depth + 1);
+                }
+            }
+        }
+    }
+
+    fn declared_member(&mut self, object: &Arg<'a>, name: &str) -> Arg<'a> {
         let part = object.part(&format!(".{name}"));
         match &object.val {
             Val::Object(Kind::Literal(shape)) => {
@@ -150,11 +216,7 @@ impl<'a> Engine<'a, '_, '_> {
                     }
                     if self.stale(shape, name) {
                         // Another round or other code may have replaced it.
-                        value = value.join(Arg {
-                            id: part.id,
-                            home: part.home,
-                            ..Arg::unknown()
-                        });
+                        value = value.join(Arg::stored(part.id, part.home));
                     }
                     return value;
                 }
@@ -186,6 +248,7 @@ impl<'a> Engine<'a, '_, '_> {
                         }
                         value.id = format!("{}::{}.{name}", owner.unit.path, owner.name);
                         value.home = Home::Module;
+                        self.settle_parts(&value, 0);
                     }
                     value
                 }
@@ -231,7 +294,7 @@ impl<'a> Engine<'a, '_, '_> {
     /// Other code may have written the property since the walk saw the object.
     fn stale(&self, shape: &Shape<'a>, name: &str) -> bool {
         let era = self.here.era;
-        era > 0 && shape.is_older(era) && self.units.assigned(name)
+        era > 0 && shape.is_older(era) && self.units.rewritten(name)
     }
 
     /// A method read from an object. A class can bind its methods, which
@@ -322,6 +385,11 @@ impl<'a> Engine<'a, '_, '_> {
                     }
                     _ => None,
                 };
+                out.fresh.extend(value.iter().flat_map(Arg::sources));
+                if out.home == Home::Local && !p.readonly {
+                    // Any method may have written it.
+                    out.fresh.insert(format!("{MAYBE}{}", out.id));
+                }
                 out.val = match value.map(|v| v.val) {
                     Some(Val::Object(Kind::Literal(shape))) => {
                         // Methods may add or replace properties at any time.
@@ -333,6 +401,9 @@ impl<'a> Engine<'a, '_, '_> {
                     _ if !matches!(kind, Kind::Unknown) => Val::Object(kind),
                     _ => Val::Unknown,
                 };
+                if out.home != Home::Local {
+                    self.settle_parts(&out, 0);
+                }
                 out
             }
             Some(Member::Param(owner, p)) => {
@@ -363,6 +434,20 @@ impl<'a> Engine<'a, '_, '_> {
             }
         }
     }
+}
+
+pub(super) fn of_class(object: &Arg) -> bool {
+    matches!(object.val, Val::Class(_) | Val::Object(Kind::Instance(..)))
+}
+
+/// The identity of an object without the calls that returned it.
+fn bare(id: &str) -> String {
+    let mut parts = id.split('^');
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        out.push_str(part.trim_start_matches(|c: char| c.is_ascii_digit() || c == ':'));
+    }
+    out
 }
 
 /// The class as a value. Its static members are state of the module.

@@ -13,8 +13,12 @@ pub(crate) struct Shape<'a> {
     open: Cell<bool>,
     /// Some way through the code removed an accessor.
     loose: Cell<bool>,
+    /// A write may throw because the object was frozen or sealed.
+    frozen: Cell<bool>,
     /// Stands for an object that was not found. Nothing is ever known of it.
     blind: bool,
+    /// What values that no property stands for depend on.
+    mixed: RefCell<BTreeSet<String>>,
     /// Where the walk was when it created the object.
     pub born: Point,
     /// The object is one of these. Its own tables stay empty, so a change
@@ -87,6 +91,13 @@ impl<'a> Shape<'a> {
     /// An accessor may be gone.
     pub fn is_loose(&self) -> bool {
         self.loose.get() || self.either.iter().any(|p| p.is_loose())
+    }
+    pub fn freeze(&self) {
+        self.frozen.set(true);
+        self.either.iter().for_each(|p| p.freeze());
+    }
+    pub fn is_frozen(&self) -> bool {
+        self.frozen.get() || self.either.iter().any(|p| p.is_frozen())
     }
     /// The object may have been created in another round.
     pub fn is_older(&self, era: usize) -> bool {
@@ -230,6 +241,21 @@ impl<'a> Shape<'a> {
         self.props.borrow_mut().remove(&name);
         let table = if set { &self.setters } else { &self.getters };
         table.borrow_mut().insert(name, code);
+    }
+    /// Something with these sources went into an unknown part of the object.
+    pub fn mix(&self, sources: impl IntoIterator<Item = String> + Clone) {
+        self.either.iter().for_each(|p| p.mix(sources.clone()));
+        self.mixed.borrow_mut().extend(sources);
+    }
+    /// Go through everything that the object holds.
+    pub fn contents(
+        &self,
+        out: &mut BTreeSet<String>,
+        run: &mut dyn FnMut(&Arg<'a>, &mut BTreeSet<String>),
+    ) {
+        out.extend(self.mixed.borrow().iter().cloned());
+        self.props.borrow().values().for_each(|v| run(v, out));
+        self.either.iter().for_each(|p| p.contents(out, run));
     }
     /// Other code or an unknown key may have changed every property.
     pub fn blur(&self) {

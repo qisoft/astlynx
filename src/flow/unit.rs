@@ -14,6 +14,16 @@ use std::{
     rc::Rc,
 };
 
+/// A property name that is only known at run time.
+const ANY: &str = "*";
+/// Functions that write properties of their first argument.
+const WRITERS: &[&str] = &[
+    "Object.assign",
+    "Object.defineProperty",
+    "Object.defineProperties",
+    "Reflect.set",
+];
+
 pub(super) const MAX_UNITS: usize = 48;
 
 /// Arenas outlive every unit that borrows from them.
@@ -165,7 +175,8 @@ impl<'a> Unit<'a> {
             out
         })
     }
-    /// Names of properties that the file writes or deletes anywhere.
+    /// Names of properties that the file writes or deletes anywhere. ANY stands
+    /// for a name that is only known at run time.
     fn assigned(&self) -> &HashSet<&'a str> {
         self.assigned.get_or_init(|| {
             let nodes = self.sem.nodes();
@@ -175,8 +186,23 @@ impl<'a> Unit<'a> {
                     AstKind::StaticMemberExpression(m) => m.property.name.as_str(),
                     AstKind::ComputedMemberExpression(m) => match &m.expression {
                         Expression::StringLiteral(s) => s.value.as_str(),
-                        _ => continue,
+                        // Positions of a list.
+                        Expression::NumericLiteral(_)
+                        | Expression::UpdateExpression(_)
+                        | Expression::BinaryExpression(_) => continue,
+                        _ => ANY,
                     },
+                    AstKind::CallExpression(c) => {
+                        let callee = self.slice(c.callee.span());
+                        let new = matches!(
+                            c.arguments.first().and_then(|a| a.as_expression()),
+                            Some(Expression::ObjectExpression(_))
+                        );
+                        if WRITERS.contains(&callee) && !new {
+                            out.insert(ANY);
+                        }
+                        continue;
+                    }
                     _ => continue,
                 };
                 let span = n.kind().span();
@@ -330,6 +356,11 @@ impl<'a, 'g, 'db> Units<'a, 'g, 'db> {
             loaded: HashMap::new(),
             limited: false,
         }
+    }
+
+    /// Some file that was read may write a property with this name.
+    pub fn rewritten(&self, name: &str) -> bool {
+        self.assigned(name) || self.assigned(ANY)
     }
 
     /// Some file that was read writes a property with this name.

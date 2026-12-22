@@ -238,6 +238,16 @@ def gate(rows, expected, trials):
     return checks, missing
 
 
+def instrument(config, protocol):
+    """The journal was made with the frozen settings, the frozen base and the current files."""
+    return {
+        "the settings are those of the protocol": all(config[k] == v for k, v in FROZEN.items()),
+        "base is the frozen inspect build": config["binaries"].get("base") == BASE,
+        **{f"the journal was made with the current {name}": config.get(name) == now
+           for name, now in decision_tasks.instrument(protocol).items()},
+    }
+
+
 def percent(x):
     return f"{x * 100:+.1f}%"
 
@@ -281,9 +291,7 @@ def main():
     if args.gate:
         protocol = decision_tasks.load()
         checks, missing = gate(rows, {t["id"]: t["set"] for t in protocol}, config["trials"])
-        checks["the settings are those of the protocol"] = all(config[k] == v for k, v in FROZEN.items())
-        checks["base is the frozen inspect build"] = config["binaries"].get("base") == BASE
-        checks["the journal was made with the current tasks"] = config["tasks"] == decision_tasks.digests(protocol)
+        checks |= instrument(config, protocol)
         print()
         if missing:
             print(f"{len(missing)} incomplete cells, such as {', '.join(missing[:5])}")

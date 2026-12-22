@@ -86,6 +86,10 @@ All of these were made after the development baseline and before any confirmatio
 - The gate checks the SHA-256 of the base binary. A limit that is met exactly passes, which floating point had prevented.
 - A check cannot pass because project code replaced a part of promises, a whole number counts the same with and without a fraction, a tool that crashes makes the attempt run again, and a run is complete only with every trial it was started with.
 - Three held-out checks were tightened without showing a candidate to them. h08 no longer renames an unexpected outcome, h09 holds the first mutation open to see that the second one waits, and h15 records requested waits instead of measuring time.
+- The functions that record and finish checks are imported by the check. They used to be globals, so an edited module could report passed checks before the real ones ran.
+- d07 now checks address, method and body of both requests. An edit with a perfect key could have charged through the wrong endpoint.
+- The gate compares projects and driver with the current files as well, and a daemon that ends without a reply counts as a broken tool, not as a mistake of the model.
+- An unbounded label of a semantic pair needs a program that repeats the effect. Returned callbacks are called for it.
 
 ## Semantic pairs
 

@@ -18,6 +18,7 @@ mod builtin;
 mod calls;
 pub(crate) mod card;
 mod control;
+mod either;
 mod enter;
 mod expr;
 mod items;
@@ -45,6 +46,8 @@ const MAX_DEPTH: usize = 8;
 const MAX_FRAMES: usize = 256;
 const MAX_STEPS: usize = 512;
 const MAX_GUARDS: usize = 6;
+/// Nonlocal values that one card lists.
+const MAX_INPUTS: usize = 64;
 /// Nested expressions and statements over all active calls.
 const MAX_NEST: usize = 160;
 /// Expressions evaluated for one card, repeated evaluations included.
@@ -342,6 +345,7 @@ struct Outcome<'a> {
     keep: (Rc<Frame<'a>>, Vec<Arg<'a>>),
     /// Definitions entered on the way.
     visited: Vec<Rc<Def<'a>>>,
+    risks: Vec<usize>,
     /// Set while no recorded walk has reached them.
     quiet: Cell<bool>,
 }
@@ -381,6 +385,13 @@ pub(crate) struct Engine<'a, 'g, 'db> {
     /// Where the walk is. The era is zero outside of code that runs again or
     /// later. Inside, other code can have changed what this walk remembers.
     here: Point,
+    /// The code around goes on while the walked call is suspended.
+    overlaps: bool,
+    /// Expressions that may throw without a step of their own, as the number
+    /// of steps before each of them.
+    risks: Vec<usize>,
+    /// Functions that replace members of an object, by its identity.
+    replaced: HashMap<(String, String), Arg<'a>>,
     /// Literals of the walk. They can refer to each other.
     shapes: Vec<Rc<Shape<'a>>>,
     /// Classes whose instances are being initialized.
@@ -445,6 +456,9 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
             gates: vec![],
             labels: vec![],
             here: Point::default(),
+            overlaps: false,
+            risks: vec![],
+            replaced: HashMap::new(),
             shapes: vec![],
             building: vec![],
             exporting: HashSet::new(),
@@ -542,9 +556,30 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
         let here = self.here;
         self.here.era = self.activation();
         self.here.region = self.here.era;
+        let era = self.here.era;
         let result = run(self);
+        let suspended = self.here.era != era;
         self.here = here;
+        if suspended {
+            self.suspend();
+        }
         result
+    }
+
+    /// An await or a yield. Other code goes on in the meantime if the call
+    /// overlaps with it.
+    fn suspend(&mut self) {
+        if self.overlaps {
+            self.here.era = self.activation();
+            self.here.region = self.here.era;
+        }
+    }
+
+    /// Something here can throw although no step tells so.
+    fn risk(&mut self) {
+        if !self.path.dead {
+            self.risks.push(self.steps.len());
+        }
     }
 
     /// A new object. Every path that sees it has created it.
@@ -658,6 +693,7 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
         let visited = self.visited.len();
         let path = std::mem::take(&mut self.path);
         let handed = std::mem::take(&mut self.handed);
+        let risks = std::mem::take(&mut self.risks);
         self.silent += 1;
         let result = work(self);
         self.silent -= 1;
@@ -667,6 +703,7 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
         self.visited.truncate(visited);
         self.path = path;
         self.handed = handed;
+        self.risks = risks;
         result
     }
 

@@ -10,7 +10,7 @@ use std::{
         process::CommandExt,
     },
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, ExitCode, Stdio},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -123,6 +123,19 @@ fn serve(dir: PathBuf) -> Result<()> {
     }
     Ok(())
 }
+/// Exit code if the daemon ended before it replied. The request itself says
+/// nothing about it, so a caller can tell it apart from a failed query.
+const LOST: u8 = 69;
+
+#[derive(Debug)]
+struct Lost;
+impl std::fmt::Display for Lost {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the daemon ended before it replied; it starts again with the next command")
+    }
+}
+impl std::error::Error for Lost {}
+
 fn call(home: &Path, q: Value) -> Result<Value> {
     // A replacement must reach the daemon to revoke its predecessor before
     // request validation. The daemon checks handles for every operation.
@@ -175,9 +188,11 @@ fn call(home: &Path, q: Value) -> Result<Value> {
             }
         }
     };
-    writeln!(conn, "{q}")?;
     let mut buf = String::new();
-    BufReader::new(conn).read_line(&mut buf)?;
+    let sent = writeln!(conn, "{q}").and_then(|()| BufReader::new(conn).read_line(&mut buf));
+    if sent.is_err() || !buf.ends_with('\n') {
+        bail!(Lost);
+    }
     let resp: Value = serde_json::from_str(&buf)?;
     if let Some(msg) = resp["error"].as_str() {
         bail!("{msg}")
@@ -342,7 +357,16 @@ fn mcp(home: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn main() -> Result<()> {
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            ExitCode::from(if e.is::<Lost>() { LOST } else { 1 })
+        }
+    }
+}
+fn run() -> Result<()> {
     let mut args = env::args().skip(1);
     let op = args.next().unwrap_or_default();
     if matches!(op.as_str(), "--version" | "-V") {

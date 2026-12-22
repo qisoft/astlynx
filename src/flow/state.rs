@@ -352,16 +352,26 @@ impl<'a> Engine<'a, '_, '_> {
                     }
                 }
                 AstKind::StaticMemberExpression(m) => {
-                    let Expression::Identifier(object) = &m.object else {
+                    if self.in_namespace(&other, &m.object, name, unit, id)? {
+                        uses.rows.push(self.use_at(&other, node, at));
+                    }
+                }
+                // const { save: local } = namespace
+                AstKind::BindingProperty(p) if other.key(&p.key) == name => {
+                    let whole = other.sem.nodes().parent_id(node);
+                    let AstKind::VariableDeclarator(v) = other.sem.nodes().parent_kind(whole)
+                    else {
                         continue;
                     };
-                    let Some(local) = other.symbol(object) else {
+                    let Some(init) = &v.init else { continue };
+                    if !self.in_namespace(&other, init, name, unit, id)? {
                         continue;
-                    };
-                    if let Some(Found::Namespace(module)) = self.imported(&other, local)? {
-                        let found = self.exported(&module, name, 0)?;
-                        if self.same(found, unit, id) {
-                            uses.rows.push(self.use_at(&other, node, at));
+                    }
+                    uses.rows.push(self.use_at(&other, node, at));
+                    let local = p.value.get_binding_identifier();
+                    if let Some(local) = local.and_then(|id| id.symbol_id.get()) {
+                        if done.insert((path.to_owned(), local)) {
+                            self.references(&other, local, own, &mut uses.rows);
                         }
                     }
                 }
@@ -369,6 +379,28 @@ impl<'a> Engine<'a, '_, '_> {
             }
         }
         Ok(())
+    }
+
+    /// The expression is a namespace import, and its member is the symbol.
+    fn in_namespace(
+        &mut self,
+        other: &Rc<Unit<'a>>,
+        object: &Expression<'a>,
+        name: &str,
+        unit: &Unit<'a>,
+        id: SymbolId,
+    ) -> Result<bool> {
+        let Expression::Identifier(object) = object.get_inner_expression() else {
+            return Ok(false);
+        };
+        let Some(local) = other.symbol(object) else {
+            return Ok(false);
+        };
+        let Some(Found::Namespace(module)) = self.imported(other, local)? else {
+            return Ok(false);
+        };
+        let found = self.exported(&module, name, 0)?;
+        Ok(self.same(found, unit, id))
     }
 
     fn related(&mut self, a: &Rc<ClassRef<'a>>, b: &Rc<ClassRef<'a>>) -> bool {
@@ -504,7 +536,9 @@ impl<'a> Engine<'a, '_, '_> {
                         uses.unrelated += 1;
                     }
                 }
-                Some(Kind::Unknown | Kind::Promise(..)) | None => uses.unresolved.push(row),
+                Some(Kind::Unknown | Kind::Promise(..) | Kind::Either(_)) | None => {
+                    uses.unresolved.push(row)
+                }
                 Some(_) => uses.unrelated += 1,
             }
         }

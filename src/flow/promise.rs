@@ -7,33 +7,50 @@ const FATE: &str = "fate";
 impl<'a> Engine<'a, '_, '_> {
     /// `then`, `catch` and `finally`.
     pub(super) fn promise(&mut self, call: &Call<'a>, cx: &Cx) -> Result<Arg<'a>> {
-        let rejects = call.recv.as_ref().is_some_and(Arg::rejects);
-        let value = flat(call.recv.clone().unwrap_or_else(Arg::unknown));
+        let recv = call.recv.clone().unwrap_or_else(Arg::unknown);
+        let fate = match &recv.val {
+            Val::Object(Kind::Promise(_, fate)) => *fate,
+            _ => Fate::Open,
+        };
+        let value = flat(recv);
         let awaited = matches!(call.usage, Use::Awaited | Use::Joined);
-        // How the next promise settles, by the outcome of this one.
-        let mut fulfilled = (value.clone(), false);
-        let mut failed = (Arg::unknown(), true);
+        // How the next promise settles if this one fulfills, and if it rejects.
+        let mut ends = [
+            (value.clone(), Fate::Fulfills),
+            (Arg::unknown(), Fate::Rejects),
+        ];
+        let possible = match fate {
+            Fate::Open => [true, true],
+            Fate::Fulfills => [true, false],
+            Fate::Rejects => [false, true],
+            Fate::Never => return Ok(promise_of(value, fate)),
+        };
         // One promise either fulfills or rejects.
         let activation = self.activation();
         for (i, a) in call.args.iter().enumerate().take(2) {
-            let always = call.name == "finally";
-            let handler = call.name == "catch" || i == 1;
-            if always && i > 0 || rejects && !handler && !always {
+            let mut handles = match call.name.as_str() {
+                "finally" => [i == 0, i == 0],
+                "catch" => [false, i == 0],
+                _ => [i == 0, i == 1],
+            };
+            let misses = (0..2).any(|n| possible[n] && !handles[n]);
+            (0..2).for_each(|n| handles[n] &= possible[n]);
+            if handles == [false, false] {
                 continue;
             }
             // Without a handler the await throws if the promise rejects.
             let alone = awaited && call.name == "then" && call.args.len() == 1;
-            let mut inner = if always || rejects || alone {
+            let mut inner = if !misses || alone {
                 cx.clone()
             } else {
-                let text = match handler {
+                let text = match handles[1] {
                     true => "the promise rejects",
                     false => "the promise fulfills",
                 };
                 cx.under(Guard {
                     text: text.into(),
                     at: Some((activation, 0)),
-                    branch: usize::from(handler),
+                    branch: usize::from(handles[1]),
                     of: 2,
                 })
             };
@@ -45,45 +62,81 @@ impl<'a> Engine<'a, '_, '_> {
                 inner.timing = inner.timing.or(Some("promise"));
             }
             let first = self.steps.len();
-            let mut given = Arg::unknown();
-            let before = self.path.clone();
-            let end = self.arm(&before, &BTreeSet::new(), |e| {
-                match &a.val {
-                    Val::Func(c) => {
-                        let input = match handler || always {
-                            true => Arg::unknown(),
-                            false => value.clone(),
-                        };
-                        given = e.callback(call, c, &[input], &inner)?;
-                    }
-                    _ if a.callable() => e.unknown_callback(call, a, &inner)?,
-                    // Anything else than a function is ignored.
-                    _ => given = Arg::new(Val::Rest),
-                }
-                Ok(())
-            })?;
+            let risks = self.risks.len();
+            let input = match handles {
+                [true, false] => value.clone(),
+                _ => Arg::unknown(),
+            };
+            let result = if self.overlaps || !awaited && call.usage != Use::Returned {
+                // Other code runs before the callback does.
+                self.again(|e| e.handler(call, a, input, &inner))?
+            } else {
+                self.handler(call, a, input, &inner)?
+            };
             for step in &mut self.steps[first..] {
                 step.late = true;
                 step.returned = call.usage == Use::Returned && step.timing == Some("promise");
             }
-            if matches!(given.val, Val::Rest) {
-                continue;
+            if !awaited {
+                self.risks.truncate(risks);
             }
-            let fails = end.fails() || given.rejects();
-            if always {
-                fulfilled.1 |= fails;
-            } else if handler {
-                failed = (flat(given), fails);
-            } else {
-                fulfilled = (flat(given), fails);
+            // Anything else than a function is ignored.
+            let Some((given, fails)) = result else {
+                continue;
+            };
+            let next = match fails {
+                true => Fate::Rejects,
+                false => given.fate().doubted(),
+            };
+            for n in (0..2).filter(|n| handles[*n]) {
+                if call.name != "finally" {
+                    ends[n] = (flat(given.clone()), next);
+                } else if matches!(next, Fate::Rejects | Fate::Never) || n == 0 {
+                    ends[n].1 = next;
+                }
             }
         }
-        Ok(match (rejects || fulfilled.1, failed.1) {
-            (true, true) => promise_of(Arg::unknown(), true),
-            (true, false) => promise_of(failed.0, false),
-            (false, true) => promise_of(fulfilled.0, false),
-            (false, false) => promise_of(fulfilled.0.join(failed.0), false),
-        })
+        let ends = ends.into_iter().zip(possible).filter(|(_, p)| *p);
+        let ends: Vec<_> = ends.map(|(end, _)| end).collect();
+        let fate = ends.iter().map(|e| e.1).reduce(Fate::join);
+        let values = ends.into_iter().filter(|e| e.1 != Fate::Rejects);
+        let value = values.map(|e| e.0).reduce(Arg::join);
+        Ok(promise_of(
+            value.unwrap_or_else(Arg::unknown),
+            fate.unwrap_or(Fate::Open),
+        ))
+    }
+
+    /// Run a callback of a promise. The flag tells that it always throws.
+    fn handler(
+        &mut self,
+        call: &Call<'a>,
+        a: &Arg<'a>,
+        input: Arg<'a>,
+        cx: &Cx,
+    ) -> Result<Option<(Arg<'a>, bool)>> {
+        let mut given = None;
+        let before = self.path.clone();
+        // The promise that the callback returns settles the next one.
+        let usage = match call.usage {
+            Use::Awaited | Use::Joined => Use::Awaited,
+            Use::Returned => Use::Returned,
+            _ => Use::Value,
+        };
+        let end = self.arm(&before, &BTreeSet::new(), |e| {
+            given = match &a.val {
+                Val::Func(c) => {
+                    Some(e.callback_on(call, c, c.receiver(None), &[input], cx, usage)?)
+                }
+                _ if a.callable() => {
+                    e.unknown_callback(call, a, cx)?;
+                    Some(Arg::unknown())
+                }
+                _ => None,
+            };
+            Ok(())
+        })?;
+        Ok(given.map(|given| (given, end.fails())))
     }
 
     /// `new Promise(executor)`.
@@ -94,7 +147,7 @@ impl<'a> Engine<'a, '_, '_> {
         };
         let Some(Val::Func(c)) = call.arg(0).map(|a| &a.val) else {
             self.escape(call, cx)?;
-            return Ok(promise_of(pending, false));
+            return Ok(promise_of(pending, Fate::Open));
         };
         // The first of both functions that is called decides.
         let state = self.shape();
@@ -104,15 +157,29 @@ impl<'a> Engine<'a, '_, '_> {
         };
         let before = self.path.clone();
         let args = [settle(false), settle(true)];
+        let (first, mark) = (self.steps.len(), self.risks.len());
         self.callback(call, c, &args, cx)?;
+        // Nobody sees a throw unless the promise is awaited, and even then not
+        // if it was settled before.
+        let awaited = matches!(call.usage, Use::Awaited | Use::Joined | Use::Returned);
+        let mut steps = self.steps[first..].iter();
+        let throws = steps.any(|s| s.kind == "error" && !s.caught) || self.risks.len() > mark;
+        if throws || !awaited {
+            let risk = self.risks.get(mark).copied();
+            self.interrupted(first..self.steps.len(), risk);
+        }
+        if !awaited {
+            self.risks.truncate(mark);
+        }
         // A throw in the executor rejects the promise.
         let failed = std::mem::replace(&mut self.path, before).fails();
-        let rejects = match state.prop(FATE).map(|fate| fate.val) {
-            Some(Val::Bool(fulfills)) => !fulfills,
-            Some(_) => false,
-            None => failed,
+        let fate = match state.prop(FATE).map(|fate| fate.val) {
+            Some(Val::Bool(true)) => Fate::Fulfills,
+            Some(Val::Bool(false)) => Fate::Rejects,
+            None if failed => Fate::Rejects,
+            _ => Fate::Open,
         };
-        Ok(promise_of(pending, rejects))
+        Ok(promise_of(pending, fate))
     }
 
     /// A call of one of the functions that an executor gets.
@@ -123,17 +190,34 @@ impl<'a> Engine<'a, '_, '_> {
         rejects: bool,
         cx: &Cx,
     ) {
-        let taken = call.arg(0).is_some_and(Arg::rejects);
-        if state.prop(FATE).is_none() {
-            let fulfills = Arg::new(Val::Bool(!(rejects || taken)));
-            state.write(FATE.into(), fulfills, self.certain(state, cx));
+        if state.prop(FATE).is_some() {
+            return;
         }
+        // It takes over the state of a promise.
+        let taken = call.arg(0).map_or(Fate::Fulfills, Arg::fate);
+        let fate = match taken {
+            Fate::Fulfills => Arg::new(Val::Bool(!rejects)),
+            _ if rejects || taken == Fate::Rejects => Arg::new(Val::Bool(false)),
+            _ => Arg::unknown(),
+        };
+        state.write(FATE.into(), fate, self.certain(state, cx));
     }
 
-    /// A list of promises that `Promise.all` waits for.
-    pub(super) fn all_of(&self, call: &Call<'a>) -> bool {
-        let items = call.arg(0).and_then(|list| self.every_item(list));
-        items.is_some_and(|items| items.iter().any(Arg::rejects))
+    /// How `Promise.all` and its relatives settle for a list.
+    pub(super) fn settled_list(&self, call: &Call<'a>, path: &str) -> Fate {
+        let Some(items) = call.arg(0).and_then(|list| self.every_item(list)) else {
+            return Fate::Open;
+        };
+        let rejects = |all: bool| match all {
+            true => items.iter().all(Arg::rejects),
+            false => items.iter().any(Arg::rejects),
+        };
+        match path {
+            "Promise.race" if items.is_empty() => Fate::Never,
+            "Promise.race" | "Promise.any" if rejects(true) => Fate::Rejects,
+            "Promise.all" if rejects(false) => Fate::Rejects,
+            _ => Fate::Open,
+        }
     }
 }
 
@@ -145,14 +229,11 @@ pub(super) fn flat(value: Arg) -> Arg {
     }
 }
 
-/// The promise that an async function returns for a value.
-pub(super) fn promise_of(value: Arg<'_>, rejects: bool) -> Arg<'_> {
-    if matches!(value.val, Val::Object(Kind::Promise(..))) && !rejects {
-        return value;
-    }
+/// A promise for a value, or for what another promise fulfills with.
+pub(super) fn promise_of(value: Arg<'_>, fate: Fate) -> Arg<'_> {
     let value = flat(value);
     let fresh = value.fresh.clone();
-    let kind = Kind::Promise(Rc::new(value), rejects);
+    let kind = Kind::Promise(Rc::new(value), fate);
     Arg {
         fresh,
         ..Arg::object(kind, String::new(), Home::Local)

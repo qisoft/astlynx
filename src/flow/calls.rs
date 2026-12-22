@@ -48,6 +48,7 @@ impl<'a> Site<'a> {
 }
 
 /// A call after evaluation of its receiver and arguments.
+#[derive(Clone)]
 pub(super) struct Call<'a> {
     pub unit: Rc<Unit<'a>>,
     pub recv: Option<Arg<'a>>,
@@ -85,7 +86,7 @@ impl<'a> Call<'a> {
         }
     }
     pub(super) fn opaque(&self) -> Arg<'a> {
-        let mut out = Arg::unknown();
+        let mut out = Arg::new(Val::Unknown);
         out.fresh = self.fresh();
         out.fresh.insert(format!("result of {}", self.text));
         out.home = Home::Unknown;
@@ -177,6 +178,9 @@ impl<'a> Engine<'a, '_, '_> {
             return Ok(Arg::new(Val::Undefined));
         }
         let fresh = target.value.sources();
+        let mut target = target;
+        // The rest of the chain only runs if it is there.
+        target.value.present = true;
         self.gates.push((f.clone(), gate.span(), target));
         let result = if known == Some(false) {
             run(self, cx)
@@ -347,13 +351,23 @@ impl<'a> Engine<'a, '_, '_> {
         self.dispatch(&call, value, cx, root(inner))
     }
 
-    fn dispatch(
+    pub(super) fn dispatch(
         &mut self,
         call: &Call<'a>,
         value: Arg<'a>,
         cx: &Cx,
         named: bool,
     ) -> Result<Arg<'a>> {
+        if let Some(parts) = call.recv.as_ref().and_then(Arg::either) {
+            if !call.name.is_empty() {
+                return self.dispatch_each(call, &parts, cx, named);
+            }
+        }
+        if let Some(parts) = value.either() {
+            return self.each_part(&parts, &call.text, cx, |e, part, cx| {
+                e.dispatch(call, part.clone(), cx, named)
+            });
+        }
         let at = (call.link.path.clone(), call.link.line, call.link.column);
         if let Some(to) = self.overrides.get(&at).cloned() {
             let def = match self.item(&to.0, to.1, to.2)? {
@@ -390,7 +404,10 @@ impl<'a> Engine<'a, '_, '_> {
                 return self.function(call, c, cx);
             }
             Val::Any(choice) => {
-                let mut out = self.alternatives(call, &choice.clone(), cx, false)?;
+                let (mut out, throws) = self.alternatives(call, &choice.clone(), cx, false)?;
+                if throws {
+                    self.path.leave(Exit::Throw);
+                }
                 out.fresh.extend(value.sources());
                 return Ok(out);
             }
@@ -404,6 +421,11 @@ impl<'a> Engine<'a, '_, '_> {
             _ => {}
         }
         if let Val::Object(Kind::External(module, path)) = &value.val {
+            // The reply of a client is a promise as well.
+            let method = matches!(call.name.as_str(), "then" | "catch" | "finally");
+            if method && path.contains("()") && call.args.iter().any(Arg::callable) {
+                return self.promise(call, cx);
+            }
             let (module, path) = (module.clone(), path.clone());
             return self.external(call, &module, &path, cx);
         }
@@ -536,17 +558,32 @@ impl<'a> Engine<'a, '_, '_> {
             self.steps[before].callee = Some((call.raw.clone(), call.name.clone()));
         }
         self.escape(call, cx)?;
-        for a in &call.args {
-            let literal = match &a.val {
-                Val::Object(Kind::Literal(shape)) => Some(shape),
-                _ => a.items(),
-            };
-            if let Some(shape) = literal {
-                self.epoch += 1;
-                shape.blur();
-            }
+        for a in call.recv.iter().chain(&call.args) {
+            self.expose(a);
         }
         Ok(call.opaque())
+    }
+
+    /// Unknown code can change every object that it can reach.
+    fn expose(&mut self, value: &Arg<'a>) {
+        let mut seen = HashSet::new();
+        for part in value.either().iter().flat_map(|all| all.iter()) {
+            self.expose(part);
+        }
+        let mut next: Vec<_> = value.shared().cloned().into_iter().collect();
+        let source = format!("{MAYBE}{}", value.id);
+        while let Some(shape) = next.pop() {
+            if !seen.insert(Rc::as_ptr(&shape)) {
+                continue;
+            }
+            self.work += 1 + shape.len();
+            next.extend(shape.parts().iter().cloned());
+            let parts = shape.entries().into_iter();
+            next.extend(parts.filter_map(|(_, part)| part.shared().cloned()));
+            shape.blur();
+            shape.mix([source.clone()]);
+            self.epoch += 1;
+        }
     }
 
     /// Unknown code received the arguments. It may call or change them.
@@ -589,9 +626,12 @@ impl<'a> Engine<'a, '_, '_> {
             };
             for a in &call.args {
                 if let Val::Func(c) = &a.val {
-                    let out = self.callback(call, c, &[Arg::unknown()], &inner)?;
-                    let rejects = out.rejects();
-                    return Ok(promise_of(out, rejects));
+                    // The library settles together with the callback.
+                    let this = c.receiver(None);
+                    let given = [Arg::unknown()];
+                    let out = self.callback_on(call, c, this, &given, &inner, call.usage)?;
+                    let fate = out.fate().doubted();
+                    return Ok(promise_of(out, fate));
                 }
             }
         }
@@ -613,7 +653,7 @@ impl<'a> Engine<'a, '_, '_> {
         args: &[Arg<'a>],
         cx: &Cx,
     ) -> Result<Arg<'a>> {
-        self.callback_on(call, c, c.receiver(None), args, cx)
+        self.callback_on(call, c, c.receiver(None), args, cx, Use::Value)
     }
 
     /// Some built-ins pass a receiver on to their callback.
@@ -624,6 +664,7 @@ impl<'a> Engine<'a, '_, '_> {
         this: Option<Arg<'a>>,
         args: &[Arg<'a>],
         cx: &Cx,
+        usage: Use,
     ) -> Result<Arg<'a>> {
         let mut args = c.given(args);
         while args.len() < c.def.call.params().items.len() {
@@ -638,7 +679,7 @@ impl<'a> Engine<'a, '_, '_> {
             &args,
             link,
             cx,
-            Use::Value,
+            usage,
         )
     }
 
@@ -723,7 +764,8 @@ impl<'a> Engine<'a, '_, '_> {
                     functions: all,
                     ..Choice::default()
                 };
-                return self.alternatives(call, &choice, cx, more);
+                let (out, _) = self.alternatives(call, &choice, cx, more)?;
+                return Ok(out);
             }
         }
         if c.def.call.body().is_none() {
@@ -772,14 +814,15 @@ impl<'a> Engine<'a, '_, '_> {
         }
     }
 
-    /// Every candidate stays visible. None of them is certain.
+    /// Every candidate stays visible. None of them is certain. The flag tells
+    /// that there are no others and all of them throw.
     pub(super) fn alternatives(
         &mut self,
         call: &Call<'a>,
         choice: &Choice<'a>,
         cx: &Cx,
         more: bool,
-    ) -> Result<Arg<'a>> {
+    ) -> Result<(Arg<'a>, bool)> {
         let all = &choice.functions;
         let bodies = |c: &&Rc<Closure<'a>>| c.def.call.body().is_some();
         let omitted = all
@@ -793,6 +836,8 @@ impl<'a> Engine<'a, '_, '_> {
         }
         let single = all.len() == 1 && choice.globals.is_empty() && !more;
         let mut out: Option<Arg> = None;
+        let complete = !(more || choice.open) && choice.globals.is_empty();
+        let mut throws = complete && all.iter().all(|c| bodies(&c));
         let activation = self.activation();
         for (i, c) in all.iter().filter(bodies).enumerate().take(ALTERNATIVES) {
             let label = match &c.def.class {
@@ -815,8 +860,10 @@ impl<'a> Engine<'a, '_, '_> {
                 branch: i,
                 of: 0,
             };
-            let value = self.aside(&BTreeSet::new(), |e| {
-                e.enter_call(
+            let before = self.path.clone();
+            let mut value = Arg::unknown();
+            let end = self.arm(&before, &BTreeSet::new(), |e| {
+                value = e.enter_call(
                     &c.def,
                     c.scope.clone(),
                     c.receiver(call.recv.as_ref()),
@@ -824,8 +871,10 @@ impl<'a> Engine<'a, '_, '_> {
                     call.link.clone(),
                     &cx.under(guard),
                     call.usage,
-                )
+                )?;
+                Ok(())
             })?;
+            throws &= end.fails();
             out = Some(match out {
                 Some(old) => old.join(value),
                 None => value,
@@ -858,7 +907,7 @@ impl<'a> Engine<'a, '_, '_> {
                 None => value,
             });
         }
-        Ok(out.unwrap_or_else(|| call.opaque()))
+        Ok((out.unwrap_or_else(|| call.opaque()), throws))
     }
 
     /// The receiver has a declared type without an implementation of its own.
@@ -895,6 +944,7 @@ impl<'a> Engine<'a, '_, '_> {
             functions: all,
             ..Choice::default()
         };
-        self.alternatives(call, &choice, cx, more)
+        let (out, _) = self.alternatives(call, &choice, cx, more)?;
+        Ok(out)
     }
 }

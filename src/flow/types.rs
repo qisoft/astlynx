@@ -107,7 +107,7 @@ impl<'a> Engine<'a, '_, '_> {
                                     ..Arg::object(kind, String::new(), Home::Local)
                                 },
                             };
-                            Kind::Promise(Rc::new(value), false)
+                            Kind::Promise(Rc::new(value), Fate::Open)
                         }
                         "Readonly" | "NonNullable" | "Required" | "Partial" | "Awaited" => {
                             inner.map_or(Kind::Unknown, |t| self.typed(unit, t, depth + 1))
@@ -218,5 +218,19 @@ impl<'a> Engine<'a, '_, '_> {
         }
         out.sort_by_key(|d| (d.unit.path.clone(), d.at));
         Ok((out, more))
+    }
+}
+
+/// The type rules out null and undefined.
+pub(super) fn definite(t: &TSType) -> bool {
+    match t {
+        TSType::TSAnyKeyword(_)
+        | TSType::TSUnknownKeyword(_)
+        | TSType::TSUndefinedKeyword(_)
+        | TSType::TSNullKeyword(_)
+        | TSType::TSVoidKeyword(_) => false,
+        TSType::TSUnionType(u) => u.types.iter().all(definite),
+        TSType::TSParenthesizedType(p) => definite(&p.type_annotation),
+        _ => true,
     }
 }
