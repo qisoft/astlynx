@@ -385,6 +385,9 @@ pub(crate) struct Engine<'a, 'g, 'db> {
     pub inputs: Vec<Input<'a>>,
     /// Definitions entered, in call order. Used to choose source.
     pub visited: Vec<Rc<Def<'a>>>,
+    /// What the result of the inspected function depends on, besides its
+    /// arguments and constants.
+    pub depends: BTreeSet<String>,
     /// Branches that known arguments rule out.
     pub pruned: Vec<Value>,
     /// Competing implementations of one call.
@@ -458,6 +461,7 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
             steps: vec![],
             inputs: vec![],
             visited: vec![],
+            depends: BTreeSet::new(),
             pruned: vec![],
             candidates: vec![],
             limited: false,
@@ -537,7 +541,9 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
         // Closures handed to the caller can still run afterwards.
         let returned = frame.returns.take();
         self.path = Path::default();
-        for (value, _) in returned {
+        for (value, control) in returned {
+            self.depends.extend(value.sources());
+            self.depends.extend(control);
             self.release(&value, "returned_callback", &cx, 0)?;
         }
         frame.active.set(false);

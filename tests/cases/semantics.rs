@@ -933,3 +933,39 @@ fn an_owner_is_found_behind_many_other_declarations() {
         "{v}"
     );
 }
+
+#[test]
+fn a_result_of_arguments_and_constants_is_named_as_such() {
+    let basis = |code: &str| {
+        let (v, _) = steps(code, "cache");
+        v["properties"]["determinism"]["basis"].is_string()
+    };
+    let prices = "const PRICES: Readonly<Record<string, number>> = { pen: 2 }\n";
+    assert!(basis(&format!("{prices}export function run(sku: string, n: number){{ const p = PRICES[sku]; if (!p) throw new Error(sku); return p * n }}")));
+    for body in [
+        "return PRICES[sku] * Date.now()",
+        "return PRICES[sku] * rate",
+        "if (rate > 1) return 1; return 2",
+        "return sku + (globalThis as any).tenant",
+        "return load(sku)",
+    ] {
+        let code = format!("{prices}declare function load(x: any): any\nlet rate = 1\nexport function set(x: number){{ rate = x }}\nexport function run(sku: any){{ {body} }}");
+        assert!(!basis(&code), "{body}");
+    }
+}
+
+#[test]
+fn the_little_rest_of_a_file_is_shown() {
+    let s = Sandbox::new();
+    let filler = |n: usize| "// note\n".repeat(n);
+    let code = "export function run(){ return 1 }\n";
+    let whole = |n: usize, flags: &[&str]| {
+        s.write("a.ts", &format!("{code}{}", filler(n)));
+        let v = s.query_with(&s.root, "inspect", "run", flags);
+        let file = &v["source"]["items"][0];
+        file["lines"].as_array().unwrap().len() as u64 == file["file_lines"].as_u64().unwrap()
+    };
+    assert!(whole(24, &[]));
+    assert!(!whole(60, &[]));
+    assert!(!whole(24, &["--select", "source"]));
+}

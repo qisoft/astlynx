@@ -313,6 +313,7 @@ fn trace<'a>(
     }
     let has = |names: &[&str]| names.iter().any(|n| fields.contains(n));
     let mut unstable = vec![];
+    let mut constants: Vec<String> = vec![];
     if has(&["inputs", "determinism", "purity", "properties"]) {
         let mut rows = vec![];
         for input in engine.inputs.clone() {
@@ -325,6 +326,9 @@ fn trace<'a>(
                 if let Some(unit) = engine.units.get(strv(&row["declared"], "path"))? {
                     row["text"] = json!(declaration_text(&unit, line as usize));
                 }
+            }
+            if row["stable"] == "yes" {
+                constants.push(input.id.clone());
             }
             if row["stable"] == "no" || row["stable"] == "unknown" {
                 unstable.push((row["stable"] == "no", input.name.clone()));
@@ -348,6 +352,25 @@ fn trace<'a>(
         .collect();
     let contract = &engine.units.graph.config["contracts"][&def.name];
     let (mut properties, mut conflicts) = crate::graph::properties(&kinds, contract);
+    let settled = |k: &&str| *k == "error" || k.starts_with("mutation.");
+    // The parts of a constant are constant as well.
+    let constant = |source: &String| {
+        let id = source.strip_prefix(MAYBE).unwrap_or(source);
+        let mut all = constants.iter();
+        all.any(|c: &String| {
+            let rest = id.strip_prefix(c.as_str());
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '[']))
+        })
+    };
+    let known = !engine.limited && kinds.iter().all(settled) && engine.depends.iter().all(constant);
+    if known && unstable.is_empty() && has(&["determinism", "properties"]) {
+        // Every call was followed, and every part of the result has a source.
+        properties["determinism"]["basis"] =
+            json!("the result depends only on arguments and constants");
+        if properties["determinism"]["evidence"] == "unknown" {
+            properties["determinism"]["evidence"] = json!("inferred");
+        }
+    }
     if !unstable.is_empty() {
         let names: Vec<_> = unstable.iter().map(|(_, n)| n.as_str()).collect();
         let changes = unstable.iter().any(|(no, _)| *no);
@@ -378,7 +401,7 @@ fn trace<'a>(
         if fields.contains("properties") || fields.contains(name) {
             let p = &properties[name];
             let mut row = json!({"evidence":p["evidence"]});
-            for k in ["risk", "declared"] {
+            for k in ["risk", "basis", "declared"] {
                 if !p[k].is_null() {
                     row[k] = p[k].clone();
                 }

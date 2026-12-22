@@ -166,7 +166,10 @@ fn source(v: &Value, out: &mut Vec<String>) {
             .flatten()
             .filter(|p| matches!(strv(p, "role"), "target" | "callee" | "writer"))
             .map(|p| {
-                if p["partial"] == true {
+                if p["partial"] == true && v["declaration"] == "class" {
+                    let (name, lines) = (strv(p, "name"), &p["body_lines"]);
+                    format!("{name} (heads in {lines} lines, inspect a member for its code and what that needs)")
+                } else if p["partial"] == true {
                     format!("{} (key lines of {})", strv(p, "name"), p["body_lines"])
                 } else {
                     strv(p, "name").to_owned()
@@ -454,7 +457,7 @@ fn parsed(v: &Value) -> String {
     if let Some(properties) = v["properties"].as_object() {
         for (k, p) in properties {
             let mut line = format!("{k} {}", strv(p, "evidence"));
-            if let Some(risk) = p["risk"].as_str() {
+            for risk in ["risk", "basis"].iter().filter_map(|k| p[*k].as_str()) {
                 line.push_str(&format!(" · {risk}"));
             }
             if let Some(claim) = p.get("declared") {
@@ -738,7 +741,7 @@ fn plain(v: &Value) -> String {
     if let Some(properties) = v["properties"].as_object() {
         for (k, p) in properties {
             let mut line = format!("{k} {}", strv(p, "evidence"));
-            if let Some(risk) = p["risk"].as_str() {
+            for risk in ["risk", "basis"].iter().filter_map(|k| p[*k].as_str()) {
                 line.push_str(&format!(" · {risk}"))
             }
             if let Some(claim) = p.get("declared") {

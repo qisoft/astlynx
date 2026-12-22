@@ -600,7 +600,10 @@ pub(crate) fn properties(kinds: &BTreeSet<&str>, contract: &Value) -> (Value, Ve
     for (property, reason) in [
         (
             "purity",
-            (writes || has(outside)).then_some("possible observable effect or mutation"),
+            match writes || outside.iter().any(|k| *k != "error" && kinds.contains(k)) {
+                true => Some("possible observable effect or mutation"),
+                false => has(&["error"]).then_some("can throw"),
+            },
         ),
         (
             "determinism",

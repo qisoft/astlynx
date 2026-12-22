@@ -13,6 +13,9 @@ const WHOLE_FILE: usize = 30;
 const WHOLE_REACHED: usize = 15;
 /// Naming the rest of a file costs more than showing so few lines.
 const REST: usize = 3;
+/// So few more lines settle that nothing else in the file matters. A second
+/// request would repeat all of them.
+const REST_OF_TARGET: usize = 25;
 pub(super) const WHOLE_BODY: usize = 170;
 const CALLEE_BODY: usize = 45;
 const CLASS_BODY: usize = 80;
@@ -25,8 +28,10 @@ const THIN_BODY: usize = 14;
 const USE_BODY: usize = 30;
 const WRITER_BODY: usize = 12;
 /// Lines of other methods that write the same fields.
-const PEERS: usize = 40;
+const PEERS: usize = 50;
 const PEER_FILE: usize = 150;
+/// Bytes for them, whatever the target took.
+const PEER_SOURCE: usize = 2_500;
 const IMPORTS: usize = 14;
 const TYPE_BODY: usize = 20;
 
@@ -109,11 +114,23 @@ fn critical(unit: &Unit, def: &Def, steps: &[Step]) -> BTreeSet<usize> {
             | AstKind::AssignmentExpression(_) => {
                 out.insert(from);
             }
+            // Nobody calls a function here for its value.
+            AstKind::ExpressionStatement(s) if calls(&s.expression) => {
+                out.insert(from);
+            }
             _ => {}
         }
     }
     close_gaps(&mut out, 2);
     out
+}
+
+fn calls(e: &Expression) -> bool {
+    match e.get_inner_expression() {
+        Expression::CallExpression(_) | Expression::AwaitExpression(_) => true,
+        Expression::ChainExpression(c) => matches!(c.expression, ChainElement::CallExpression(_)),
+        _ => false,
+    }
 }
 
 /// Showing a line costs less than marking its absence.
@@ -134,6 +151,8 @@ pub(super) struct Excerpt<'a> {
     /// Bytes of all pieces, also of those that ignore the budget.
     spent: usize,
     units: HashMap<String, Rc<Unit<'a>>>,
+    /// The file that is shown as a whole if only a little of it is missing.
+    whole: Option<String>,
 }
 
 impl<'a> Excerpt<'a> {
@@ -144,6 +163,7 @@ impl<'a> Excerpt<'a> {
             left: SOURCE,
             spent: 0,
             units: HashMap::new(),
+            whole: None,
         }
     }
 
@@ -267,7 +287,11 @@ impl<'a> Excerpt<'a> {
                 let shown = lines.clone();
                 let count = unit.text.lines().count();
                 close_gaps(&mut lines, 1);
-                if lines.len() + REST >= count {
+                let rest = match self.whole.as_deref() == Some(path) {
+                    true => REST_OF_TARGET,
+                    false => REST,
+                };
+                if lines.len() + rest >= count {
                     lines.extend(1..=count);
                 }
                 lines.retain(|&l| {
@@ -406,6 +430,7 @@ pub(super) fn choose<'a>(
     let unit = &def.unit;
     let (first, last) = extent(unit, def.span);
     let count = unit.text.lines().count();
+    out.whole = (scope == Scope::Whole).then(|| unit.path.clone());
     let (lines, total) = match last - first < WHOLE_BODY {
         true if scope == Scope::Whole && count <= WHOLE_FILE => ((1..=count).collect(), None),
         true => ((first..=last).collect(), None),
@@ -443,9 +468,26 @@ fn peers<'a>(
         return Ok(());
     };
     let unit = &class.unit;
+    // The method, and what it wraps.
+    let mut bodies = vec![def.span];
+    let calls = engine
+        .steps
+        .iter()
+        .filter_map(|s| s.chain[0].target.as_ref());
+    for t in calls.filter(|_| thin) {
+        let own = |d: &&Rc<Def>| {
+            d.unit.path == unit.path && t["line"] == d.unit.line(d.at) && t["path"] == *unit.path
+        };
+        let called = engine.visited.iter().find(own).map(|d| d.span);
+        bodies.extend(called.filter(|s| !bodies.contains(s)));
+    }
     let mut names: Vec<String> = vec![];
     for step in &engine.steps {
-        let near = step.chain.len() == 1 || thin && step.chain.len() == 2;
+        let site = step.site();
+        let near = site.path == unit.path
+            && bodies
+                .iter()
+                .any(|s| (unit.line(s.start)..=unit.line(s.end - 1)).contains(&site.line));
         let resource = step.data.get("resource").and_then(Value::as_str);
         let Some(field) = resource.and_then(|r| r.strip_prefix("this.")) else {
             continue;
@@ -459,6 +501,7 @@ fn peers<'a>(
             names.push(field);
         }
     }
+    out.left = out.left.max(PEER_SOURCE);
     // The functions with the lines that write one of the fields.
     let mut found: Vec<(Span, String, BTreeSet<usize>)> = vec![];
     for name in names {
@@ -497,9 +540,11 @@ fn peers<'a>(
         }
     }
     let mut left = PEERS;
+    // Short ones first, as a whole while there is room.
+    found.sort_by_key(|(span, ..)| unit.line(span.end - 1) - unit.line(span.start));
     for (span, name, writes) in found {
         let (first, last) = (unit.line(span.start), unit.line(span.end - 1));
-        let whole = last - first < WRITER_BODY;
+        let whole = last - first < left;
         let lines: BTreeSet<usize> = match whole {
             true => (first..=last).collect(),
             false => {
