@@ -13,7 +13,10 @@ impl<'a> Engine<'a, '_, '_> {
         let base = class.class.super_class.as_ref()?;
         let result = match base.get_inner_expression() {
             Expression::Identifier(id) => match class.unit.symbol(id) {
-                Some(symbol) => self.symbol(&class.unit, symbol),
+                Some(symbol) => match class.scope.as_ref().and_then(|s| s.find(symbol)) {
+                    Some((_, value)) => Ok(value),
+                    None => self.symbol(&class.unit, symbol),
+                },
                 None => Ok(Arg::object(
                     Kind::Unknown,
                     id.name.to_string(),
@@ -145,7 +148,7 @@ impl<'a> Engine<'a, '_, '_> {
                             value.val = Val::Func(Rc::new(next));
                         }
                     }
-                    if self.later > 0 && self.units.assigned(name) {
+                    if self.stale(shape, name) {
                         // Another round or other code may have replaced it.
                         value = value.join(Arg {
                             id: part.id,
@@ -156,7 +159,7 @@ impl<'a> Engine<'a, '_, '_> {
                     return value;
                 }
                 let getter = shape.has_getter(name);
-                let changed = self.later > 0 && self.units.assigned(name);
+                let changed = self.stale(shape, name);
                 let known = !shape.is_open() && !getter && !changed;
                 if object.home == Home::Local && object.exact && known {
                     return Arg::new(Val::Undefined);
@@ -169,7 +172,7 @@ impl<'a> Engine<'a, '_, '_> {
             }
             Val::Class(class) => match self.static_member(class, name, false) {
                 Some(Member::Method(def, MethodDefinitionKind::Method)) => {
-                    closure_of(def, Some(object.clone()))
+                    self.method_of(def, object, class)
                 }
                 Some(Member::Property(owner, p)) => {
                     let value = p
@@ -225,6 +228,41 @@ impl<'a> Engine<'a, '_, '_> {
         }
     }
 
+    /// Other code may have written the property since the walk saw the object.
+    fn stale(&self, shape: &Shape<'a>, name: &str) -> bool {
+        let era = self.here.era;
+        era > 0 && shape.is_older(era) && self.units.assigned(name)
+    }
+
+    /// A method read from an object. A class can bind its methods, which
+    /// shows as an assignment of the name, a decorator or a helper.
+    fn method_of(&self, def: Rc<Def<'a>>, object: &Arg<'a>, class: &ClassRef<'a>) -> Arg<'a> {
+        let decorated = |c: &ClassRef| {
+            let mut items = c.class.body.body.iter();
+            !c.class.decorators.is_empty()
+                || items.any(|i| {
+                    matches!(i, ClassElement::MethodDefinition(m)
+                        if m.span == def.span && !m.decorators.is_empty())
+                })
+        };
+        let helped = |c: &ClassRef| {
+            let mut items = c.class.body.body.iter();
+            items.any(|i| {
+                matches!(i, ClassElement::MethodDefinition(m)
+                    if m.kind == MethodDefinitionKind::Constructor
+                        && c.unit.slice(m.span).to_ascii_lowercase().contains("bind"))
+            })
+        };
+        let owner = def.class.as_deref().unwrap_or(class);
+        let fixed = self.units.assigned(&def.name)
+            || [class, owner]
+                .into_iter()
+                .any(|c| decorated(c) || helped(c));
+        let mut closure = Closure::new(def.clone(), None, Some(object.clone()));
+        closure.fixed = fixed;
+        Arg::new(Val::Func(Rc::new(closure)))
+    }
+
     pub(super) fn settle<T>(&mut self, value: Option<Result<T>>) -> Option<T> {
         match value? {
             Ok(value) => Some(value),
@@ -244,7 +282,7 @@ impl<'a> Engine<'a, '_, '_> {
     ) -> Arg<'a> {
         match self.class_member(class, name, false) {
             Some(Member::Method(def, MethodDefinitionKind::Method)) => {
-                closure_of(def, Some(object.clone()))
+                self.method_of(def, object, class)
             }
             Some(Member::Method(def, _)) => {
                 // The value of an accessor comes from its return type.
@@ -270,7 +308,7 @@ impl<'a> Engine<'a, '_, '_> {
                         call,
                         class: Some(owner),
                     });
-                    return closure_of(def, Some(object.clone()));
+                    return self.method_of(def, object, class);
                 }
                 let kind = p.type_annotation.as_ref().map_or(Kind::Unknown, |t| {
                     self.type_kind(&owner.unit, &t.type_annotation)

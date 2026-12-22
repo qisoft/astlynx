@@ -73,192 +73,27 @@ impl<'a> Closure<'a> {
                     .all(|(a, b)| alike(a, b))
     }
     /// What `this` is in a call. A method that was read from an object and is
-    /// called alone has lost it. The class of an instance is still worth a try.
+    /// called alone has lost it. Class bodies are strict, so nothing is left.
     pub fn receiver(&self, recv: Option<&Arg<'a>>) -> Option<Arg<'a>> {
-        let literal = |a: &Arg| matches!(a.val, Val::Object(Kind::Literal(_)));
         let lost = recv.is_none() && !self.fixed && !self.def.call.arrow();
         match &self.this {
-            Some(this) if lost && literal(this) => Some(Arg::unknown()),
+            Some(_) if lost && self.def.class.is_some() => Some(Arg::new(Val::Undefined)),
+            Some(_) if lost => Some(Arg::unknown()),
             Some(this) => Some(this.clone()),
             None => recv.cloned(),
         }
     }
+    /// What `this` can be when other code runs the function. It often gets the
+    /// receiver as well, so the class of an instance is still worth a try.
+    pub fn handed_receiver(&self) -> Option<Arg<'a>> {
+        let literal = |a: &Arg| matches!(a.val, Val::Object(Kind::Literal(_)));
+        match &self.this {
+            Some(this) if literal(this) => self.receiver(None),
+            this => this.clone(),
+        }
+    }
     pub fn given(&self, args: &[Arg<'a>]) -> Vec<Arg<'a>> {
         self.bound.iter().chain(args).cloned().collect()
-    }
-}
-
-/// Known properties of an object literal, or of one of several literals.
-#[derive(Default)]
-pub(crate) struct Shape<'a> {
-    props: RefCell<HashMap<String, Arg<'a>>>,
-    getters: RefCell<HashMap<String, Rc<Closure<'a>>>>,
-    setters: RefCell<HashMap<String, Rc<Closure<'a>>>>,
-    order: RefCell<Vec<String>>,
-    /// Other properties may exist.
-    open: Cell<bool>,
-    /// Stands for an object that was not found. Nothing is ever known of it.
-    blind: bool,
-    /// The object is one of these. Its own tables stay empty, so a change
-    /// through any name of an object is visible through all of them.
-    either: Vec<Rc<Shape<'a>>>,
-}
-impl<'a> Shape<'a> {
-    pub fn unknown() -> Self {
-        Self {
-            open: Cell::new(true),
-            blind: true,
-            ..Self::default()
-        }
-    }
-    /// Objects can refer to each other. Nothing else would release them.
-    pub fn clear(&self) {
-        self.props.take();
-        self.getters.take();
-        self.setters.take();
-    }
-    fn one_of(all: [&Rc<Shape<'a>>; 2]) -> Self {
-        let mut either: Vec<Rc<Shape<'a>>> = vec![];
-        for shape in all {
-            let parts = match shape.either.is_empty() {
-                true => std::slice::from_ref(shape),
-                false => &shape.either[..],
-            };
-            for part in parts {
-                let known = either
-                    .iter()
-                    .any(|p| Rc::ptr_eq(p, part) || p.blind && part.blind);
-                if !known {
-                    either.push(part.clone());
-                }
-            }
-        }
-        if either.len() > ALTERNATIVES {
-            // Too many to follow. None of them is known any more.
-            either.iter().for_each(|p| p.blur());
-            either.truncate(1);
-            either.push(Rc::new(Self::unknown()));
-        }
-        Self {
-            either,
-            ..Self::default()
-        }
-    }
-    /// Other properties than the named ones may exist.
-    pub fn is_open(&self) -> bool {
-        self.open.get() || self.either.iter().any(|p| p.is_open())
-    }
-    /// Other code can add properties from now on.
-    pub fn publish(&self) {
-        self.open.set(true);
-        self.either.iter().for_each(|p| p.publish());
-    }
-    /// The value of a data property that is known to exist somewhere.
-    pub fn prop(&self, name: &str) -> Option<Arg<'a>> {
-        if self.either.is_empty() {
-            return self.props.borrow().get(name).cloned();
-        }
-        let all: Vec<_> = self.either.iter().map(|p| (p.prop(name), p)).collect();
-        if all.iter().all(|(value, _)| value.is_none()) {
-            return None;
-        }
-        all.into_iter()
-            .map(|(value, part)| match value {
-                Some(value) => value,
-                None if part.is_open() || part.has_getter(name) => Arg::unknown(),
-                None => Arg::new(Val::Undefined),
-            })
-            .reduce(Arg::join)
-    }
-    /// Property names in the order of enumeration.
-    pub fn names(&self) -> Vec<String> {
-        let mut out = self.order.borrow().clone();
-        for part in &self.either {
-            for name in part.names() {
-                if !out.contains(&name) {
-                    out.push(name);
-                }
-            }
-        }
-        let index = |name: &String| {
-            let number = name.parse::<u32>().ok()?;
-            (number.to_string() == *name).then_some(number)
-        };
-        out.sort_by_key(|name| index(name).map_or((1, 0), |n| (0, n)));
-        out
-    }
-    /// Data properties in the order of enumeration.
-    pub fn entries(&self) -> Vec<(String, Arg<'a>)> {
-        let names = self.names().into_iter();
-        names
-            .filter_map(|name| self.prop(&name).map(|value| (name, value)))
-            .collect()
-    }
-    fn accessors(&self, name: &str, set: bool, out: &mut Vec<Rc<Closure<'a>>>) {
-        let table = if set { &self.setters } else { &self.getters };
-        out.extend(table.borrow().get(name).cloned());
-        for part in &self.either {
-            part.accessors(name, set, out);
-        }
-    }
-    pub fn getters(&self, name: &str) -> Vec<Rc<Closure<'a>>> {
-        let mut out = vec![];
-        self.accessors(name, false, &mut out);
-        out
-    }
-    pub fn setters(&self, name: &str) -> Vec<Rc<Closure<'a>>> {
-        let mut out = vec![];
-        self.accessors(name, true, &mut out);
-        out
-    }
-    pub fn has_getter(&self, name: &str) -> bool {
-        !self.getters(name).is_empty()
-    }
-    pub fn any_getter(&self) -> Vec<Rc<Closure<'a>>> {
-        let names = self.names().into_iter();
-        names.flat_map(|name| self.getters(&name)).collect()
-    }
-    fn listed(&self, name: &str) {
-        let mut order = self.order.borrow_mut();
-        if !order.iter().any(|n| n == name) {
-            order.push(name.to_owned());
-        }
-    }
-    /// A definition replaces an accessor. One of several objects only may
-    /// have the new value.
-    pub fn put(&self, name: &str, value: Arg<'a>) {
-        if !self.either.is_empty() {
-            for part in &self.either {
-                let old = part.prop(name);
-                let old = old.unwrap_or_else(|| match part.is_open() {
-                    true => Arg::unknown(),
-                    false => Arg::new(Val::Undefined),
-                });
-                part.put(name, old.join(value.clone()));
-            }
-            return;
-        }
-        if self.blind {
-            return;
-        }
-        self.getters.borrow_mut().remove(name);
-        self.setters.borrow_mut().remove(name);
-        self.listed(name);
-        self.props.borrow_mut().insert(name.to_owned(), value);
-    }
-    pub fn accessor(&self, name: &str, set: bool, code: Rc<Closure<'a>>) {
-        self.props.borrow_mut().remove(name);
-        self.listed(name);
-        let table = if set { &self.setters } else { &self.getters };
-        table.borrow_mut().insert(name.to_owned(), code);
-    }
-    /// Other code or an unknown key may have changed every property.
-    pub fn blur(&self) {
-        self.open.set(true);
-        self.either.iter().for_each(|p| p.blur());
-        for value in self.props.borrow_mut().values_mut() {
-            *value = std::mem::replace(value, Arg::unknown()).join(Arg::unknown());
-        }
     }
 }
 
@@ -277,14 +112,18 @@ pub(crate) enum Kind<'a> {
     Unknown,
     /// A built-in value whose methods are known not to run project code.
     Builtin,
-    Array,
-    Map,
-    Set,
-    Promise(Rc<Arg<'a>>),
+    /// Containers with their known items, by position.
+    Array(Rc<Shape<'a>>),
+    Map(Rc<Shape<'a>>),
+    Set(Rc<Shape<'a>>),
+    /// The value it fulfills with. The flag tells that it certainly rejects.
+    Promise(Rc<Arg<'a>>, bool),
     /// The flag marks a declared type. A subclass may be behind it.
     Instance(Rc<ClassRef<'a>>, bool),
     /// Declared by a type that only names a shape.
     Interface(Rc<Unit<'a>>, String),
+    /// Settles a promise that this code creates. The flag tells to reject it.
+    Settle(Rc<Shape<'a>>, bool),
     /// A platform request with its known options.
     Request(Rc<Shape<'a>>),
     Literal(Rc<Shape<'a>>),
@@ -307,6 +146,31 @@ pub(crate) enum Val<'a> {
     Any(Rc<Choice<'a>>),
     Class(Rc<ClassRef<'a>>),
     Object(Kind<'a>),
+}
+
+impl<'a> Kind<'a> {
+    /// The items of a container.
+    pub fn items(&self) -> Option<&Rc<Shape<'a>>> {
+        match self {
+            Kind::Array(items) | Kind::Map(items) | Kind::Set(items) => Some(items),
+            _ => None,
+        }
+    }
+    /// Properties or items that several names can share.
+    fn shared(&self) -> Option<&Rc<Shape<'a>>> {
+        match self {
+            Kind::Literal(shape) => Some(shape),
+            _ => self.items(),
+        }
+    }
+    fn with(&self, shape: Rc<Shape<'a>>) -> Self {
+        match self {
+            Kind::Array(_) => Kind::Array(shape),
+            Kind::Map(_) => Kind::Map(shape),
+            Kind::Set(_) => Kind::Set(shape),
+            _ => Kind::Literal(shape),
+        }
+    }
 }
 
 impl Val<'_> {
@@ -370,6 +234,26 @@ impl<'a> Arg<'a> {
             ..self.clone()
         }
     }
+    pub fn items(&self) -> Option<&Rc<Shape<'a>>> {
+        match &self.val {
+            Val::Object(kind) => kind.items(),
+            _ => None,
+        }
+    }
+    fn shared(&self) -> Option<&Rc<Shape<'a>>> {
+        match &self.val {
+            Val::Object(kind) => kind.shared(),
+            _ => None,
+        }
+    }
+    /// A promise that certainly rejects.
+    pub fn rejects(&self) -> bool {
+        matches!(self.val, Val::Object(Kind::Promise(_, true)))
+    }
+    /// Size of its texts. Copies of a value have their own.
+    pub fn weight(&self) -> usize {
+        self.id.len() + self.fresh.iter().map(String::len).sum::<usize>()
+    }
     pub fn truth(&self) -> Option<bool> {
         Some(match &self.val {
             Val::Undefined | Val::Null => false,
@@ -430,11 +314,14 @@ impl<'a> Arg<'a> {
     }
     /// Provably the same value.
     pub fn identical(&self, other: &Self) -> bool {
+        if let (Some(a), Some(b)) = (self.shared(), other.shared()) {
+            return Rc::ptr_eq(a, b);
+        }
         match (&self.val, &other.val) {
             (Val::Func(a), Val::Func(b)) => Rc::ptr_eq(a, b),
-            (Val::Object(Kind::Literal(a)), Val::Object(Kind::Literal(b))) => Rc::ptr_eq(a, b),
             (Val::Class(a), Val::Class(b)) => {
-                a.class.span == b.class.span && a.unit.path == b.unit.path
+                let around = |c: &ClassRef<'a>| c.scope.as_ref().map(Rc::as_ptr);
+                a.class.span == b.class.span && a.unit.path == b.unit.path && around(a) == around(b)
             }
             _ if self.constant() && other.constant() => self.describe() == other.describe(),
             _ => !self.id.is_empty() && self.id == other.id && self.exact && other.exact,
@@ -519,8 +406,11 @@ impl<'a> Arg<'a> {
             (Val::Num(a), Val::Num(b)) => a == b,
             (Val::Str(a), Val::Str(b)) => a == b,
             (Val::Func(a), Val::Func(b)) => a.same(b),
-            (Val::Object(Kind::Literal(a)), Val::Object(Kind::Literal(b))) => Rc::ptr_eq(a, b),
-            (Val::Object(_), Val::Object(_)) => self.id == other.id && !self.id.is_empty(),
+            (Val::Object(Kind::Promise(..)), _) | (_, Val::Object(Kind::Promise(..))) => false,
+            (Val::Object(a), Val::Object(b)) => match (a.shared(), b.shared()) {
+                (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                _ => self.id == other.id && !self.id.is_empty(),
+            },
             _ => false,
         };
         if same {
@@ -535,18 +425,39 @@ impl<'a> Arg<'a> {
                 fresh: self.fresh,
             };
         }
+        // An await treats any other value as a promise that fulfills with it.
+        let settled = |a: &Self| match &a.val {
+            Val::Object(Kind::Promise(inner, rejects)) => ((**inner).clone(), *rejects),
+            _ => (a.clone(), false),
+        };
+        let promise = |a: &Self| matches!(a.val, Val::Object(Kind::Promise(..)));
+        if promise(&self) || promise(&other) {
+            let ((a, x), (b, y)) = (settled(&self), settled(&other));
+            return Self {
+                exact: false,
+                home: self.home.max(other.home),
+                fresh: self.fresh,
+                ..Self::new(Val::Object(Kind::Promise(Rc::new(a.join(b)), x && y)))
+            };
+        }
         let absent = |a: &Self| matches!(a.val, Val::Undefined | Val::Null);
-        // Either object may be the one, so both have to agree on a property.
-        let literal = |a: &Self| match &a.val {
-            Val::Object(Kind::Literal(shape)) => Some(shape.clone()),
+        // Either object may be the one, so both have to agree on a property. A
+        // list without known items adds nothing to an unknown value.
+        let shapes = match (self.shared(), other.shared()) {
+            (Some(a), Some(b)) => Some((a.clone(), b.clone())),
+            (Some(a), None) if !absent(&other) => Some((a.clone(), Rc::new(Shape::unknown()))),
+            (None, Some(b)) if !absent(&self) => Some((b.clone(), Rc::new(Shape::unknown()))),
             _ => None,
         };
-        let shapes = match (literal(&self), literal(&other)) {
-            (Some(a), Some(b)) => Some((a, b)),
-            (Some(a), None) if !absent(&other) => Some((a, Rc::new(Shape::unknown()))),
-            (None, Some(b)) if !absent(&self) => Some((b, Rc::new(Shape::unknown()))),
+        let kind = [&self, &other].into_iter().find_map(|a| match &a.val {
+            Val::Object(kind)
+                if a.shared()
+                    .is_some_and(|s| kind.items().is_none() || s.holds()) =>
+            {
+                Some(kind.clone())
+            }
             _ => None,
-        };
+        });
         let mut kept = if absent(&self) || (other.home > self.home && !absent(&other)) {
             Self {
                 fresh: self.fresh,
@@ -556,8 +467,12 @@ impl<'a> Arg<'a> {
             self
         };
         kept.exact = false;
-        if let Some((a, b)) = shapes {
-            kept.val = Val::Object(Kind::Literal(Rc::new(Shape::one_of([&a, &b]))));
+        let both = shapes.zip(kind.or_else(|| match &kept.val {
+            Val::Object(kind) => kind.shared().map(|_| kind.clone()),
+            _ => None,
+        }));
+        if let Some(((a, b), kind)) = both {
+            kept.val = Val::Object(kind.with(Rc::new(Shape::one_of([&a, &b]))));
         } else if !matches!(kept.val, Val::Object(_) | Val::Func(_) | Val::Any(_)) {
             kept.val = Val::Unknown;
         }

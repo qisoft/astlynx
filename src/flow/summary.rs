@@ -189,7 +189,9 @@ pub(crate) fn sequence(steps: &[Step]) -> Sequence {
     let mut rows = vec![];
     let mut failures: Vec<Value> = vec![];
     let mut awaits = vec![];
-    let lasting = |s: &Step| (durable(s) || shared(s)) && s.timing.is_none();
+    // Nobody waits for these, so they may be done at any later point.
+    let loose = |s: &Step| matches!(s.timing, Some("promise" | "not awaited"));
+    let lasting = |s: &Step| (durable(s) || shared(s)) && (s.timing.is_none() || loose(s));
     // Effects that stay, by the number of their row.
     let kept: Vec<(usize, &Step)> = steps
         .iter()
@@ -261,8 +263,11 @@ pub(crate) fn sequence(steps: &[Step]) -> Sequence {
                 .iter()
                 .filter(|(_, d)| !excluded(d, step))
                 .filter_map(|(i, d)| {
-                    let why = overlap(d, step);
-                    let before = *i < n && why != Some(TOGETHER);
+                    let why = overlap(d, step).or(loose(d).then_some("not awaited"));
+                    if loose(d) && *i > n {
+                        return None;
+                    }
+                    let before = *i < n && why != Some(TOGETHER) && !loose(d);
                     if !before && why.is_none() {
                         return None;
                     }

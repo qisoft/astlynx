@@ -56,7 +56,7 @@ impl<'a> Engine<'a, '_, '_> {
             return Kind::Unknown;
         }
         match ty {
-            TSType::TSArrayType(_) | TSType::TSTupleType(_) => Kind::Array,
+            TSType::TSArrayType(_) | TSType::TSTupleType(_) => Kind::Array(self.items()),
             TSType::TSStringKeyword(_)
             | TSType::TSNumberKeyword(_)
             | TSType::TSBooleanKeyword(_)
@@ -94,19 +94,20 @@ impl<'a> Engine<'a, '_, '_> {
                 };
                 let Some(symbol) = unit.symbol(id) else {
                     return match id.name.as_str() {
-                        "Array" | "ReadonlyArray" => Kind::Array,
-                        "Map" | "WeakMap" | "ReadonlyMap" => Kind::Map,
-                        "Set" | "WeakSet" | "ReadonlySet" => Kind::Set,
+                        "Array" | "ReadonlyArray" => Kind::Array(self.items()),
+                        "Map" | "WeakMap" | "ReadonlyMap" => Kind::Map(self.items()),
+                        "Set" | "WeakSet" | "ReadonlySet" => Kind::Set(self.items()),
                         "Promise" | "PromiseLike" => {
                             let kind =
                                 inner.map_or(Kind::Unknown, |t| self.typed(unit, t, depth + 1));
-                            Kind::Promise(Rc::new(match kind {
+                            let value = match kind {
                                 Kind::Unknown => Arg::unknown(),
                                 kind => Arg {
                                     exact: false,
                                     ..Arg::object(kind, String::new(), Home::Local)
                                 },
-                            }))
+                            };
+                            Kind::Promise(Rc::new(value), false)
                         }
                         "Readonly" | "NonNullable" | "Required" | "Partial" | "Awaited" => {
                             inner.map_or(Kind::Unknown, |t| self.typed(unit, t, depth + 1))

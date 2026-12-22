@@ -1,5 +1,5 @@
 //! What platform objects and installed packages do.
-use super::{builtin::Method, calls::Call, enter::promise_of, walk::Use, *};
+use super::{builtin::Method, calls::Call, promise::promise_of, walk::Use, *};
 
 impl<'a> Engine<'a, '_, '_> {
     pub(super) fn builtin(
@@ -10,33 +10,19 @@ impl<'a> Engine<'a, '_, '_> {
         cx: &Cx,
     ) -> Result<Arg<'a>> {
         let recv = call.recv.clone().unwrap_or_else(Arg::unknown);
-        let item = recv.part("[]");
+        let item = self.element(&recv, None);
+        let reduces = call.name.starts_with("reduce");
         let mut returned = None;
-        let before = self.path.clone();
-        if let Some((at, required)) = builtin::callback(&call.name) {
-            let args = if call.name.starts_with("reduce") {
-                vec![Arg::unknown(), item.clone()]
-            } else {
-                vec![item.clone(), Arg::unknown(), recv.clone()]
+        // The callback of an empty list never runs.
+        let callback = builtin::callback(&call.name).filter(|_| !self.vacant(&recv));
+        if let Some((at, required)) = callback {
+            let args = match reduces {
+                true => vec![Arg::unknown(), item.clone()],
+                false => vec![item.clone(), Arg::unknown(), recv.clone()],
             };
-            if let Some(a) = call.arg(at) {
-                match &a.val {
-                    Val::Func(c) => {
-                        returned =
-                            Some(self.rounds(|e| {
-                                e.callback(call, c, &args, &cx.repeated(false), None)
-                            })?);
-                    }
-                    // A text or a plain value takes the place of an optional one.
-                    _ if required || a.callable() => {
-                        self.rounds(|e| e.unknown_callback(call, a, &cx.repeated(false)))?
-                    }
-                    _ => {}
-                }
-            }
+            let this = call.arg(at + 1).filter(|_| !reduces);
+            returned = self.each_item(call, call.arg(at), this, &args, required, cx)?;
         }
-        // The list may be empty, so a throw in the callback ends nothing here.
-        self.path = before;
         if matches!(method, Method::Array | Method::Collection) {
             let link = call.link.clone();
             let evidence = if matches!(recv.val, Val::Object(_)) {
@@ -67,7 +53,11 @@ impl<'a> Engine<'a, '_, '_> {
                     step.data.insert("alias".into(), json!(true));
                 }
             }
-            if let Val::Object(Kind::Literal(shape)) = &recv.val {
+            let shape = match &recv.val {
+                Val::Object(Kind::Literal(shape)) => Some(shape),
+                _ => recv.items(),
+            };
+            if let Some(shape) = shape {
                 self.epoch += 1;
                 shape.publish();
             }
@@ -75,8 +65,11 @@ impl<'a> Engine<'a, '_, '_> {
                 call.name.as_str(),
                 "set" | "add" | "push" | "unshift" | "splice" | "fill"
             );
-            if keeps && recv.home != Home::Local {
-                for a in &call.args {
+            for a in call.args.iter().filter(|_| keeps) {
+                if let Some(items) = recv.items() {
+                    self.hold(items, a);
+                }
+                if recv.home != Home::Local {
                     self.release(a, "stored_callback", cx, 0)?;
                 }
             }
@@ -86,11 +79,28 @@ impl<'a> Engine<'a, '_, '_> {
             fresh.extend(value.fresh.iter().cloned());
         }
         let mut out = match builtin::result(&call.name) {
-            builtin::Shape::Item => item,
+            // There may be no such item.
+            builtin::Shape::Item => self.element(&recv, Some(&Arg::unknown())),
             builtin::Shape::Array => {
                 let at = call.link.at();
+                let items = self.items();
+                match (&returned, call.name.as_str()) {
+                    (Some(value), "map" | "flatMap") => {
+                        self.hold(&items, value);
+                        self.hold_items(&items, value);
+                    }
+                    (_, "split" | "matchAll" | "keys") => {}
+                    _ => {
+                        self.hold_items(&items, &recv);
+                        for a in call.args.iter().filter(|_| call.name != "filter") {
+                            // Values that concat, with and toSpliced add.
+                            self.hold(&items, a);
+                            self.hold_items(&items, a);
+                        }
+                    }
+                }
                 Arg::object(
-                    Kind::Array,
+                    Kind::Array(items),
                     format!("{at}:{}::{}", call.link.column, call.name),
                     Home::Local,
                 )
@@ -101,8 +111,14 @@ impl<'a> Engine<'a, '_, '_> {
                     "sort" | "reverse" | "fill" | "set" | "add"
                 ) {
                     recv
-                } else if call.name.starts_with("reduce") {
-                    returned.unwrap_or_else(Arg::unknown)
+                } else if reduces {
+                    // Without a round the start value is the result. Without
+                    // a start value the first item takes its place.
+                    let start = call.arg(1).cloned().unwrap_or(item);
+                    match returned {
+                        Some(value) => start.join(value),
+                        None => start,
+                    }
                 } else {
                     call.plain()
                 }
@@ -112,18 +128,37 @@ impl<'a> Engine<'a, '_, '_> {
         Ok(out)
     }
 
-    /// Run code once for every item of a list.
-    fn rounds<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+    /// Run the callback of a built-in for every item of a list. The list may be
+    /// empty, so a throw in the callback ends nothing here.
+    fn each_item(
+        &mut self,
+        call: &Call<'a>,
+        callback: Option<&Arg<'a>>,
+        this: Option<&Arg<'a>>,
+        args: &[Arg<'a>],
+        required: bool,
+        cx: &Cx,
+    ) -> Result<Option<Arg<'a>>> {
+        let Some(a) = callback else { return Ok(None) };
+        let before = self.path.clone();
         let first = self.steps.len();
-        self.later += 1;
-        let result = run(self);
-        self.later -= 1;
+        let cx = cx.repeated(false);
+        let returned = self.again(|e| match &a.val {
+            Val::Func(c) => {
+                let this = c.receiver(this);
+                e.callback_on(call, c, this, args, &cx).map(Some)
+            }
+            // A text or a plain value takes the place of an optional one.
+            _ if required || a.callable() => e.unknown_callback(call, a, &cx).map(|()| None),
+            _ => Ok(None),
+        })?;
         self.grouped(first, control::ROUND);
-        result
+        self.path = before;
+        Ok(returned)
     }
 
     /// A built-in runs a function that is not fully known.
-    fn unknown_callback(&mut self, call: &Call<'a>, a: &Arg<'a>, cx: &Cx) -> Result<()> {
+    pub(super) fn unknown_callback(&mut self, call: &Call<'a>, a: &Arg<'a>, cx: &Cx) -> Result<()> {
         let inner = Call {
             unit: call.unit.clone(),
             recv: None,
@@ -153,106 +188,6 @@ impl<'a> Engine<'a, '_, '_> {
             }
         }
         Ok(())
-    }
-
-    pub(super) fn promise(&mut self, call: &Call<'a>, cx: &Cx) -> Result<Arg<'a>> {
-        let settled = match call.recv.as_ref().map(|r| &r.val) {
-            Some(Val::Object(Kind::Promise(inner))) => (**inner).clone(),
-            _ => Arg::unknown(),
-        };
-        let settled = flat(settled);
-        // What the next one fulfills with, by the outcome of this one.
-        let mut fulfilled = settled.clone();
-        let mut handled = None;
-        // Callbacks that always throw.
-        let mut failing = 0;
-        // One promise either fulfills or rejects.
-        let activation = self.activation();
-        for (i, a) in call.args.iter().enumerate() {
-            let rejected = call.name == "catch" || i == 1;
-            let always = call.name == "finally";
-            let mut inner = if always {
-                cx.clone()
-            } else {
-                let text = if rejected {
-                    "the promise rejects"
-                } else {
-                    "the promise fulfills"
-                };
-                cx.under(Guard {
-                    text: text.into(),
-                    at: Some((activation, 0)),
-                    branch: usize::from(rejected),
-                    of: 2,
-                })
-            };
-            let awaited = matches!(call.usage, Use::Awaited | Use::Joined);
-            if awaited && call.name == "then" && call.args.len() == 1 {
-                // The await throws if the promise rejects.
-                inner = cx.clone();
-            }
-            if !awaited {
-                // The code around has moved on when the callback fails.
-                inner.caught = false;
-                inner.sure = false;
-                inner.once = false;
-            }
-            let first = self.steps.len();
-            match &a.val {
-                Val::Func(c) => {
-                    let input = if rejected || always {
-                        Arg::unknown()
-                    } else {
-                        settled.clone()
-                    };
-                    let before = self.path.clone();
-                    let mut value = Arg::unknown();
-                    let end = self.arm(&before, &BTreeSet::new(), |e| {
-                        value = e.callback(call, c, &[input], &inner, Some("promise"))?;
-                        Ok(())
-                    })?;
-                    failing += usize::from(end.fails());
-                    match (always, rejected) {
-                        (true, _) => {}
-                        (_, true) => handled = Some(flat(value)),
-                        (_, false) => fulfilled = flat(value),
-                    }
-                }
-                _ if a.callable() => {
-                    inner.timing = inner.timing.or(Some("promise"));
-                    self.aside(&BTreeSet::new(), |e| {
-                        e.unknown_callback(call, a, &inner)?;
-                        Ok(Arg::unknown())
-                    })?;
-                    match (always, rejected) {
-                        (true, _) => {}
-                        (_, true) => handled = Some(Arg::unknown()),
-                        (_, false) => fulfilled = Arg::unknown(),
-                    }
-                }
-                _ => {}
-            }
-            for step in &mut self.steps[first..] {
-                step.late = true;
-            }
-        }
-        if failing > 0 && failing == call.args.len() && call.name != "catch" {
-            self.reject(call.usage);
-        }
-        Ok(promise_of(match handled {
-            Some(value) => fulfilled.join(value),
-            None => fulfilled,
-        }))
-    }
-
-    /// A promise certainly rejects. An await ends the path, and a list of
-    /// promises ends with it.
-    pub(super) fn reject(&mut self, usage: Use) {
-        match usage {
-            Use::Awaited => self.path.leave(Exit::Throw),
-            Use::Joined => self.rejected += 1,
-            _ => {}
-        }
     }
 
     pub(super) fn global(
@@ -297,24 +232,10 @@ impl<'a> Engine<'a, '_, '_> {
                 return Ok(Some(self.request_of(call, cx)?));
             }
             let kind = match path {
-                "Map" | "WeakMap" => Some((Kind::Map, "map")),
-                "Set" | "WeakSet" => Some((Kind::Set, "set")),
-                "Array" => Some((Kind::Array, "array")),
-                "Promise" => {
-                    if let Some(Val::Func(c)) = call.arg(0).map(|a| &a.val) {
-                        let settle = Arg::object(Kind::Builtin, "resolve".into(), Home::Local);
-                        let before = self.path.clone();
-                        self.callback(call, c, &[settle.clone(), settle], cx, None)?;
-                        // A throw in the executor rejects the promise.
-                        self.path = before;
-                    } else {
-                        self.escape(call, cx)?;
-                    }
-                    return Ok(Some(promise_of(Arg {
-                        home: Home::Unknown,
-                        ..Arg::unknown()
-                    })));
-                }
+                "Map" | "WeakMap" => Some((Kind::Map(self.filled(call)), "map")),
+                "Set" | "WeakSet" => Some((Kind::Set(self.filled(call)), "set")),
+                "Array" => Some((Kind::Array(self.filled(call)), "array")),
+                "Promise" => return self.promise_by(call, cx).map(Some),
                 _ => None,
             };
             if let Some((kind, label)) = kind {
@@ -350,6 +271,9 @@ impl<'a> Engine<'a, '_, '_> {
                 if reads.contains(&path) || path == "structuredClone" {
                     if let Some(value) = call.arg(0) {
                         self.enumerate(call, value, cx)?;
+                        if path == "JSON.stringify" {
+                            self.own_json(call, value, cx)?;
+                        }
                     }
                 }
                 let mut out = call.plain();
@@ -357,23 +281,42 @@ impl<'a> Engine<'a, '_, '_> {
                     "Object.keys" | "Object.values" | "Object.entries" | "Array.from"
                     | "Array.of" => {
                         let label = format!("{}:{}::{path}", call.link.at(), call.link.column);
+                        let items = self.items();
+                        let first = call.arg(0).cloned().unwrap_or_else(Arg::unknown);
+                        match (path, &first.val) {
+                            ("Object.keys", _) => {}
+                            ("Array.of", _) => {
+                                call.args.iter().for_each(|a| self.hold(&items, a));
+                            }
+                            (_, Val::Object(Kind::Literal(shape))) => {
+                                for (_, value) in shape.entries() {
+                                    self.hold(&items, &value);
+                                }
+                            }
+                            _ => self.hold_items(&items, &first),
+                        }
+                        if path == "Array.from" {
+                            let args = [self.element(&first, None), Arg::unknown()];
+                            let each = (call.arg(1), call.arg(2));
+                            if let Some(value) =
+                                self.each_item(call, each.0, each.1, &args, false, cx)?
+                            {
+                                self.hold(&items, &value);
+                            }
+                        }
                         out = Arg {
                             fresh: out.fresh,
-                            ..Arg::object(Kind::Array, label, Home::Local)
+                            ..Arg::object(Kind::Array(items), label, Home::Local)
                         };
-                        if path == "Array.from" {
-                            let before = self.path.clone();
-                            match call.arg(1).map(|a| (a, &a.val)) {
-                                Some((_, Val::Func(c))) => {
-                                    self.rounds(|e| {
-                                        e.callback(call, c, &[], &cx.repeated(false), None)
-                                    })?;
-                                }
-                                Some((a, _)) => self
-                                    .rounds(|e| e.unknown_callback(call, a, &cx.repeated(false)))?,
-                                None => {}
-                            }
-                            self.path = before;
+                    }
+                    "JSON.stringify" | "JSON.parse" => {
+                        // A list of keys can take the place of the replacer.
+                        let parses = path == "JSON.parse";
+                        let args = [Arg::unknown(), Arg::unknown()];
+                        let value = self.each_item(call, call.arg(1), None, &args, false, cx)?;
+                        out.fresh.extend(value.into_iter().flat_map(|v| v.fresh));
+                        if parses {
+                            out.val = Val::Unknown;
                         }
                     }
                     "Object.freeze" | "Object.seal" => {
@@ -394,7 +337,8 @@ impl<'a> Engine<'a, '_, '_> {
                         }
                     }
                     "Promise.resolve" => {
-                        out = promise_of(flat(call.arg(0).cloned().unwrap_or_else(Arg::unknown)));
+                        out = call.arg(0).cloned().unwrap_or_else(Arg::unknown);
+                        out = promise_of(out, false);
                     }
                     "Promise.reject" => {
                         let caught = cx.caught && matches!(call.usage, Use::Awaited | Use::Joined);
@@ -403,17 +347,16 @@ impl<'a> Engine<'a, '_, '_> {
                             ..cx.clone()
                         };
                         self.effect(call, &inner, "error", "proven", "rejected promise");
-                        self.reject(call.usage);
-                        out = promise_of(Arg::unknown());
+                        out = promise_of(Arg::unknown(), true);
                     }
                     _ if path.starts_with("Promise.") => {
                         let inner = Arg {
                             fresh: call.fresh(),
                             ..Arg::unknown()
                         };
-                        out = promise_of(inner);
+                        out = promise_of(inner, path == "Promise.all" && self.all_of(call));
                     }
-                    "JSON.parse" | "structuredClone" => {
+                    "structuredClone" => {
                         out.val = Val::Unknown;
                     }
                     _ => {}
@@ -428,7 +371,11 @@ impl<'a> Engine<'a, '_, '_> {
                         self.receive(call, &target, source, cx)?;
                     }
                 }
-                if let Val::Object(Kind::Literal(shape)) = &target.val {
+                let shape = match &target.val {
+                    Val::Object(Kind::Literal(shape)) => Some(shape),
+                    _ => target.items(),
+                };
+                if let Some(shape) = shape {
                     self.epoch += 1;
                     shape.blur();
                 }
@@ -453,7 +400,7 @@ impl<'a> Engine<'a, '_, '_> {
                 self.escape(call, cx)?;
                 let mut reply = call.opaque();
                 reply.val = Val::Object(Kind::Builtin);
-                Ok(Some(promise_of(reply)))
+                Ok(Some(promise_of(reply, false)))
             }
             "log" | "timer" | "process" => {
                 self.effect(call, cx, &kind, "inferred", "built-in");
@@ -465,8 +412,17 @@ impl<'a> Engine<'a, '_, '_> {
         }
     }
 
+    /// Items of a container that a constructor fills from another one.
+    fn filled(&mut self, call: &Call<'a>) -> Rc<Shape<'a>> {
+        let items = self.shape();
+        if let Some(from) = call.arg(0) {
+            self.hold_items(&items, from);
+        }
+        items
+    }
+
     /// Reading every property of an object runs its getters.
-    fn enumerate(&mut self, call: &Call<'a>, value: &Arg<'a>, cx: &Cx) -> Result<()> {
+    pub(super) fn enumerate(&mut self, call: &Call<'a>, value: &Arg<'a>, cx: &Cx) -> Result<()> {
         let Val::Object(Kind::Literal(shape)) = &value.val else {
             return Ok(());
         };
@@ -480,6 +436,26 @@ impl<'a> Engine<'a, '_, '_> {
                     e.accessor(&c, value, &[], link, &inner)
                 })?;
             }
+        }
+        Ok(())
+    }
+
+    /// A serialized object can supply its own text.
+    fn own_json(&mut self, call: &Call<'a>, value: &Arg<'a>, cx: &Cx) -> Result<()> {
+        let Val::Object(Kind::Literal(_)) = &value.val else {
+            return Ok(());
+        };
+        match self.member(value, "toJSON").val {
+            Val::Func(c) if value.exact => {
+                self.callback_on(call, &c, Some(value.clone()), &[], cx)?;
+            }
+            Val::Func(c) => {
+                let inner = cx.guarded("the object has this method");
+                self.aside(&value.sources(), |e| {
+                    e.callback_on(call, &c, Some(value.clone()), &[], &inner)
+                })?;
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -501,6 +477,8 @@ impl<'a> Engine<'a, '_, '_> {
                 Val::Object(Kind::Literal(from)) if !from.is_open() => match from.prop(&name) {
                     Some(value) => value,
                     None if from.has_getter(&name) => Arg::unknown(),
+                    // A property with a setter only reads as undefined.
+                    None if from.names().contains(&name) => Arg::new(Val::Undefined),
                     None => continue,
                 },
                 Val::Undefined | Val::Null => continue,
@@ -514,46 +492,6 @@ impl<'a> Engine<'a, '_, '_> {
             }
         }
         Ok(())
-    }
-
-    /// `new Request(input, options)`. Options win over those of the input.
-    fn request_of(&mut self, call: &Call<'a>, cx: &Cx) -> Result<Arg<'a>> {
-        let shape = self.shape();
-        match call.arg(0) {
-            Some(a) => match &a.val {
-                Val::Object(Kind::Request(from)) => {
-                    for (name, value) in from.entries() {
-                        shape.put(&name, value);
-                    }
-                    if from.is_open() {
-                        shape.publish();
-                    }
-                }
-                Val::Str(_) | Val::Object(Kind::Builtin) => shape.put("url", a.clone()),
-                // It can be another request.
-                _ => shape.publish(),
-            },
-            None => shape.publish(),
-        }
-        if let Some(options) = call.arg(1) {
-            match &options.val {
-                Val::Object(Kind::Literal(from)) => {
-                    self.enumerate(call, options, cx)?;
-                    for (name, value) in from.entries() {
-                        shape.put(&name, value);
-                    }
-                    if from.is_open() || !options.exact {
-                        shape.blur();
-                    }
-                }
-                Val::Undefined => {}
-                _ => shape.blur(),
-            }
-        }
-        let mut out = call.plain();
-        out.val = Val::Object(Kind::Request(shape));
-        out.exact = true;
-        Ok(out)
     }
 
     pub(super) fn external(
@@ -684,14 +622,6 @@ impl<'a> Engine<'a, '_, '_> {
         Ok(registry
             .apply(&rows, &site, graph, &[], &mut events)?
             .then(|| events.iter().map(|e| strv(e, "kind").to_owned()).collect()))
-    }
-}
-
-/// A promise never fulfills with another promise.
-fn flat(value: Arg) -> Arg {
-    match value.val {
-        Val::Object(Kind::Promise(inner)) => (*inner).clone(),
-        _ => value,
     }
 }
 

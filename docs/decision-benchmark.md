@@ -84,6 +84,7 @@ All of these were made after the development baseline and before any confirmatio
 - Project code can no longer change what the checks compare or report, and reads nothing outside of its folder.
 - d07 accepted a key without the name of the operation. A check now looks for keys that a charge and a refund of different orders share.
 - The gate checks the SHA-256 of the base binary. A limit that is met exactly passes, which floating point had prevented.
+- A check cannot pass because project code replaced a part of promises, a whole number counts the same with and without a fraction, a tool that crashes makes the attempt run again, and a run is complete only with every trial it was started with.
 - Three held-out checks were tightened without showing a candidate to them. h08 no longer renames an unexpected outcome, h09 holds the first mutation open to see that the second one waits, and h15 records requested waits instead of measuring time.
 
 ## Semantic pairs

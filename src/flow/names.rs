@@ -1,5 +1,5 @@
 //! Reads and writes of names and members.
-use super::{members::Member, walk::Use, *};
+use super::{members::Member, resolve::Found, walk::Use, *};
 
 /// An evaluated assignment target.
 pub(super) enum Place<'a> {
@@ -26,7 +26,7 @@ impl<'a> Engine<'a, '_, '_> {
             ));
         };
         if let Some((frame, arg)) = f.find(symbol) {
-            if self.later > 0 && !Rc::ptr_eq(&frame, f) && f.unit.mutated(symbol) {
+            if self.here.era > 0 && !Rc::ptr_eq(&frame, f) && f.unit.mutated(symbol) {
                 // The function around may have written it in the meantime.
                 let home = arg.home;
                 let id = id.name.to_string();
@@ -39,31 +39,22 @@ impl<'a> Engine<'a, '_, '_> {
             return Ok(arg);
         }
         let value = self.symbol(&f.unit.clone(), symbol)?;
-        let code = match &value.val {
-            // Functions, classes and imports are code, not inputs.
-            Val::Func(_) | Val::Class(_) => true,
-            Val::Object(Kind::External(..) | Kind::Namespace(_)) => true,
-            // The state of a shared instance is read through its members.
-            Val::Object(Kind::Instance(..)) => value.exact,
-            Val::Object(Kind::Literal(shape)) => {
-                let props = shape.entries();
-                value.exact
-                    && !shape.is_open()
-                    && !props.is_empty()
-                    && props.iter().all(|(_, p)| matches!(p.val, Val::Func(_)))
-            }
-            _ => false,
-        };
-        if matches!(value.home, Home::Module | Home::Captured) && !code {
-            self.input(f, symbol, &value, id.span, cx);
+        if state(&value) {
+            let known = self.imported_symbol(&f.unit, symbol);
+            let source = known.unwrap_or_else(|| (f.unit.clone(), symbol));
+            self.input(f, source, &value, id.span, cx);
         }
         Ok(value)
     }
 
-    fn input(&mut self, f: &Rc<Frame<'a>>, symbol: SymbolId, value: &Arg<'a>, span: Span, cx: &Cx) {
-        let (unit, symbol) = self
-            .imported_symbol(&f.unit, symbol)
-            .unwrap_or((f.unit.clone(), symbol));
+    fn input(
+        &mut self,
+        f: &Rc<Frame<'a>>,
+        (unit, symbol): (Rc<Unit<'a>>, SymbolId),
+        value: &Arg<'a>,
+        span: Span,
+        cx: &Cx,
+    ) {
         let name = unit.sem.scoping().symbol_name(symbol).to_owned();
         let link = self.link(&f.unit, span);
         self.read(
@@ -104,47 +95,33 @@ impl<'a> Engine<'a, '_, '_> {
                 None => Ok(Arg::unknown()),
             };
         }
+        // An absent object of an optional link ends the whole chain, and
+        // neither a key nor a getter behind it runs.
+        let gate = match m.optional() {
+            true => Some(m.object()),
+            false => calls::optional(m.object()),
+        };
+        if let Some(gate) = gate.filter(|g| self.gated(f, g.span()).is_none()) {
+            let target = Target {
+                value: self.expr(f, gate, cx)?,
+                recv: None,
+                name: String::new(),
+            };
+            return self.behind(f, gate, target, cx, |e, cx| e.member_expr(f, m, cx));
+        }
         let object = self.expr(f, m.object(), cx)?;
-        if m.optional() {
-            match object.nullish() {
-                Some(true) => return Ok(Arg::new(Val::Undefined)),
-                Some(false) => {}
-                None => {
-                    // Without the object neither the key nor a getter runs.
-                    let text = compact(f.unit.slice(m.object().span()), 60);
-                    let inner = cx.guarded(format!("{text} != null"));
-                    let fresh = object.sources();
-                    let mut out = self.aside(&fresh, |e| e.selected(f, m, &object, &inner))?;
-                    out.fresh.extend(fresh);
-                    return Ok(match out.val {
-                        Val::Unknown => out,
-                        _ => out.join(Arg::new(Val::Undefined)),
-                    });
-                }
-            }
-        }
-        if object.nullish() == Some(true) && calls::optional(m.object()).is_some() {
-            // The optional link before it ends the whole chain.
-            return Ok(Arg::new(Val::Undefined));
-        }
-        self.selected(f, m, &object, cx)
-    }
-
-    fn selected(
-        &mut self,
-        f: &Rc<Frame<'a>>,
-        m: &'a MemberExpression<'a>,
-        object: &Arg<'a>,
-        cx: &Cx,
-    ) -> Result<Arg<'a>> {
+        let object = &object;
         if let MemberExpression::ComputedMemberExpression(c) = m {
             let key = self.expr(f, &c.expression, cx)?;
             if let Val::Str(name) = &key.val {
                 return self.get(f, object, name, m.span(), cx);
             }
+            if self.absent(f, object, m.span(), cx) {
+                return Ok(Arg::unknown());
+            }
             let mut out = match &object.val {
                 Val::Object(Kind::Literal(shape)) => self.choices(object, shape),
-                _ => object.part("[]"),
+                _ => self.element(object, Some(&key)),
             };
             out.fresh.extend(key.sources());
             if let Val::Object(Kind::Literal(shape)) = &object.val {
@@ -176,6 +153,24 @@ impl<'a> Engine<'a, '_, '_> {
         self.enter_call(&c.def, c.scope.clone(), this, args, link, cx, Use::Value)
     }
 
+    /// Null and undefined have no properties. Any access throws.
+    pub(super) fn absent(
+        &mut self,
+        f: &Rc<Frame<'a>>,
+        object: &Arg<'a>,
+        span: Span,
+        cx: &Cx,
+    ) -> bool {
+        let absent = object.nullish() == Some(true);
+        if absent {
+            let link = self.link(&f.unit, span);
+            let reason = "uses a property of an absent value";
+            self.emit(cx, "error", "inferred", reason, link);
+            self.path.leave(Exit::Throw);
+        }
+        absent
+    }
+
     /// Read a property, through its accessor if it has one.
     pub(super) fn get(
         &mut self,
@@ -185,11 +180,7 @@ impl<'a> Engine<'a, '_, '_> {
         span: Span,
         cx: &Cx,
     ) -> Result<Arg<'a>> {
-        if object.nullish() == Some(true) {
-            let link = self.link(&f.unit, span);
-            let reason = "reads a property of an absent value";
-            self.emit(cx, "error", "inferred", reason, link);
-            self.path.leave(Exit::Throw);
+        if self.absent(f, object, span, cx) {
             return Ok(Arg::unknown());
         }
         self.receiver_read(f, object, name, span, cx);
@@ -205,7 +196,7 @@ impl<'a> Engine<'a, '_, '_> {
             }
             Val::Object(Kind::Literal(shape)) => {
                 let getters = shape.getters(name);
-                if let ([c], true) = (&getters[..], object.exact) {
+                if let ([c], true) = (&getters[..], object.exact && !shape.is_loose()) {
                     let link = self.link(&f.unit, span);
                     return self.accessor(c, object, &[], link, cx);
                 }
@@ -230,6 +221,16 @@ impl<'a> Engine<'a, '_, '_> {
                     let link = self.link(&f.unit, span);
                     let this = Some(object.clone());
                     return self.enter_call(&def, None, this, &[], link, cx, Use::Value);
+                }
+            }
+            Val::Object(Kind::Namespace(path)) => {
+                let found = self.exported(path, name, 0)?;
+                if let Some(Found::Symbol(unit, symbol)) = found {
+                    let value = self.symbol(&unit, symbol)?;
+                    if state(&value) {
+                        self.input(f, (unit, symbol), &value, span, cx);
+                    }
+                    return Ok(value);
                 }
             }
             _ => {}
@@ -376,8 +377,13 @@ impl<'a> Engine<'a, '_, '_> {
         }
         match target {
             AssignmentTarget::ArrayAssignmentTarget(t) => {
-                for item in t.elements.iter().flatten() {
-                    self.assign_default(f, item, value.part("[]"), kind, cx)?;
+                if self.absent(f, &value, t.span, cx) {
+                    return Ok(());
+                }
+                for (i, item) in t.elements.iter().enumerate() {
+                    let Some(item) = item else { continue };
+                    let part = self.element_at(&value, i);
+                    self.assign_default(f, item, part, kind, cx)?;
                 }
                 if let Some(rest) = &t.rest {
                     self.assign(f, &rest.target, value.part("[]"), kind, cx)?;
@@ -493,9 +499,22 @@ impl<'a> Engine<'a, '_, '_> {
             Place::Member(m, object, name) => (m, object, name),
             Place::Nothing => return Ok(()),
         };
+        if self.absent(f, &object, m.span(), cx) {
+            return Ok(());
+        }
+        if let Some(items) = object.items() {
+            items.publish();
+            self.hold(items, &value);
+            self.epoch += 1;
+        }
         if let Val::Object(Kind::Literal(shape)) = &object.val {
-            let setters = name.as_ref().map(|n| shape.setters(n)).unwrap_or_default();
-            if let ([c], true) = (&setters[..], object.exact) {
+            let setters = match &name {
+                Some(name) => shape.setters(name),
+                // The key may name any of them.
+                None => shape.any_setter(),
+            };
+            let certain = name.is_some() && object.exact && !shape.is_loose();
+            if let ([c], true) = (&setters[..], certain) {
                 let link = self.link(&f.unit, span);
                 self.accessor(c, &object, &[value], link, cx)?;
                 return Ok(());
@@ -511,15 +530,9 @@ impl<'a> Engine<'a, '_, '_> {
             self.epoch += 1;
             match &name {
                 None => shape.blur(),
-                // An accessor without a setter ignores the write.
-                Some(name) if shape.has_getter(name) => {}
                 Some(name) => {
-                    let next = match shape.prop(name) {
-                        Some(old) => old.join(value.clone()),
-                        None if cx.sure && !cx.many => value.clone(),
-                        None => Arg::new(Val::Undefined).join(value.clone()),
-                    };
-                    shape.put(name, next);
+                    let certain = self.certain(shape, cx);
+                    shape.write(name.as_str().into(), value.clone(), certain)
                 }
             }
         }
@@ -656,6 +669,26 @@ impl<'a> Engine<'a, '_, '_> {
             _ => None,
         }
     }
+}
+
+/// The value belongs to the module or to a function around. Functions,
+/// classes and imports are code. The state of a shared instance is read
+/// through its members.
+fn state(value: &Arg) -> bool {
+    let code = match &value.val {
+        Val::Func(_) | Val::Class(_) => true,
+        Val::Object(Kind::External(..) | Kind::Namespace(_)) => true,
+        Val::Object(Kind::Instance(..)) => value.exact,
+        Val::Object(Kind::Literal(shape)) => {
+            let props = shape.entries();
+            value.exact
+                && !shape.is_open()
+                && !props.is_empty()
+                && props.iter().all(|(_, p)| matches!(p.val, Val::Func(_)))
+        }
+        _ => false,
+    };
+    matches!(value.home, Home::Module | Home::Captured) && !code
 }
 
 pub(super) fn member_name(m: &MemberExpression) -> Option<String> {

@@ -1,0 +1,245 @@
+//! Properties of the objects that a walk creates. Containers use the same
+//! table for their items.
+use super::*;
+
+/// Known properties of an object literal, or of one of several literals.
+#[derive(Default)]
+pub(crate) struct Shape<'a> {
+    props: RefCell<HashMap<Rc<str>, Arg<'a>>>,
+    getters: RefCell<HashMap<Rc<str>, Rc<Closure<'a>>>>,
+    setters: RefCell<HashMap<Rc<str>, Rc<Closure<'a>>>>,
+    order: RefCell<Vec<Rc<str>>>,
+    /// Other properties may exist.
+    open: Cell<bool>,
+    /// Some way through the code removed an accessor.
+    loose: Cell<bool>,
+    /// Stands for an object that was not found. Nothing is ever known of it.
+    blind: bool,
+    /// Where the walk was when it created the object.
+    pub born: Point,
+    /// The object is one of these. Its own tables stay empty, so a change
+    /// through any name of an object is visible through all of them.
+    either: Vec<Rc<Shape<'a>>>,
+}
+
+/// A place in the walk, as far as it matters for objects.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub(crate) struct Point {
+    /// The alternative. Code in another one may run without this one.
+    pub region: usize,
+    /// The activation.
+    pub frame: usize,
+    /// The round or the later call. Others may have run in between.
+    pub era: usize,
+}
+
+impl<'a> Shape<'a> {
+    pub fn at(born: Point) -> Self {
+        Self {
+            born,
+            ..Self::default()
+        }
+    }
+    pub fn unknown() -> Self {
+        Self {
+            open: Cell::new(true),
+            blind: true,
+            ..Self::default()
+        }
+    }
+    /// Objects can refer to each other. Nothing else would release them.
+    pub fn clear(&self) {
+        self.props.take();
+        self.getters.take();
+        self.setters.take();
+    }
+    pub fn one_of(all: [&Rc<Shape<'a>>; 2]) -> Self {
+        let mut either: Vec<Rc<Shape<'a>>> = vec![];
+        for shape in all {
+            let parts = match shape.either.is_empty() {
+                true => std::slice::from_ref(shape),
+                false => &shape.either[..],
+            };
+            for part in parts {
+                let known = either
+                    .iter()
+                    .any(|p| Rc::ptr_eq(p, part) || p.blind && part.blind);
+                if !known {
+                    either.push(part.clone());
+                }
+            }
+        }
+        if either.len() > ALTERNATIVES {
+            // Too many to follow. None of them is known any more.
+            either.iter().for_each(|p| p.blur());
+            either.truncate(1);
+            either.push(Rc::new(Self::unknown()));
+        }
+        Self {
+            either,
+            ..Self::default()
+        }
+    }
+    /// Other properties than the named ones may exist.
+    pub fn is_open(&self) -> bool {
+        self.open.get() || self.either.iter().any(|p| p.is_open())
+    }
+    /// An accessor may be gone.
+    pub fn is_loose(&self) -> bool {
+        self.loose.get() || self.either.iter().any(|p| p.is_loose())
+    }
+    /// The object may have been created in another round.
+    pub fn is_older(&self, era: usize) -> bool {
+        match self.either.is_empty() {
+            true => self.born.era != era,
+            false => self.either.iter().any(|p| p.is_older(era)),
+        }
+    }
+    /// Other code can add properties from now on.
+    pub fn publish(&self) {
+        self.open.set(true);
+        self.either.iter().for_each(|p| p.publish());
+    }
+    /// The objects that this one may be.
+    pub fn parts(&self) -> &[Rc<Shape<'a>>] {
+        &self.either
+    }
+    pub fn len(&self) -> usize {
+        self.order.borrow().len()
+    }
+    /// Some property is known.
+    pub fn holds(&self) -> bool {
+        !self.order.borrow().is_empty() || self.either.iter().any(|p| p.holds())
+    }
+    /// The value of a data property that is known to exist somewhere.
+    pub fn prop(&self, name: &str) -> Option<Arg<'a>> {
+        if self.either.is_empty() {
+            return self.props.borrow().get(name).cloned();
+        }
+        let all: Vec<_> = self.either.iter().map(|p| (p.prop(name), p)).collect();
+        if all.iter().all(|(value, _)| value.is_none()) {
+            return None;
+        }
+        all.into_iter()
+            .map(|(value, part)| match value {
+                Some(value) => value,
+                None if part.is_open() || part.has_getter(name) => Arg::unknown(),
+                None => Arg::new(Val::Undefined),
+            })
+            .reduce(Arg::join)
+    }
+    /// Property names in the order of enumeration.
+    pub fn names(&self) -> Vec<Rc<str>> {
+        let mut out = self.order.borrow().clone();
+        if !self.either.is_empty() {
+            let mut seen = HashSet::new();
+            let all = self.either.iter().flat_map(|p| p.names());
+            out.extend(all.filter(|name| seen.insert(name.clone())));
+        }
+        let index = |name: &str| {
+            let number = name.parse::<u32>().ok()?;
+            (number.to_string() == name).then_some(number)
+        };
+        out.sort_by_cached_key(|name| index(name).map_or((1, 0), |n| (0, n)));
+        out
+    }
+    /// Data properties in the order of enumeration.
+    pub fn entries(&self) -> Vec<(Rc<str>, Arg<'a>)> {
+        let names = self.names().into_iter();
+        names
+            .filter_map(|name| self.prop(&name).map(|value| (name, value)))
+            .collect()
+    }
+    fn accessors(&self, name: &str, set: bool, out: &mut Vec<Rc<Closure<'a>>>) {
+        let table = if set { &self.setters } else { &self.getters };
+        out.extend(table.borrow().get(name).cloned());
+        for part in &self.either {
+            part.accessors(name, set, out);
+        }
+    }
+    pub fn getters(&self, name: &str) -> Vec<Rc<Closure<'a>>> {
+        let mut out = vec![];
+        self.accessors(name, false, &mut out);
+        out
+    }
+    pub fn setters(&self, name: &str) -> Vec<Rc<Closure<'a>>> {
+        let mut out = vec![];
+        self.accessors(name, true, &mut out);
+        out
+    }
+    pub fn has_getter(&self, name: &str) -> bool {
+        !self.getters(name).is_empty()
+    }
+    fn has_accessor(&self, name: &str) -> bool {
+        self.getters.borrow().contains_key(name) || self.setters.borrow().contains_key(name)
+    }
+    pub fn any_getter(&self) -> Vec<Rc<Closure<'a>>> {
+        let names = self.names().into_iter();
+        names.flat_map(|name| self.getters(&name)).collect()
+    }
+    pub fn any_setter(&self) -> Vec<Rc<Closure<'a>>> {
+        let names = self.names().into_iter();
+        names.flat_map(|name| self.setters(&name)).collect()
+    }
+    fn listed(&self, name: &Rc<str>) {
+        if !self.props.borrow().contains_key(name) && !self.has_accessor(name) {
+            self.order.borrow_mut().push(name.clone());
+        }
+    }
+    /// Define a property of a new object. It replaces an accessor.
+    pub fn put(&self, name: Rc<str>, value: Arg<'a>) {
+        if self.blind {
+            return;
+        }
+        self.listed(&name);
+        self.getters.borrow_mut().remove(&name);
+        self.setters.borrow_mut().remove(&name);
+        self.props.borrow_mut().insert(name, value);
+    }
+    /// Write a data property. `certain` tells that no way to the code that
+    /// follows avoids the write. One of several objects only may have it.
+    pub fn write(&self, name: Rc<str>, value: Arg<'a>, certain: bool) {
+        for part in &self.either {
+            part.write(name.clone(), value.clone(), false);
+        }
+        // An accessor is not replaced. Without a setter it ignores the write.
+        if self.blind || !self.either.is_empty() || self.has_accessor(&name) {
+            return;
+        }
+        let next = match self.prop(&name) {
+            Some(old) => old.join(value),
+            None if certain => value,
+            None if self.is_open() => Arg::unknown().join(value),
+            None => Arg::new(Val::Undefined).join(value),
+        };
+        self.put(name, next);
+    }
+    pub fn remove(&self, name: &str, certain: bool) {
+        self.either.iter().for_each(|p| p.remove(name, false));
+        if self.has_accessor(name) {
+            match certain {
+                true => self.put(name.into(), Arg::new(Val::Undefined)),
+                false => self.loose.set(true),
+            }
+        } else if let (Some(old), true) = (self.prop(name), self.either.is_empty()) {
+            self.put(name.into(), old.join(Arg::new(Val::Undefined)));
+        }
+    }
+    pub fn accessor(&self, name: Rc<str>, set: bool, code: Rc<Closure<'a>>) {
+        self.listed(&name);
+        self.props.borrow_mut().remove(&name);
+        let table = if set { &self.setters } else { &self.getters };
+        table.borrow_mut().insert(name, code);
+    }
+    /// Other code or an unknown key may have changed every property.
+    pub fn blur(&self) {
+        self.open.set(true);
+        self.either.iter().for_each(|p| p.blur());
+        // A property can lead back to this object.
+        let mut props = self.props.take();
+        for value in props.values_mut() {
+            *value = std::mem::replace(value, Arg::unknown()).join(Arg::unknown());
+        }
+        self.props.replace(props);
+    }
+}

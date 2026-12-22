@@ -37,7 +37,10 @@ class Mismatch(ValueError):
 def merge(whole, part, path):
     """Extend one header by another. Tables may cover different names but must agree on shared ones."""
     for key, value in part.items():
-        if key in ("arms", "trials", "providers"):
+        if key in ("arms", "providers"):
+            continue
+        if key == "trials":
+            whole[key] = max(value, whole.get(key, 0))
             continue
         known = whole.setdefault(key, value)
         if isinstance(known, dict) and isinstance(value, dict):
@@ -196,25 +199,24 @@ def compare(data, new, base):
     return out
 
 
-def gaps(data, expected):
-    """Cells without exactly the trials that the whole run has."""
-    trials = {r["trial"] for arms in data.values() for by in arms.values() for rows in by.values() for r in rows}
-    trials |= set(range(1, GATE["minimum_trials"] + 1))
+def gaps(data, expected, requested):
+    """Cells without exactly the trials that the run was started with."""
+    trials = range(1, max(requested, GATE["minimum_trials"]) + 1)
     return [
         f"{task}/{provider}/{arm}"
         for provider in PROVIDERS for arm in GATE_ARMS for task in sorted(expected)
-        if sorted(r["trial"] for r in data[provider][arm][task]) != sorted(trials)
+        if sorted(r["trial"] for r in data[provider][arm][task]) != list(trials)
     ]
 
 
-def gate(rows, expected):
+def gate(rows, expected, trials):
     """Every condition from docs/decision-benchmark.md that a journal can decide.
 
     `expected` maps every task of the protocol to its set. Nothing is compared
-    until each of them has all trials for both providers and all gate arms.
+    until each of them has all requested trials for both providers and all gate arms.
     """
     data = group([r for r in rows if r["task"] in expected and r["arm"] in GATE_ARMS])
-    missing = gaps(data, expected)
+    missing = gaps(data, expected, trials)
     checks = {"every task has all trials for both providers in base, new and rg": not missing}
     if missing:
         return checks, missing
@@ -278,7 +280,7 @@ def main():
                 print(f"{provider} {task}: " + " | ".join(cells))
     if args.gate:
         protocol = decision_tasks.load()
-        checks, missing = gate(rows, {t["id"]: t["set"] for t in protocol})
+        checks, missing = gate(rows, {t["id"]: t["set"] for t in protocol}, config["trials"])
         checks["the settings are those of the protocol"] = all(config[k] == v for k, v in FROZEN.items())
         checks["base is the frozen inspect build"] = config["binaries"].get("base") == BASE
         checks["the journal was made with the current tasks"] = config["tasks"] == decision_tasks.digests(protocol)

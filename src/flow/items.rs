@@ -1,0 +1,93 @@
+//! Items of arrays, maps and sets. A walk keeps them because a function or an
+//! object in a list can still run or change after it was put there.
+use super::*;
+
+/// Items that a container keeps apart. The last one stands for the rest.
+const MAX_ITEMS: usize = 64;
+
+impl<'a> Engine<'a, '_, '_> {
+    /// Nothing but this walk has changed the container, so it has these items
+    /// only.
+    fn listed(&self, object: &Arg<'a>, items: &Shape<'a>) -> bool {
+        let era = self.here.era;
+        let fresh = era == 0 || !items.is_older(era);
+        object.home == Home::Local && !items.is_open() && fresh
+    }
+
+    /// A container that is certainly empty.
+    pub(super) fn vacant(&self, object: &Arg<'a>) -> bool {
+        let items = object.items();
+        items.is_some_and(|items| object.exact && !items.holds() && self.listed(object, items))
+    }
+
+    /// The items if they are all there is.
+    pub(super) fn every_item(&self, object: &Arg<'a>) -> Option<Vec<Arg<'a>>> {
+        let items = object
+            .items()
+            .filter(|i| object.exact && self.listed(object, i))?;
+        let all = items.entries();
+        (all.len() < MAX_ITEMS).then(|| all.into_iter().map(|(_, item)| item).collect())
+    }
+
+    pub(super) fn element_at(&self, object: &Arg<'a>, at: usize) -> Arg<'a> {
+        self.element(object, Some(&Arg::new(Val::Num(at as f64))))
+    }
+
+    /// The item with this key, which may be missing. Without a key it is the
+    /// item of some round over all of them.
+    pub(super) fn element(&self, object: &Arg<'a>, key: Option<&Arg<'a>>) -> Arg<'a> {
+        let part = object.part("[]");
+        let Some(items) = object.items().filter(|i| i.holds()) else {
+            return part;
+        };
+        if let Some(Val::Num(at)) = key.map(|k| &k.val) {
+            // One of several lists still has its items in their places.
+            if self.listed(object, items) && *at < (MAX_ITEMS - 1) as f64 {
+                let item = items.prop(&at.to_string());
+                return item.unwrap_or_else(|| Arg::new(Val::Undefined));
+            }
+        }
+        let all = self.every_item(object);
+        let missing = Arg::new(Val::Undefined);
+        let other = match (&all, key) {
+            (None, _) => Some(part.clone()),
+            (_, Some(_)) => Some(missing),
+            _ => None,
+        };
+        let held = items.entries().into_iter().map(|(_, item)| item);
+        let Some(mut out) = held.chain(other).reduce(Arg::join) else {
+            return part;
+        };
+        out.fresh.extend(part.fresh);
+        if matches!(out.val, Val::Unknown) {
+            (out.id, out.home) = (part.id, part.home.max(out.home));
+        }
+        out
+    }
+
+    /// Put a value into a container.
+    pub(super) fn hold(&mut self, items: &Rc<Shape<'a>>, value: &Arg<'a>) {
+        if !items.parts().is_empty() {
+            for part in items.parts() {
+                self.hold(part, value);
+            }
+            return;
+        }
+        let at = items.len().min(MAX_ITEMS - 1).to_string();
+        let value = match items.prop(&at) {
+            Some(old) => old.join(value.clone()),
+            None => value.clone(),
+        };
+        self.define(items, at.into(), value);
+    }
+
+    /// Put the items of another value into a container.
+    pub(super) fn hold_items(&mut self, items: &Rc<Shape<'a>>, from: &Arg<'a>) {
+        if self.every_item(from).is_none() {
+            items.publish();
+        }
+        for (_, item) in from.items().map(|i| i.entries()).unwrap_or_default() {
+            self.hold(items, &item);
+        }
+    }
+}

@@ -134,7 +134,11 @@ impl<'a> Engine<'a, '_, '_> {
         };
         start.fresh.extend(fresh.iter().cloned());
         let saved = std::mem::replace(&mut self.path, start);
-        run(self)?;
+        let region = self.here.region;
+        self.here.region = self.activation();
+        let result = run(self);
+        self.here.region = region;
+        result?;
         Ok(std::mem::replace(&mut self.path, saved))
     }
 
@@ -353,7 +357,12 @@ impl<'a> Engine<'a, '_, '_> {
                     let link = self.link(&f.unit, s.right.span());
                     self.emit(cx, "await", "proven", "for await", link);
                 }
-                self.each(f, &s.left, (&right, right.part("[]")), &s.body, cx, at)
+                if right.nullish() == Some(true) {
+                    self.absent(f, &right, s.right.span(), cx);
+                    return Ok(());
+                }
+                let item = self.element(&right, None);
+                self.each(f, &s.left, (&right, item), &s.body, cx, at)
             }
             Statement::ForInStatement(s) => {
                 let right = self.expr(f, &s.right, cx)?;
@@ -432,10 +441,8 @@ impl<'a> Engine<'a, '_, '_> {
         let before = self.path.clone();
         let binds = self.snapshot(f);
         let first = self.steps.len();
-        self.later += 1;
-        let end = self.arm(&before, &round.fresh, |e| run(e, &cx.repeated(round.first)));
-        self.later -= 1;
-        let mut end = end?;
+        let mut end =
+            self.again(|e| e.arm(&before, &round.fresh, |e| run(e, &cx.repeated(round.first))))?;
         self.grouped(first, ROUND);
         let inside = self.swap(f, binds);
         self.join(f, inside, false, false);
@@ -478,6 +485,8 @@ impl<'a> Engine<'a, '_, '_> {
         let mut chosen = None;
         let mut decided = true;
         let mut open = cx.clone();
+        // The way into each case. A later test only runs if it did not match.
+        let mut entries: Vec<Option<Path>> = vec![None; s.cases.len()];
         for (i, case) in s.cases.iter().enumerate() {
             let Some(test) = &case.test else {
                 labels.push(format!("{name} matches no case"));
@@ -491,6 +500,7 @@ impl<'a> Engine<'a, '_, '_> {
                 continue;
             }
             let value = self.expr(f, test, &open)?;
+            entries[i] = Some(self.path.clone());
             match expr::binary(BinaryOperator::StrictEquality, &subject, &value) {
                 Val::Bool(true) if decided => chosen = Some(i),
                 Val::Bool(false) => {}
@@ -508,7 +518,7 @@ impl<'a> Engine<'a, '_, '_> {
                 return Ok(());
             }
         }
-        let before = self.path.clone();
+        let unmatched = self.path.clone();
         // Cases that fall into each other form one alternative.
         let mut groups: Vec<Vec<usize>> = vec![vec![]];
         for (i, case) in s.cases.iter().enumerate() {
@@ -532,11 +542,19 @@ impl<'a> Engine<'a, '_, '_> {
                 .iter()
                 .filter(|i| !s.cases[**i].consequent.is_empty())
                 .count();
+            let ways = group[start..].iter();
+            let mut ways = ways.map(|i| entries[*i].as_ref().unwrap_or(&unmatched));
+            let Some(before) = ways.find(|way| !way.dead) else {
+                continue;
+            };
             let binds = self.snapshot(f);
-            let mut end = self.arm(&before, &subject.sources(), |e| {
+            let mut end = self.arm(before, &subject.sources(), |e| {
                 let mut entered: Vec<&str> = vec![];
-                for &i in &group[start..] {
+                for (nth, &i) in group[start..].iter().enumerate() {
                     entered.push(&labels[i]);
+                    if chosen.is_none() && nth > 0 {
+                        e.enter_case(f, entries[i].as_ref().unwrap_or(&unmatched), &binds);
+                    }
                     if chosen.is_some() {
                         e.block(f, &s.cases[i].consequent, cx)?;
                         continue;
@@ -554,19 +572,18 @@ impl<'a> Engine<'a, '_, '_> {
                 Ok(())
             })?;
             // A break ends the switch only.
-            end.catch(&before, |e| *e == Exit::Break);
+            end.catch(before, |e| *e == Exit::Break);
             if chosen.is_none() {
                 let after = self.swap(f, binds);
                 self.join(f, after, end.dead, false);
             }
             ends.push(end);
         }
-        if !(complete || chosen.is_some()) || ends.is_empty() {
-            ends.push(Path {
-                exits: BTreeSet::new(),
-                ..before.clone()
-            });
+        if unmatched.dead || !(complete || chosen.is_some()) || ends.is_empty() {
+            ends.push(unmatched.clone());
         }
+        let before = entries.into_iter().flatten().next().unwrap_or(unmatched);
+        self.path = before.clone();
         let mut ends = ends.into_iter();
         self.adopt(ends.next().unwrap());
         for end in ends {
@@ -574,6 +591,24 @@ impl<'a> Engine<'a, '_, '_> {
             self.merge(all, end, None);
         }
         Ok(())
+    }
+
+    /// The next case of a group runs after the one before it, or because its
+    /// own test matched.
+    fn enter_case(&mut self, f: &Rc<Frame<'a>>, entry: &Path, binds: &HashMap<SymbolId, Arg<'a>>) {
+        let direct = Path {
+            exits: BTreeSet::new(),
+            fresh: self.path.fresh.clone(),
+            ..entry.clone()
+        };
+        let before = std::mem::take(&mut self.path);
+        let now = self.swap(f, binds.clone());
+        self.join(f, now, before.dead, direct.dead);
+        self.path = Path {
+            exits: BTreeSet::new(),
+            ..direct.clone()
+        };
+        self.merge(before, direct, None);
     }
 
     pub(super) fn attempt(
@@ -593,6 +628,7 @@ impl<'a> Engine<'a, '_, '_> {
             ..cx.clone()
         };
         let first = self.steps.len();
+        let given = f.returns.borrow().len();
         let mut tried = self.arm(&before, &doubt, |e| e.block(f, &s.block.body, &inner))?;
         if let Some(handler) = handler {
             let middle = self.steps.len();
@@ -614,23 +650,7 @@ impl<'a> Engine<'a, '_, '_> {
                     step.caught &= cx.caught;
                 }
             } else {
-                // Inside the block only the first fallible step is certain.
-                let mut seen: Vec<usize> = vec![];
-                for i in first..middle {
-                    let step = &self.steps[i];
-                    // The calls of a promise list do not stop each other.
-                    let stops = |s: &usize| {
-                        summary::overlap(&self.steps[*s], step) != Some(summary::TOGETHER)
-                    };
-                    let stopped = seen.iter().any(stops);
-                    if !step.local() && step.kind != "read" {
-                        seen.push(i);
-                    }
-                    if stopped {
-                        let step = &mut self.steps[i];
-                        (step.sure, step.once) = (false, false);
-                    }
-                }
+                self.interrupted(first..middle);
             }
             tried.exits.remove(&Exit::Throw);
             if failed {
@@ -642,8 +662,19 @@ impl<'a> Engine<'a, '_, '_> {
             self.adopt(tried);
         }
         if let Some(last) = &s.finalizer {
+            let pending = f.returns.borrow().len();
+            let steps = self.steps.len();
             let done = self.arm(&before, &BTreeSet::new(), |e| e.block(f, &last.body, cx))?;
+            if done.leaves() && fallible(&f.unit, s.block.span) {
+                // It goes on after a failure as well.
+                self.interrupted(first..steps);
+                for step in &mut self.steps[first..steps] {
+                    step.caught |= done.dead && step.timing.is_none();
+                }
+            }
             if done.dead {
+                // It replaces whatever the block was about to return.
+                f.returns.borrow_mut().drain(given..pending);
                 self.path = before;
                 self.adopt(done);
             } else {
@@ -655,6 +686,26 @@ impl<'a> Engine<'a, '_, '_> {
             }
         }
         Ok(())
+    }
+
+    /// Inside a block whose failure does not end the call only the first
+    /// fallible step is certain.
+    fn interrupted(&mut self, block: std::ops::Range<usize>) {
+        let mut seen: Vec<usize> = vec![];
+        for i in block {
+            let step = &self.steps[i];
+            // The calls of a promise list do not stop each other.
+            let stops =
+                |s: &usize| summary::overlap(&self.steps[*s], step) != Some(summary::TOGETHER);
+            let stopped = seen.iter().any(stops);
+            if !step.local() && step.kind != "read" {
+                seen.push(i);
+            }
+            if stopped {
+                let step = &mut self.steps[i];
+                (step.sure, step.once) = (false, false);
+            }
+        }
     }
 }
 

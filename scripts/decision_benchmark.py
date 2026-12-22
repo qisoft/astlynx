@@ -161,6 +161,13 @@ class ToolError(ValueError):
     """A recoverable mistake. The model sees the message."""
 
 
+class ToolCrash(RuntimeError):
+    """A tool broke down. That says nothing about the model, so the attempt runs again."""
+
+
+PANIC = 101  # exit code of a Rust program that panicked
+
+
 class Project:
     """One reusable working copy. Every attempt starts from identical bytes."""
 
@@ -220,6 +227,8 @@ class Tools:
             args, cwd=self.project.root, env=self.project.env(arm), capture_output=True, text=True,
             timeout=timeout, errors="replace",
         )
+        if done.returncode < 0 or done.returncode == PANIC:
+            raise ToolCrash(f"{Path(args[0]).name} ended with {done.returncode}")
         if done.returncode not in codes:
             detail = (done.stderr or done.stdout).strip().replace(str(self.project.root), "ROOT")
             raise ToolError(f"{Path(args[0]).name} failed: {detail[:400]}")
@@ -354,6 +363,8 @@ class Tools:
                     language_id="typescript",
                 )
         except (RuntimeError, TimeoutError) as error:
+            if self.lsp is None or self.lsp.process.poll() is not None:
+                raise ToolCrash(f"language server: {error}") from error
             raise ToolError(f"language server: {error}") from error
         return text.replace(str(self.project.root) + "/", "")
 

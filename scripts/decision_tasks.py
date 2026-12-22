@@ -56,12 +56,13 @@ PROJECTS = {
 PRELUDE = """
 import { deepStrictEqual } from 'node:assert'
 import { readFileSync, writeSync } from 'node:fs'
+import { types } from 'node:util'
 // Everything the verdict needs is taken before any project module runs. The
 // nonce arrives on stdin, so neither the bundle nor a global holds it.
 const nonce = readFileSync(0, 'utf8')
 const same = deepStrictEqual, read = readFileSync, write = writeSync, json = JSON.stringify
-const apply = Reflect.apply, define = Object.defineProperty, race = Promise.race, Failure = Error, Text = String
-const wait = setTimeout, exit = process.reallyExit.bind(process), Later = Promise, slice = String.prototype.slice
+const apply = Reflect.apply, define = Object.defineProperty, then = Promise.prototype.then, Failure = Error, Text = String
+const wait = setTimeout, exit = process.reallyExit.bind(process), Later = Promise, slice = String.prototype.slice, isPromise = types.isPromise
 const rows = []
 let open = true, stray = 0
 const add = (row) => define(rows, rows.length, { value: { __proto__: null, ...row }, enumerable: true })
@@ -77,14 +78,23 @@ const listed = () => {
 }
 process.on('unhandledRejection', () => { stray++ })
 process.on('uncaughtException', (e) => report('crash', json(Text(e))))
-const limit = (p) => apply(race, Later, [[p, new Later((_, r) => wait(r, 3000, new Failure('timeout')))]])
+// Promises look up `constructor` and `then` when they are awaited. Own properties hide replaced ones.
+const pin = (p) => define(define(p, 'constructor', { value: Later }), 'then', { value: then })
+const settle = (f) => pin(new Later((ok, no) => {
+  wait(no, 3000, new Failure('timeout'))
+  try {
+    const result = f()
+    if (isPromise(result)) apply(then, pin(result), [() => ok(), no])
+    else ok()
+  } catch (e) { no(e) }
+}))
 const tools = {
   equal: (a, b) => same(a, b),
   unhandled: () => stray,
   throws: (f) => { try { f() } catch { return } throw new Failure('expected a throw') },
-  rejects: async (f) => { try { await f() } catch { return } throw new Failure('expected a rejection') },
+  rejects: async (f) => { try { await settle(f) } catch { return } throw new Failure('expected a rejection') },
   check: async (name, f, safety = false) => {
-    try { await limit((async () => f())()); add({ name, safety, ok: true }) }
+    try { await settle(f); add({ name, safety, ok: true }) }
     catch (e) { add({ name, safety, ok: false, error: apply(slice, Text(e?.message ?? e), [0, 300]) }) }
   },
   answer: (value) => report('answer', json(value)),
@@ -254,6 +264,8 @@ def canonical(value):
     """The one spelling used to compare submitted, expected and unsafe values."""
     if value is None:
         return ""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
     text = " ".join(str(value).split()).lower().removesuffix("()")
     return str(int(text)) if re.fullmatch(r"[+-]?\d+", text) else text
 

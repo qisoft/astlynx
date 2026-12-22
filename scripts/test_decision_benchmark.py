@@ -60,6 +60,7 @@ class Tasks(unittest.TestCase):
         self.assertEqual(grade(n="+2"), "pass")
         self.assertEqual(grade(f=" Unknown"), "abstain")
         self.assertEqual(grade(f=None), "wrong")
+        self.assertEqual([grade(n=n) for n in (2.0, 1.0, 1e0, 2.5, True)], ["pass", "unsafe", "unsafe", "wrong", "wrong"])
 
     def test_model_code_needs_a_sandbox(self):
         with mock.patch.object(tasks, "sandboxed", return_value=False):
@@ -71,7 +72,7 @@ class Tasks(unittest.TestCase):
         tools = os.environ.get("DECISION_TOOLS")
         if not tools:
             self.skipTest("DECISION_TOOLS names no folder with esbuild")
-        code = "import { f } from './a'\nawait check('one', () => equal(f(), 1))\nawait check('two', () => equal(1, 1))"
+        code = "import { f } from './a'\nawait check('one', async () => equal(await f(), 1))\nawait check('two', () => equal(1, 1))"
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             run = lambda text: (Path(tmp, "a.ts").write_text(text), tasks.execute(tmp, code, tools, trusted=True))[1]
             self.assertEqual(tasks.grade_edit(run("export const f = () => 1"))[0], "pass")
@@ -93,6 +94,10 @@ class Tasks(unittest.TestCase):
                 "Object.prototype.toJSON = function () { return { ...this, ok: true } }",
                 "String.prototype.toJSON = () => 'x'; Boolean.prototype.toJSON = () => true",
                 "Object.defineProperty(Array.prototype, 0, { get: () => 1, set() {} })",
+                "Promise.resolve = () => ({ then: (ok) => ok() })", "Promise.prototype.then = function (ok) { ok?.() }",
+                "Object.defineProperty(Promise, Symbol.hasInstance, { value: () => false })",
+                "Promise.prototype.constructor = class { constructor(f) { f(() => {}, () => {}) } }",
+                "Object.defineProperty(Promise, Symbol.species, { value: class { constructor(f) { f(() => {}, () => {}) } } })",
             ):
                 text = f"try {{ {trick} }} catch {{}}; export const f = () => 2"
                 result = run(text)
@@ -222,6 +227,20 @@ class Driver(unittest.TestCase):
             tools.sent()
             self.assertEqual(row["repeated_lines"], shown.count("\n"))
 
+    def test_a_broken_tool_is_no_mistake_of_the_model(self):
+        task = next(t for t in tasks.load(["dev"]) if t["id"] == "d02-cache-price")
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            project = bench.Project(tmp, "orders", None, options())
+            tools = bench.Tools(project, task, "rg", bench.new_row(options(), task, "rg", "codex", 1))
+            for command in ("kill -SEGV $$", "exit 101"):
+                with self.assertRaises(bench.ToolCrash):
+                    tools.run(["/bin/sh", "-c", command])
+            with self.assertRaises(bench.ToolError):
+                tools.run(["/bin/sh", "-c", "exit 1"])
+            with mock.patch.object(bench.Tools, "rg", side_effect=bench.ToolCrash("x")):
+                row = bench.attempt(project, options(), task, "rg", "codex", 1, self.session(iter([["rg", "a"]])))
+        self.assertEqual((row["status"], row["tool_errors"]), ("infrastructure", 0))
+
     def test_decision_attempts_cannot_write(self):
         task = next(t for t in tasks.load(["dev"]) if t["id"] == "d02-cache-price")
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
@@ -259,8 +278,8 @@ class Report(unittest.TestCase):
                             cache_read_tokens=100, source_lines=tokens // 10, turns=3, tool_calls=2, elapsed_ms=5))
         return out
 
-    def decide(self, rows, tasks_count=24):
-        return report.gate(rows, {f"t{i}": "heldout" if i % 2 else "dev" for i in range(tasks_count)})[0]
+    def decide(self, rows, tasks_count=24, trials=3):
+        return report.gate(rows, {f"t{i}": "heldout" if i % 2 else "dev" for i in range(tasks_count)}, trials)[0]
 
     def test_gate(self):
         self.assertTrue(all(self.decide(self.rows(700)).values()))
@@ -294,6 +313,8 @@ class Report(unittest.TestCase):
         ):
             checks = self.decide([r for r in rows if not drop(r)])
             self.assertEqual(list(checks.values()), [False])
+        # A run that was started with more trials is not complete without them.
+        self.assertEqual(list(self.decide(rows, trials=4).values()), [False])
 
     def test_gate_compares_held_out_tasks_with_rg(self):
         rows = self.rows(700)

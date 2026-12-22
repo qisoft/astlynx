@@ -2,6 +2,7 @@
 use super::{
     calls::Site,
     names::member_name,
+    promise::flat,
     walk::{condition, decision, Use},
     *,
 };
@@ -107,15 +108,7 @@ impl<'a> Engine<'a, '_, '_> {
                 }
                 out
             }
-            Expression::TaggedTemplateExpression(t) => {
-                for e in &t.quasi.expressions {
-                    self.expr(f, e, cx)?;
-                }
-                let link = self.link(&f.unit, t.tag.span());
-                self.expr(f, &t.tag, cx)?;
-                self.emit(cx, "dispatch", "unknown", "tagged template", link);
-                Arg::unknown()
-            }
+            Expression::TaggedTemplateExpression(t) => self.call(f, Site::tag(t), cx, usage)?,
             Expression::Identifier(id) => self.identifier(f, id, cx)?,
             Expression::ThisExpression(_) => f
                 .this
@@ -163,9 +156,11 @@ impl<'a> Engine<'a, '_, '_> {
                                 method.as_ref().map(|m| &m.val),
                             ) {
                                 match (name, p.kind) {
-                                    (Some(name), kind) => {
-                                        shape.accessor(&name, kind == PropertyKind::Set, c.clone())
-                                    }
+                                    (Some(name), kind) => shape.accessor(
+                                        name.into(),
+                                        kind == PropertyKind::Set,
+                                        c.clone(),
+                                    ),
                                     (None, _) => shape.blur(),
                                 }
                                 continue;
@@ -176,7 +171,7 @@ impl<'a> Engine<'a, '_, '_> {
                             };
                             fresh.extend(value.sources());
                             match name {
-                                Some(name) => shape.put(&name, value),
+                                Some(name) => self.define(&shape, name.into(), value),
                                 // It may replace any property before it.
                                 None => {
                                     self.release(&value, "stored_callback", cx, 0)?;
@@ -218,7 +213,7 @@ impl<'a> Engine<'a, '_, '_> {
             }
             Expression::ClassExpression(c) => {
                 self.class_effects(f, c, cx)?;
-                Arg::new(Val::Class(self.class_ref(&f.unit, c)))
+                self.local_class(f, c)
             }
             Expression::AssignmentExpression(a) => {
                 let logical = a.operator.is_logical();
@@ -296,8 +291,14 @@ impl<'a> Engine<'a, '_, '_> {
                     let inner = u.argument.get_inner_expression();
                     if let Some(m) = inner.as_member_expression() {
                         let object = self.expr(f, m.object(), cx)?;
+                        let mut name = member_name(m);
                         if let MemberExpression::ComputedMemberExpression(c) = m {
-                            self.expr(f, &c.expression, cx)?;
+                            if let Val::Str(key) = self.expr(f, &c.expression, cx)?.val {
+                                name = Some(key.to_string());
+                            }
+                        }
+                        if self.absent(f, &object, m.span(), cx) {
+                            return Ok(Arg::unknown());
                         }
                         self.mutation(
                             f,
@@ -306,16 +307,16 @@ impl<'a> Engine<'a, '_, '_> {
                             u.span,
                             m.span(),
                             &object,
-                            member_name(m),
+                            name.clone(),
                         );
-                        if let Val::Object(Kind::Literal(shape)) = &object.val {
+                        let shape = match &object.val {
+                            Val::Object(Kind::Literal(shape)) => Some(shape),
+                            _ => object.items(),
+                        };
+                        if let Some(shape) = shape {
                             self.epoch += 1;
-                            match member_name(m) {
-                                Some(name) => {
-                                    let old = shape.prop(&name);
-                                    let gone = Arg::new(Val::Undefined);
-                                    shape.put(&name, old.map_or(gone.clone(), |o| o.join(gone)));
-                                }
+                            match name.filter(|_| object.items().is_none()) {
+                                Some(name) => shape.remove(&name, self.certain(shape, cx)),
                                 None => shape.blur(),
                             }
                         }
@@ -439,10 +440,10 @@ impl<'a> Engine<'a, '_, '_> {
                 let value = self.used(f, &a.argument, cx, Use::Awaited)?;
                 let link = self.link(&f.unit, a.span);
                 self.emit(cx, "await", "proven", "suspends", link);
-                match value.val {
-                    Val::Object(Kind::Promise(inner)) => (*inner).clone(),
-                    _ => value,
+                if value.rejects() {
+                    self.path.leave(Exit::Throw);
                 }
+                flat(value)
             }
             Expression::YieldExpression(y) => {
                 if let Some(e) = &y.argument {
@@ -490,15 +491,27 @@ impl<'a> Engine<'a, '_, '_> {
         usage: Use,
         overlap: bool,
     ) -> Result<Arg<'a>> {
-        let mut out = self.fresh_object(f, Kind::Array, a.span, "array");
+        let items = self.shape();
+        let mut out = self.fresh_object(f, Kind::Array(items.clone()), a.span, "array");
         let start = self.steps.len();
         let group = self.activation();
         for (i, item) in a.elements.iter().enumerate() {
             let first = self.steps.len();
             let value = match item {
-                ArrayExpressionElement::SpreadElement(s) => self.expr(f, &s.argument, cx)?,
-                ArrayExpressionElement::Elision(_) => continue,
-                _ => self.used(f, item.to_expression(), cx, usage)?,
+                ArrayExpressionElement::SpreadElement(s) => {
+                    let list = self.expr(f, &s.argument, cx)?;
+                    self.hold_items(&items, &list);
+                    list
+                }
+                ArrayExpressionElement::Elision(_) => {
+                    self.hold(&items, &Arg::new(Val::Undefined));
+                    continue;
+                }
+                _ => {
+                    let value = self.used(f, item.to_expression(), cx, usage)?;
+                    self.hold(&items, &value);
+                    value
+                }
             };
             out.fresh.extend(value.sources());
             if overlap {
@@ -524,13 +537,6 @@ impl<'a> Engine<'a, '_, '_> {
         self.steps.extend(first);
         self.steps.extend(late);
         self.handed.retain(|(_, _, range)| range.end <= from);
-    }
-
-    /// A new object literal.
-    pub(super) fn shape(&mut self) -> Rc<Shape<'a>> {
-        let shape = Rc::new(Shape::default());
-        self.shapes.push(shape.clone());
-        shape
     }
 
     /// The object behind `...rest`. A key without a name was computed.
@@ -577,6 +583,10 @@ impl<'a> Engine<'a, '_, '_> {
             return Ok(());
         }
         let value = self.expr(f, list, cx)?;
+        // Their positions are unknown, so no parameter can hold them.
+        for (_, item) in value.items().map(|i| i.entries()).unwrap_or_default() {
+            self.release(&item, "callback", cx, 0)?;
+        }
         let mut rest = value.part("[]");
         (rest.val, rest.exact) = (Val::Rest, false);
         out.push(rest);
@@ -605,7 +615,10 @@ impl<'a> Engine<'a, '_, '_> {
             shape.blur();
         }
         for name in source.names() {
-            if except.contains(&name.as_str()) {
+            if self.work > MAX_WORK {
+                break;
+            }
+            if except.contains(&&*name) {
                 continue;
             }
             let mut next = self.get(f, value, &name, span, cx)?;
@@ -614,7 +627,7 @@ impl<'a> Engine<'a, '_, '_> {
                 let old = shape.prop(&name);
                 next = old.unwrap_or_else(|| Arg::new(Val::Undefined)).join(next);
             }
-            shape.put(&name, next);
+            self.define(shape, name, next);
         }
         Ok(())
     }
@@ -672,18 +685,37 @@ impl<'a> Engine<'a, '_, '_> {
         if let Some(base) = &c.super_class {
             self.expr(f, base, cx)?;
         }
+        // Their code sees the names around, but `this` is the class.
+        let this = self.local_class(f, c);
+        let inner = self.frame(f.id, &f.unit, Some(f.clone()), Some(this), f.module);
         for item in &c.body.body {
             match item {
                 ClassElement::PropertyDefinition(p) if p.r#static => {
                     if let Some(v) = &p.value {
-                        self.expr(f, v, cx)?;
+                        self.expr(&inner, v, cx)?;
                     }
                 }
-                ClassElement::StaticBlock(b) => self.block(f, &b.body, cx)?,
+                ClassElement::StaticBlock(b) => self.block(&inner, &b.body, cx)?,
                 _ => {}
             }
         }
         Ok(())
+    }
+
+    /// The class of a declaration or an expression inside of a function.
+    pub(super) fn local_class(&self, f: &Rc<Frame<'a>>, c: &'a Class<'a>) -> Arg<'a> {
+        let known = self.class_ref(&f.unit, c);
+        let class = Rc::new(ClassRef {
+            unit: f.unit.clone(),
+            name: known.name.clone(),
+            class: c,
+            scope: Some(f.clone()),
+        });
+        let home = Home::Local;
+        Arg {
+            home,
+            ..members::class_value(&class)
+        }
     }
 
     pub(super) fn fresh_object(

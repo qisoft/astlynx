@@ -13,6 +13,8 @@ pub(crate) struct Use {
     /// The surrounding expression.
     pub via: String,
     pub owner: String,
+    /// Written by the constructor on the new object, before anyone can read.
+    initial: bool,
 }
 impl Use {
     /// May change what a later read sees.
@@ -177,6 +179,7 @@ impl<'a> Engine<'a, '_, '_> {
             owner: unit
                 .owner(node)
                 .map_or_else(|| "<module>".into(), |(name, _)| name),
+            initial: false,
         }
     }
 
@@ -202,7 +205,7 @@ impl<'a> Engine<'a, '_, '_> {
                 out.extend(
                     methods
                         .filter(|(_, v)| matches!(v.val, Val::Func(_)))
-                        .map(|(k, _)| k),
+                        .map(|(k, _)| k.to_string()),
                 );
             }
             Val::Object(Kind::Instance(class, _)) => {
@@ -399,8 +402,9 @@ impl<'a> Engine<'a, '_, '_> {
             for node in class.unit.sem.nodes().iter() {
                 if let AstKind::PrivateFieldExpression(p) = node.kind() {
                     if class.class.span.contains_inclusive(p.span) && p.field.name == private {
-                        uses.rows
-                            .push(self.use_at(&class.unit, node.id(), p.field.span.start));
+                        let mut row = self.use_at(&class.unit, node.id(), p.field.span.start);
+                        row.initial = !fixed && initializes(&class.unit, node.id(), &p.object);
+                        uses.rows.push(row);
                     }
                 }
             }
@@ -442,6 +446,7 @@ impl<'a> Engine<'a, '_, '_> {
                 _ => continue,
             };
             let mut row = self.use_at(&unit, node, at);
+            row.initial = !fixed && initializes(&unit, node, object);
             let this = self
                 .lexical_class(&unit, object.span())
                 .map(|(class, fixed)| match fixed {
@@ -499,7 +504,7 @@ impl<'a> Engine<'a, '_, '_> {
                         uses.unrelated += 1;
                     }
                 }
-                Some(Kind::Unknown | Kind::Promise(_)) | None => uses.unresolved.push(row),
+                Some(Kind::Unknown | Kind::Promise(..)) | None => uses.unresolved.push(row),
                 Some(_) => uses.unrelated += 1,
             }
         }
@@ -649,12 +654,10 @@ impl<'a> Engine<'a, '_, '_> {
         };
         let (line, _) = declared.0.pos(declared.1.start);
         let mut out = json!({"declared":{"path":declared.0.path,"line":line}});
-        // Assignments in a constructor happen before anyone can read.
-        let member = matches!(input.source, Source::Member(..));
         let writers: Vec<_> = uses
             .rows
             .iter()
-            .filter(|u| u.writes() && !(member && u.owner == "constructor"))
+            .filter(|u| u.writes() && !u.initial)
             .collect();
         if fixed && writers.is_empty() {
             out["stable"] = json!("yes");
@@ -703,6 +706,22 @@ fn fixed_value(value: &Arg, frozen: bool) -> bool {
         }
         v => plain(v),
     }
+}
+
+/// The code of a constructor itself uses its own object. A function inside
+/// can run later.
+fn initializes(unit: &Unit, node: NodeId, object: &Expression) -> bool {
+    let nodes = unit.sem.nodes();
+    let function = nodes.ancestors(node).find(|n| {
+        matches!(
+            n.kind(),
+            AstKind::Function(_) | AstKind::ArrowFunctionExpression(_)
+        )
+    });
+    let method = function.map(|f| nodes.parent_kind(f.id()));
+    matches!(object.get_inner_expression(), Expression::ThisExpression(_))
+        && matches!(method, Some(AstKind::MethodDefinition(m))
+            if m.kind == MethodDefinitionKind::Constructor)
 }
 
 impl Use {

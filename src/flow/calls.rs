@@ -1,12 +1,5 @@
 //! Calls: which code runs, with which arguments, and what a caller sees of it.
-use super::{
-    builtin::Method,
-    enter::{identities, promise_of},
-    names::member_name,
-    resolve::*,
-    walk::Use,
-    *,
-};
+use super::{builtin::Method, names::member_name, promise::promise_of, resolve::*, walk::Use, *};
 
 pub(super) struct Site<'a> {
     callee: &'a Expression<'a>,
@@ -14,6 +7,9 @@ pub(super) struct Site<'a> {
     span: Span,
     pub new: bool,
     optional: bool,
+    /// Parts of a template that a tag gets.
+    parts: &'a [Expression<'a>],
+    tag: bool,
 }
 impl<'a> Site<'a> {
     pub fn call(c: &'a CallExpression<'a>) -> Self {
@@ -23,6 +19,19 @@ impl<'a> Site<'a> {
             span: c.span,
             new: false,
             optional: c.optional,
+            parts: &[],
+            tag: false,
+        }
+    }
+    pub fn tag(t: &'a TaggedTemplateExpression<'a>) -> Self {
+        Self {
+            callee: &t.tag,
+            arguments: &[],
+            span: t.span,
+            new: false,
+            optional: false,
+            parts: &t.quasi.expressions,
+            tag: true,
         }
     }
     pub fn new(c: &'a NewExpression<'a>) -> Self {
@@ -32,6 +41,8 @@ impl<'a> Site<'a> {
             span: c.span,
             new: true,
             optional: false,
+            parts: &[],
+            tag: false,
         }
     }
 }
@@ -130,7 +141,6 @@ impl<'a> Engine<'a, '_, '_> {
         cx: &Cx,
         usage: Use,
     ) -> Result<Arg<'a>> {
-        let unit = &f.unit;
         let gate = if site.optional {
             Some(site.callee)
         } else {
@@ -149,6 +159,19 @@ impl<'a> Engine<'a, '_, '_> {
                 name: String::new(),
             }
         };
+        self.behind(f, gate, target, cx, |e, cx| e.callee(f, site, cx, usage))
+    }
+
+    /// Run the part of a chain that needs the value of an optional link. The
+    /// value is known by then, and an absent one ends the chain.
+    pub(super) fn behind(
+        &mut self,
+        f: &Rc<Frame<'a>>,
+        gate: &'a Expression<'a>,
+        target: Target<'a>,
+        cx: &Cx,
+        run: impl FnOnce(&mut Self, &Cx) -> Result<Arg<'a>>,
+    ) -> Result<Arg<'a>> {
         let known = target.value.nullish();
         if self.path.dead || known == Some(true) {
             return Ok(Arg::new(Val::Undefined));
@@ -156,14 +179,17 @@ impl<'a> Engine<'a, '_, '_> {
         let fresh = target.value.sources();
         self.gates.push((f.clone(), gate.span(), target));
         let result = if known == Some(false) {
-            self.callee(f, site, cx, usage)
+            run(self, cx)
         } else {
-            let text = compact(unit.slice(gate.span()), 60);
+            let text = compact(f.unit.slice(gate.span()), 60);
             let inner = cx.guarded(format!("{text} != null"));
-            let value = self.aside(&fresh, |e| e.callee(f, site, &inner, usage));
+            let value = self.aside(&fresh, |e| run(e, &inner));
             value.map(|mut value| {
                 value.fresh.extend(fresh);
-                value.join(Arg::new(Val::Undefined))
+                match value.val {
+                    Val::Unknown => value,
+                    _ => value.join(Arg::new(Val::Undefined)),
+                }
             })
         };
         self.gates.pop();
@@ -206,8 +232,10 @@ impl<'a> Engine<'a, '_, '_> {
         } else if let Some(m) = inner.as_member_expression() {
             let object = self.expr(f, m.object(), cx)?;
             let mut key = member_name(m);
+            let mut index = Arg::unknown();
             if let MemberExpression::ComputedMemberExpression(c) = m {
-                if let Val::Str(s) = self.expr(f, &c.expression, cx)?.val {
+                index = self.expr(f, &c.expression, cx)?;
+                if let Val::Str(s) = &index.val {
                     key = Some(s.to_string());
                 }
             }
@@ -216,8 +244,9 @@ impl<'a> Engine<'a, '_, '_> {
                     name.clone_from(key);
                     self.get(f, &object, key, m.span(), cx)?
                 }
+                _ if self.absent(f, &object, m.span(), cx) => Arg::unknown(),
                 (None, Val::Object(Kind::Literal(shape))) => self.choices(&object, shape),
-                _ => object.part("[]"),
+                _ => self.element(&object, Some(&index)),
             };
             (Some(object), value)
         } else {
@@ -241,8 +270,17 @@ impl<'a> Engine<'a, '_, '_> {
             mut name,
         } = self.target(f, site.callee, cx)?;
         let mut args = vec![];
+        if self.path.dead {
+            return Ok(Arg::unknown());
+        }
+        if site.tag {
+            // The fixed texts come first.
+            args.push(Arg::new(Val::Object(Kind::Builtin)));
+            for part in site.parts {
+                args.push(self.expr(f, part, cx)?);
+            }
+        }
         let settled = joins(unit, &site);
-        let before = self.rejected;
         for a in site.arguments {
             match a {
                 Argument::SpreadElement(s) => {
@@ -306,12 +344,7 @@ impl<'a> Engine<'a, '_, '_> {
         if matches!(inner, Expression::Super(_)) {
             return self.construct_parent(f, call, site.span, cx);
         }
-        let rejects = std::mem::replace(&mut self.rejected, before) > before;
-        let result = self.dispatch(&call, value, cx, root(inner))?;
-        if rejects && settled == Some(Use::Joined) {
-            self.path.leave(Exit::Throw);
-        }
-        Ok(result)
+        self.dispatch(&call, value, cx, root(inner))
     }
 
     fn dispatch(
@@ -419,10 +452,10 @@ impl<'a> Engine<'a, '_, '_> {
                 Val::Object(Kind::Instance(class, _)) => {
                     return self.declared(call, &class.unit.clone(), &class.name.clone(), cx, named)
                 }
-                Val::Object(Kind::Array) => {
+                Val::Object(Kind::Array(_)) => {
                     return self.builtin(call, builtin::array(&call.name), "mutation.array", cx)
                 }
-                Val::Object(Kind::Map | Kind::Set) => {
+                Val::Object(Kind::Map(_) | Kind::Set(_)) => {
                     return self.builtin(
                         call,
                         builtin::collection(&call.name),
@@ -430,7 +463,7 @@ impl<'a> Engine<'a, '_, '_> {
                         cx,
                     )
                 }
-                Val::Object(Kind::Promise(_)) => return self.promise(call, cx),
+                Val::Object(Kind::Promise(..)) => return self.promise(call, cx),
                 Val::Object(Kind::Builtin | Kind::Request(_))
                 | Val::Str(_)
                 | Val::Num(_)
@@ -440,8 +473,8 @@ impl<'a> Engine<'a, '_, '_> {
                 _ => {}
             }
         }
-        if call.recv.is_none() && matches!(value.val, Val::Object(Kind::Builtin)) {
-            // Settles a promise that this code created.
+        if let Val::Object(Kind::Settle(state, rejects)) = &value.val {
+            self.settle_promise(call, state, *rejects, cx);
             return Ok(call.plain());
         }
         if value.home == Home::Global {
@@ -504,7 +537,11 @@ impl<'a> Engine<'a, '_, '_> {
         }
         self.escape(call, cx)?;
         for a in &call.args {
-            if let Val::Object(Kind::Literal(shape)) = &a.val {
+            let literal = match &a.val {
+                Val::Object(Kind::Literal(shape)) => Some(shape),
+                _ => a.items(),
+            };
+            if let Some(shape) = literal {
                 self.epoch += 1;
                 shape.blur();
             }
@@ -537,54 +574,6 @@ impl<'a> Engine<'a, '_, '_> {
         }
     }
 
-    /// Method, address, identity and changing inputs of an outgoing effect.
-    fn request(&self, call: &Call<'a>, kind: &str) -> Map<String, Value> {
-        let mut out = Map::new();
-        let all: BTreeSet<_> = call.args.iter().flat_map(Arg::sources).collect();
-        let (unsure, fresh): (Vec<_>, Vec<_>) = all.into_iter().partition(|s| s.starts_with(MAYBE));
-        for (key, list) in [("varies_with", fresh), ("may_vary_with", unsure)] {
-            if !list.is_empty() {
-                out.insert(key.into(), json!(list));
-            }
-        }
-        let mut keys = vec![];
-        for a in &call.args {
-            identities(a, true, &mut vec![], &mut keys);
-        }
-        if kind == "network" {
-            out.insert("method".into(), json!(verb(call)));
-            let url = match call.arg(0).map(|a| &a.val) {
-                Some(Val::Object(Kind::Request(request))) => request.prop("url").map(|u| u.val),
-                known => known.cloned(),
-            };
-            if let Some(Val::Str(url)) = url {
-                out.insert("url".into(), json!(compact(&url, 80)));
-            }
-        }
-        if let Some((key, value, always)) = keys.into_iter().next() {
-            let (unsure, fresh): (Vec<_>, Vec<_>) = value
-                .sources()
-                .into_iter()
-                .partition(|s| s.starts_with(MAYBE));
-            // Stable only if arguments and constants are all there is.
-            let known = value.constant()
-                || value.home == Home::Argument
-                || matches!(value.val, Val::Object(Kind::Builtin));
-            let repeat = if !fresh.is_empty() {
-                "a repeated call can send another key"
-            } else if always && value.exact_text() && known && unsure.is_empty() {
-                "a repeated call sends the same key for equal arguments"
-            } else {
-                "unknown whether a repeated call sends the same key"
-            };
-            out.insert(
-                "identity".into(),
-                json!({"key":key,"varies_with":fresh,"may_vary_with":unsure,"repeat":repeat}),
-            );
-        }
-        out
-    }
-
     pub(super) fn effectful(
         &mut self,
         call: &Call<'a>,
@@ -600,8 +589,9 @@ impl<'a> Engine<'a, '_, '_> {
             };
             for a in &call.args {
                 if let Val::Func(c) = &a.val {
-                    let out = self.callback(call, c, &[Arg::unknown()], &inner, None)?;
-                    return Ok(promise_of(out));
+                    let out = self.callback(call, c, &[Arg::unknown()], &inner)?;
+                    let rejects = out.rejects();
+                    return Ok(promise_of(out, rejects));
                 }
             }
         }
@@ -622,10 +612,19 @@ impl<'a> Engine<'a, '_, '_> {
         c: &Rc<Closure<'a>>,
         args: &[Arg<'a>],
         cx: &Cx,
-        timing: Option<&'static str>,
     ) -> Result<Arg<'a>> {
-        let mut cx = cx.clone();
-        cx.timing = cx.timing.or(timing);
+        self.callback_on(call, c, c.receiver(None), args, cx)
+    }
+
+    /// Some built-ins pass a receiver on to their callback.
+    pub(super) fn callback_on(
+        &mut self,
+        call: &Call<'a>,
+        c: &Rc<Closure<'a>>,
+        this: Option<Arg<'a>>,
+        args: &[Arg<'a>],
+        cx: &Cx,
+    ) -> Result<Arg<'a>> {
         let mut args = c.given(args);
         while args.len() < c.def.call.params().items.len() {
             args.push(Arg::unknown());
@@ -635,10 +634,10 @@ impl<'a> Engine<'a, '_, '_> {
         self.enter_call(
             &c.def.clone(),
             c.scope.clone(),
-            c.receiver(None),
+            this,
             &args,
             link,
-            &cx,
+            cx,
             Use::Value,
         )
     }
@@ -658,9 +657,8 @@ impl<'a> Engine<'a, '_, '_> {
         let Some(kind) = self.spelled(call) else {
             return Ok(None);
         };
-        let def = c.def.clone();
-        let (line, _) = def.unit.pos(def.at);
-        let site = format!("{}:{line}", def.unit.path);
+        let (line, _) = c.def.unit.pos(c.def.at);
+        let site = format!("{}:{line}", c.def.unit.path);
         if kind == "transaction" {
             let mut inner = cx.clone();
             inner.transaction = Some(call.link.at());
@@ -675,61 +673,57 @@ impl<'a> Engine<'a, '_, '_> {
             }
             return self.function(call, c, &inner).map(Some);
         }
-        let (args, this) = (c.given(&call.args), c.this.clone());
-        let link = call.link.clone();
         // Its own evidence stays. The spelling only adds what the code does not
         // show, such as a store that ends in an unresolved driver.
-        let hidden = self.quietly(|e| {
-            e.enter_call(
-                &def,
-                c.scope.clone(),
-                this,
-                &args,
-                link,
-                &Cx::default(),
-                call.usage,
-            )?;
-            let mut acts = e
-                .steps
-                .iter()
-                .filter(|s| !s.quiet() && !s.local() && s.kind != "error")
-                .peekable();
-            Ok(acts.peek().is_some() && !acts.any(|s| summary::outside(&s.kind)))
-        })?;
-        if hidden && !self.path.dead {
-            let first = self.steps.len();
+        let before = self.path.clone();
+        let first = self.steps.len();
+        let out = self.function(call, c, cx)?;
+        let mut acts = self.steps[first..].iter();
+        let mut acts = acts
+            .by_ref()
+            .filter(|s| !s.quiet() && !s.local() && s.kind != "error")
+            .peekable();
+        if acts.peek().is_some() && !acts.any(|s| summary::outside(&s.kind)) {
+            // It comes with the call, before anything that the code does.
+            let own = self.steps.split_off(first);
+            let after = std::mem::replace(&mut self.path, before);
             self.effect(call, cx, &kind, "inferred", "call spelling model");
+            self.path = after;
+            let added = self.steps.len() - first;
             if let Some(step) = self.steps.get_mut(first) {
                 step.data.insert("implementation".into(), json!(site));
             }
+            self.steps.extend(own);
+            for (_, _, range) in &mut self.handed {
+                if range.start >= first {
+                    *range = range.start + added..range.end + added;
+                }
+            }
         }
-        self.function(call, c, cx).map(Some)
+        Ok(Some(out))
     }
 
     fn function(&mut self, call: &Call<'a>, c: &Rc<Closure<'a>>, cx: &Cx) -> Result<Arg<'a>> {
         let recv = call.recv.as_ref();
-        if let (Some(class), Some(Val::Object(Kind::Instance(_, true)))) =
-            (&c.def.class, recv.map(|r| &r.val))
+        if let (true, Some(Val::Object(Kind::Instance(class, true)))) =
+            (c.def.class.is_some(), recv.map(|r| &r.val))
         {
-            let own = recv.is_some_and(|r| r.id == "this");
+            // A subclass may be behind the object, and behind `this` as well.
             let (mut others, more) =
                 self.implementers(&class.unit.clone(), &class.name.clone(), &c.def.name)?;
             others.retain(|d| (&d.unit.path, d.at) != (&c.def.unit.path, c.def.at));
             if !others.is_empty() {
-                self.report(call, std::iter::once(&c.def).chain(&others), more);
-                if !own {
-                    let mut all = vec![c.clone()];
-                    all.extend(
-                        others
-                            .into_iter()
-                            .map(|def| Rc::new(Closure::new(def, None, c.this.clone()))),
-                    );
-                    let choice = Choice {
-                        functions: all,
-                        ..Choice::default()
-                    };
-                    return self.alternatives(call, &choice, cx, more);
-                }
+                let mut all = vec![c.clone()];
+                all.extend(
+                    others
+                        .into_iter()
+                        .map(|def| Rc::new(Closure::new(def, None, c.this.clone()))),
+                );
+                let choice = Choice {
+                    functions: all,
+                    ..Choice::default()
+                };
+                return self.alternatives(call, &choice, cx, more);
             }
         }
         if c.def.call.body().is_none() {
@@ -903,35 +897,4 @@ impl<'a> Engine<'a, '_, '_> {
         };
         self.alternatives(call, &choice, cx, more)
     }
-}
-
-/// The HTTP method of a request, as far as its arguments tell.
-fn verb(call: &Call) -> String {
-    let name = call.name.to_ascii_uppercase();
-    if ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"].contains(&name.as_str()) {
-        return name;
-    }
-    let unknown = || "unknown".to_owned();
-    // None if the options do not name a method.
-    let method = |shape: &Shape| match shape.prop("method").map(|m| m.val) {
-        Some(Val::Str(m)) => Some(m.to_ascii_uppercase()),
-        None | Some(Val::Undefined) if !shape.is_open() => None,
-        _ => Some(unknown()),
-    };
-    for (i, a) in call.args.iter().enumerate().rev() {
-        match &a.val {
-            Val::Object(Kind::Literal(shape)) => match method(shape) {
-                Some(method) => return method,
-                None => continue,
-            },
-            Val::Object(Kind::Request(shape)) => {
-                return method(shape).unwrap_or_else(|| "GET".into())
-            }
-            // The address alone asks for the default.
-            Val::Str(_) | Val::Object(Kind::Builtin) if i == 0 => {}
-            Val::Undefined if i > 0 => {}
-            _ => return unknown(),
-        }
-    }
-    "GET".into()
 }

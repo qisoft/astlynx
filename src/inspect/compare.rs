@@ -185,6 +185,18 @@ impl graph::Graph<'_> {
         let conflicts = card["possible_conflicts"].as_array().into_iter().flatten();
         properties
             .extend(conflicts.map(|c| format!("possible conflict {}", c.as_str().unwrap_or(""))));
+        // A value that is read before a suspension and written after it.
+        let races = card["state_across_await"].as_array().into_iter().flatten();
+        let races: Vec<_> = races
+            .map(|r| {
+                let again = match r["read_again"].is_object() {
+                    true => ", read again in between",
+                    false => "",
+                };
+                let name = unplaced(strv(r, "resource"));
+                format!("{name} read before an await and written after it{again}")
+            })
+            .collect();
         let seen = card["dependencies_seen"]
             .as_array()
             .cloned()
@@ -217,6 +229,7 @@ impl graph::Graph<'_> {
                 "scope","resource","method","url","identity","varies_with","may_vary_with","transaction"]),
             "inputs":list("inputs",&["name","scope","stable","reason"]),
             "properties":properties,
+            "state":races,
             "uses":list("uses",&["owner","access","via"]),
             "files":files,
         }))
@@ -300,7 +313,14 @@ impl graph::Graph<'_> {
                 .filter_map(|x| x.as_str().map(str::to_owned))
                 .collect()
         };
-        for key in ["effects", "properties", "sequence", "inputs", "uses"] {
+        for key in [
+            "effects",
+            "properties",
+            "state",
+            "sequence",
+            "inputs",
+            "uses",
+        ] {
             let (a, b) = (list(before, key), list(&after, key));
             let (removed, added) = (difference(&a, &b), difference(&b, &a));
             // The order of steps decides what a failure leaves behind.
@@ -312,7 +332,7 @@ impl graph::Graph<'_> {
             if removed.is_empty() && added.is_empty() && moved.is_empty() {
                 continue;
             }
-            if removed.len() > limit || added.len() > limit {
+            if [&removed, &added, &moved].iter().any(|l| l.len() > limit) {
                 v["output_limited"] = json!(true);
             }
             changed[key] = json!({
@@ -321,6 +341,7 @@ impl graph::Graph<'_> {
                 "removed_count":removed.len(),"added_count":added.len(),
             });
             if !moved.is_empty() {
+                changed[key]["moved_count"] = json!(moved.len());
                 changed[key]["moved"] = json!(moved.iter().take(limit).collect::<Vec<_>>());
             }
         }

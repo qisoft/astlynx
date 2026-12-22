@@ -71,16 +71,7 @@ impl<'a> Engine<'a, '_, '_> {
                         return Ok(Some(Item::Class(self.class_ref(&unit, c))));
                     }
                     for item in &c.body.body {
-                        let class = || {
-                            Rc::new(ClassRef {
-                                unit: unit.clone(),
-                                name: c
-                                    .id
-                                    .as_ref()
-                                    .map_or_else(String::new, |i| i.name.to_string()),
-                                class: c,
-                            })
-                        };
+                        let class = || self.class_ref(&unit, c);
                         match item {
                             ClassElement::MethodDefinition(m) if m.key.span().start == at => {
                                 let class = class();
@@ -237,6 +228,7 @@ impl<'a> Engine<'a, '_, '_> {
                 .as_ref()
                 .map_or_else(String::new, |i| i.name.to_string()),
             class,
+            scope: None,
         })
     }
 
@@ -247,19 +239,7 @@ impl<'a> Engine<'a, '_, '_> {
         module: bool,
         this: Option<Arg<'a>>,
     ) -> Rc<Frame<'a>> {
-        let frame = Rc::new(Frame {
-            id: 0,
-            unit: unit.clone(),
-            parent: None,
-            binds: Default::default(),
-            this,
-            returns: Default::default(),
-            active: Cell::new(false),
-            module,
-            version: Cell::new(0),
-        });
-        self.live.push(frame.clone());
-        frame
+        self.frame(0, unit, None, this, module)
     }
 
     /// Value of a binding that no active frame holds.

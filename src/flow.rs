@@ -20,10 +20,14 @@ pub(crate) mod card;
 mod control;
 mod enter;
 mod expr;
+mod items;
 mod library;
 mod members;
 mod names;
+mod promise;
+mod request;
 mod resolve;
+mod shape;
 mod source;
 pub(crate) mod state;
 mod summary;
@@ -32,6 +36,7 @@ mod unit;
 mod value;
 mod walk;
 use control::{Exit, Label, Path};
+pub(crate) use shape::{Point, Shape};
 pub(crate) use summary::label;
 pub(crate) use unit::{Pool, Unit, Units};
 pub(crate) use value::*;
@@ -100,6 +105,8 @@ pub(crate) struct ClassRef<'a> {
     pub unit: Rc<Unit<'a>>,
     pub name: String,
     pub class: &'a Class<'a>,
+    /// Bindings around a class that a walked function declares.
+    pub scope: Option<Rc<Frame<'a>>>,
 }
 
 pub(crate) struct Frame<'a> {
@@ -199,6 +206,8 @@ pub(crate) struct Step {
     pub callee: Option<(String, String)>,
     /// Runs after a suspension of the call that contains it.
     pub late: bool,
+    /// Runs before a promise settles that the inspected function returns.
+    pub returned: bool,
     /// Groups of steps without a fixed order, with the member it belongs to:
     /// the calls of a promise list, or the rounds of a loop.
     pub groups: Vec<(usize, usize)>,
@@ -359,6 +368,8 @@ pub(crate) struct Engine<'a, 'g, 'db> {
     handed: Vec<Handed<'a>>,
     stack: Vec<(String, u32)>,
     owner: Vec<String>,
+    /// Active functions that called themselves again.
+    recursive: HashSet<(String, u32)>,
     frames: usize,
     activations: usize,
     nest: usize,
@@ -367,9 +378,9 @@ pub(crate) struct Engine<'a, 'g, 'db> {
     /// Receivers of optional links, which run once and before the check.
     gates: Vec<(Rc<Frame<'a>>, Span, Target<'a>)>,
     labels: Vec<Label>,
-    /// Set inside of code that runs again or later. Other code can have
-    /// changed what this walk still remembers.
-    later: usize,
+    /// Where the walk is. The era is zero outside of code that runs again or
+    /// later. Inside, other code can have changed what this walk remembers.
+    here: Point,
     /// Literals of the walk. They can refer to each other.
     shapes: Vec<Rc<Shape<'a>>>,
     /// Classes whose instances are being initialized.
@@ -382,8 +393,6 @@ pub(crate) struct Engine<'a, 'g, 'db> {
     epoch: usize,
     /// Objects that one release has passed on already.
     releasing: HashSet<*const Shape<'a>>,
-    /// Calls in a list of promises that certainly reject.
-    rejected: usize,
     globals: HashMap<(String, SymbolId), Arg<'a>>,
     /// Every activation. Closures and their frames refer to each other.
     live: Vec<Rc<Frame<'a>>>,
@@ -427,6 +436,7 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
             handed: vec![],
             stack: vec![],
             owner: vec![],
+            recursive: HashSet::new(),
             frames: 0,
             activations: 0,
             nest: 0,
@@ -434,14 +444,13 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
             silent: 0,
             gates: vec![],
             labels: vec![],
-            later: 0,
+            here: Point::default(),
             shapes: vec![],
             building: vec![],
             exporting: HashSet::new(),
             memo: Memo::new(),
             epoch: 0,
             releasing: HashSet::new(),
-            rejected: 0,
             globals: HashMap::new(),
             live: vec![],
         }
@@ -462,6 +471,7 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
             Arg::object(kind, "this".into(), Home::Receiver)
         });
         let frame = self.enter(def, code.scope.clone(), code.this.clone().or(own));
+        self.here.frame = frame.id;
         self.stack.push((def.unit.path.clone(), def.at));
         self.owner.push(def.name.clone());
         self.visited.push(def.clone());
@@ -471,6 +481,9 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
         self.contract(&def.name, &cx, link);
         if let Some(body) = def.call.body() {
             self.body(&frame, &def.call, body, &cx)?;
+        }
+        if !self.recursive.is_empty() {
+            self.steps.iter_mut().for_each(|s| s.many = true);
         }
         // Closures handed to the caller can still run afterwards.
         let returned = frame.returns.take();
@@ -496,19 +509,75 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
         } else {
             this
         };
+        let id = self.activation();
+        self.frame(id, &def.unit, scope, this, false)
+    }
+
+    /// Number zero stands for code outside of the walked activations.
+    fn frame(
+        &mut self,
+        id: usize,
+        unit: &Rc<Unit<'a>>,
+        parent: Option<Rc<Frame<'a>>>,
+        this: Option<Arg<'a>>,
+        module: bool,
+    ) -> Rc<Frame<'a>> {
         let frame = Rc::new(Frame {
-            id: self.activation(),
-            unit: def.unit.clone(),
-            parent: scope,
+            id,
+            unit: unit.clone(),
+            parent,
             binds: Default::default(),
             this,
             returns: Default::default(),
-            active: Cell::new(true),
-            module: false,
+            active: Cell::new(id > 0),
+            module,
             version: Cell::new(0),
         });
         self.live.push(frame.clone());
         frame
+    }
+
+    /// Walk code that runs any number of times, or at another time.
+    fn again<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let here = self.here;
+        self.here.era = self.activation();
+        self.here.region = self.here.era;
+        let result = run(self);
+        self.here = here;
+        result
+    }
+
+    /// A new object. Every path that sees it has created it.
+    fn shape(&mut self) -> Rc<Shape<'a>> {
+        let shape = Rc::new(Shape::at(self.here));
+        self.shapes.push(shape.clone());
+        shape
+    }
+
+    /// Items of a container that other code has filled.
+    fn items(&mut self) -> Rc<Shape<'a>> {
+        let items = self.shape();
+        items.publish();
+        items
+    }
+
+    /// Whether what happens now happens on every way from the creation of the
+    /// object to the code that follows.
+    fn certain(&self, shape: &Shape, cx: &Cx) -> bool {
+        let (here, born) = (self.here, shape.born);
+        let own = self.path.sure() || born.frame == here.frame;
+        cx.sure && !cx.many && here.region == born.region && own
+    }
+
+    /// Define a property and account for the memory of the copy.
+    fn define(&mut self, shape: &Shape<'a>, name: Rc<str>, value: Arg<'a>) {
+        self.work += 1 + (name.len() + value.weight()) / 256;
+        if self.work > MAX_WORK || name.len() > MAX_TEXT {
+            self.limited = true;
+            shape.blur();
+            return;
+        }
+        shape.put(name, value);
     }
 
     /// A number that no earlier decision used.
@@ -570,6 +639,7 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
             scope: None,
             callee: None,
             late: false,
+            returned: false,
             groups: vec![],
             data: Map::new(),
         });

@@ -439,6 +439,7 @@ pub(super) fn check(cases: &[Case]) {
     for (i, c) in cases.iter().enumerate() {
         s.write(&format!("c{i}.ts"), c.source);
     }
+    let mut wrong = vec![];
     for (i, c) in cases.iter().enumerate() {
         let file = format!("c{i}.ts");
         let flags = ["--from", &file, "--intent", "retry"];
@@ -449,8 +450,11 @@ pub(super) fn check(cases: &[Case]) {
             .iter()
             .find(|k| k["kind"] == c.kind);
         let found = row.map(|k| (k["at_least"].as_u64().unwrap(), k["at_most"].as_u64()));
-        assert_eq!(found, c.bounds, "{}: {v}", c.name);
+        if found != c.bounds {
+            wrong.push(format!("{}: {found:?}, not {:?}", c.name, c.bounds));
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Analysis of these programs must end, with the gap reported.

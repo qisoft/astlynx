@@ -1,5 +1,8 @@
 //! Entering a function: bindings, reuse of earlier walks and later callbacks.
-use super::{calls::Call, members::constructor, walk::Use, *};
+use super::{calls::Call, members::constructor, promise::promise_of, walk::Use, *};
+
+/// Objects inside of objects that a release looks at.
+const MAX_LEVELS: usize = 16;
 
 impl<'a> Engine<'a, '_, '_> {
     pub(super) fn construct(
@@ -85,7 +88,8 @@ impl<'a> Engine<'a, '_, '_> {
         link: &Link,
         cx: &Cx,
     ) -> Result<()> {
-        let frame = self.outside(&class.unit, false, Some(this.clone()));
+        let scope = class.scope.clone();
+        let frame = self.frame(0, &class.unit, scope, Some(this.clone()), false);
         for item in &class.class.body.body {
             if let ClassElement::PropertyDefinition(p) = item {
                 let Some(value) = p.value.as_ref().filter(|_| !p.r#static) else {
@@ -148,6 +152,7 @@ impl<'a> Engine<'a, '_, '_> {
         if self.path.dead {
             return Ok(Arg::unknown());
         }
+        let scope = scope.or_else(|| def.class.as_ref()?.scope.clone());
         let id = (def.unit.path.clone(), def.at);
         let (line, column) = def.unit.pos(def.at);
         link.target =
@@ -155,6 +160,7 @@ impl<'a> Engine<'a, '_, '_> {
         link.bindings = bindings(def, args);
         if self.stack.contains(&id) {
             self.emit(cx, "cycle", "inferred", "recursive call", link);
+            self.recursive.insert(id);
             return Ok(Arg::unknown());
         }
         let Some(body) = def.call.body() else {
@@ -170,7 +176,7 @@ impl<'a> Engine<'a, '_, '_> {
         self.contract(&def.name, cx, link.clone());
         // What decides about this call decides about its writes as well.
         let control = self.path.written();
-        let state = format!("{} {} {control:?}", self.epoch, self.later > 0);
+        let state = format!("{} {} {control:?}", self.epoch, self.here.era);
         let key = signature(def, scope.as_ref(), this.as_ref(), args, state);
         // Decisions of a repeated call are made anew.
         let mut shift = 0;
@@ -190,6 +196,12 @@ impl<'a> Engine<'a, '_, '_> {
                 self.frames += 1;
                 let first = self.activations + 1;
                 let frame = self.enter(def, scope, this);
+                let here = self.here;
+                self.here.frame = frame.id;
+                if !(self.path.sure() && cx.sure) || cx.many {
+                    // The caller can go on without this call.
+                    self.here.region = frame.id;
+                }
                 let before = self.visited.len();
                 self.visited.push(def.clone());
                 let steps = std::mem::take(&mut self.steps);
@@ -197,17 +209,22 @@ impl<'a> Engine<'a, '_, '_> {
                 let path = Path::under(control.clone());
                 let path = std::mem::replace(&mut self.path, path);
                 let handed = std::mem::take(&mut self.handed);
-                self.stack.push(id);
+                self.stack.push(id.clone());
                 self.owner.push(def.name.clone());
                 let gates = std::mem::take(&mut self.gates);
                 let result = self
                     .parameters(&frame, def, Some(args), &[], &Cx::default())
                     .and_then(|()| self.body(&frame, &def.call, body, &Cx::default()));
                 self.gates = gates;
+                self.here = here;
                 self.owner.pop();
                 self.stack.pop();
                 frame.active.set(false);
-                let steps = std::mem::replace(&mut self.steps, steps);
+                let mut steps = std::mem::replace(&mut self.steps, steps);
+                if self.recursive.remove(&id) {
+                    // An inner call runs all of them once more.
+                    steps.iter_mut().for_each(|s| s.many = true);
+                }
                 let inputs = std::mem::replace(&mut self.inputs, inputs);
                 let path = std::mem::replace(&mut self.path, path);
                 self.handed = handed;
@@ -219,7 +236,8 @@ impl<'a> Engine<'a, '_, '_> {
                 }
                 let value = returned(returns, &control);
                 // Every call of a factory makes objects of its own.
-                let key = key.filter(|_| !creates(&value));
+                // A walk that met an active function has not followed it.
+                let key = key.filter(|_| !creates(&value) && self.recursive.is_empty());
                 let outcome = Rc::new(Outcome {
                     steps,
                     inputs,
@@ -276,7 +294,18 @@ impl<'a> Engine<'a, '_, '_> {
             }
             step.sure &= sure && !later;
             step.many |= cx.many;
-            step.caught |= cx.caught && settled || is_async && usage == Use::Settled;
+            if std::mem::take(&mut step.returned) {
+                match usage {
+                    Use::Returned => step.returned = true,
+                    // It is over before the caller goes on.
+                    Use::Awaited | Use::Joined | Use::Settled => step.timing = None,
+                    _ => {}
+                }
+            }
+            // The handler of the caller is gone when a later callback fails.
+            let now = matches!(step.timing, None | Some("iteration"));
+            let taken = cx.caught && settled || is_async && usage == Use::Settled;
+            step.caught |= now && taken;
             step.timing = cx.timing.or(step.timing);
             if later {
                 step.timing = step.timing.or(Some("iteration"));
@@ -301,11 +330,16 @@ impl<'a> Engine<'a, '_, '_> {
                 self.inputs.push(input.clone());
             }
         }
-        if outcome.diverges && !later {
-            match is_async {
-                true => self.reject(usage),
-                false => self.path.leave(Exit::Throw),
-            }
+        let fails = outcome.diverges && !later;
+        if fails && !is_async {
+            self.path.leave(Exit::Throw);
+        }
+        if later {
+            // The call only gives an iterator. Its return value ends the last
+            // round.
+            let mut value = Arg::object(Kind::Unknown, String::new(), Home::Local);
+            value.fresh.clone_from(&outcome.value.fresh);
+            return Ok(value);
         }
         let mut value = outcome.value.clone();
         // Each call creates its own objects.
@@ -316,7 +350,13 @@ impl<'a> Engine<'a, '_, '_> {
         if value.home == Home::Local && !value.id.is_empty() && !given(&value.id) {
             value.id = format!("{}^{}:{}", value.id, link.line, link.column);
         }
-        Ok(if is_async { promise_of(value) } else { value })
+        Ok(match is_async {
+            true => {
+                let rejects = fails || value.rejects();
+                promise_of(value, rejects)
+            }
+            false => value,
+        })
     }
 
     /// The same function was handed out before in this activation. Its steps
@@ -353,7 +393,8 @@ impl<'a> Engine<'a, '_, '_> {
         cx: &Cx,
         depth: usize,
     ) -> Result<()> {
-        if depth > 3 {
+        if depth > MAX_LEVELS {
+            self.limited |= value.callable() || matches!(value.val, Val::Object(_));
             return Ok(());
         }
         if depth == 0 {
@@ -407,18 +448,17 @@ impl<'a> Engine<'a, '_, '_> {
                     target: None,
                 };
                 let before = self.path.clone();
-                self.later += 1;
-                let result = self.enter_call(
-                    &c.def.clone(),
-                    c.scope.clone(),
-                    c.receiver(None),
-                    &args,
-                    link,
-                    &cx.deferred(timing, many),
-                    Use::Value,
-                );
-                self.later -= 1;
-                result?;
+                self.again(|e| {
+                    e.enter_call(
+                        &c.def,
+                        c.scope.clone(),
+                        c.handed_receiver(),
+                        &args,
+                        link,
+                        &cx.deferred(timing, many),
+                        Use::Value,
+                    )
+                })?;
                 self.path = before;
                 let range = first..self.steps.len();
                 self.handed.push((c.clone(), timing, range));
@@ -428,7 +468,9 @@ impl<'a> Engine<'a, '_, '_> {
                     self.release_as(&Arg::new(Val::Func(c)), timing, many, cx, depth + 1)?;
                 }
             }
-            Val::Object(Kind::Literal(shape)) => {
+            Val::Object(
+                Kind::Literal(shape) | Kind::Array(shape) | Kind::Map(shape) | Kind::Set(shape),
+            ) => {
                 if !self.releasing.insert(Rc::as_ptr(shape)) {
                     return Ok(());
                 }
@@ -437,15 +479,10 @@ impl<'a> Engine<'a, '_, '_> {
                     self.epoch += 1;
                 }
                 for (_, value) in shape.entries() {
-                    if matches!(
-                        value.val,
-                        Val::Func(_) | Val::Any(_) | Val::Object(Kind::Literal(_))
-                    ) {
-                        self.release_as(&value, timing, many, cx, depth + 1)?;
-                    }
+                    self.release_as(&value, timing, many, cx, depth + 1)?;
                 }
             }
-            Val::Object(Kind::Promise(inner)) => {
+            Val::Object(Kind::Promise(inner, _)) => {
                 self.release_as(&inner.clone(), timing, many, cx, depth + 1)?;
             }
             _ => {}
@@ -478,46 +515,15 @@ fn creates(value: &Arg) -> bool {
     match &value.val {
         Val::Func(c) => c.scope.is_some(),
         Val::Any(_) | Val::Object(Kind::Literal(_) | Kind::Request(_)) => true,
-        Val::Object(Kind::Promise(inner)) => creates(inner),
-        _ => false,
+        Val::Object(Kind::Promise(inner, _)) => creates(inner),
+        _ => value
+            .items()
+            .is_some_and(|items| items.entries().iter().any(|(_, item)| creates(item))),
     }
 }
 
 fn expression_body(call: &Callable) -> bool {
     matches!(call, Callable::Arrow(a) if a.expression)
-}
-
-pub(super) fn promise_of(value: Arg<'_>) -> Arg<'_> {
-    if matches!(value.val, Val::Object(Kind::Promise(_))) {
-        return value;
-    }
-    let fresh = value.fresh.clone();
-    Arg {
-        fresh,
-        ..Arg::object(Kind::Promise(Rc::new(value)), String::new(), Home::Local)
-    }
-}
-
-/// Identity keys in an argument. The flag tells whether they are always sent.
-pub(super) fn identities<'a>(
-    value: &Arg<'a>,
-    always: bool,
-    seen: &mut Vec<*const Shape<'a>>,
-    out: &mut Vec<(String, Arg<'a>, bool)>,
-) {
-    if let Val::Object(Kind::Literal(shape) | Kind::Request(shape)) = &value.val {
-        if seen.len() > 64 || seen.contains(&Rc::as_ptr(shape)) {
-            return;
-        }
-        seen.push(Rc::as_ptr(shape));
-        for (key, item) in shape.entries() {
-            if builtin::identity(&key) {
-                out.push((key, item, always && value.exact));
-            } else {
-                identities(&item, always && value.exact, seen, out);
-            }
-        }
-    }
 }
 
 /// Known argument values that the call text does not already show.
@@ -579,17 +585,24 @@ fn describe(a: &Arg, text: &mut String) -> Option<()> {
             write!(text, ")")
         }
         Val::Any(all) => write!(text, "|any{:p}", Rc::as_ptr(all)),
-        Val::Class(c) => write!(text, "|c{}{}", c.unit.path, c.class.span.start),
+        Val::Class(c) => {
+            let scope = c.scope.as_ref();
+            let at = (c.class.span.start, scope.map(Rc::as_ptr));
+            write!(text, "|c{}{at:?}{}", c.unit.path, versions(scope))
+        }
         Val::Object(kind) => {
             let tag = match kind {
                 Kind::Unknown => "u".into(),
                 Kind::Builtin => "b".into(),
-                Kind::Array => "a".into(),
-                Kind::Map => "m".into(),
-                Kind::Set => "s".into(),
-                Kind::Promise(p) => format!("p{:p}", Rc::as_ptr(p)),
+                Kind::Array(items) => format!("a{:p}", Rc::as_ptr(items)),
+                Kind::Map(items) => format!("m{:p}", Rc::as_ptr(items)),
+                Kind::Set(items) => format!("s{:p}", Rc::as_ptr(items)),
+                Kind::Promise(p, rejects) => format!("p{:p}{rejects}", Rc::as_ptr(p)),
+                Kind::Settle(state, rejects) => format!("x{:p}{rejects}", Rc::as_ptr(state)),
                 Kind::Instance(c, open) => {
-                    format!("i{}{}{open}", c.unit.path, c.class.span.start)
+                    let scope = c.scope.as_ref();
+                    let at = (c.class.span.start, open, scope.map(Rc::as_ptr));
+                    format!("i{}{at:?}{}", c.unit.path, versions(scope))
                 }
                 Kind::Interface(u, n) => format!("t{}{n}", u.path),
                 Kind::Literal(shape) => format!("l{:p}", Rc::as_ptr(shape)),

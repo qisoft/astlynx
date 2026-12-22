@@ -119,8 +119,7 @@ impl<'a> Engine<'a, '_, '_> {
             Statement::LabeledStatement(s) => self.labeled(f, s, cx)?,
             Statement::ClassDeclaration(c) => {
                 if let Some(id) = c.id.as_ref().and_then(|id| id.symbol_id.get()) {
-                    let mut value = members::class_value(&self.class_ref(&f.unit, c));
-                    value.home = Home::Local;
+                    let value = self.local_class(f, c);
                     f.set(id, value);
                 }
                 self.class_effects(f, c, cx)?
@@ -180,7 +179,10 @@ impl<'a> Engine<'a, '_, '_> {
     ) {
         if self.pruned.len() < 32 {
             let link = self.link(&f.unit, span);
-            self.pruned.push(json!({"site":link.json(),"condition":compact(f.unit.slice(test.span()),80),"value":value,"owner":link.owner}));
+            let row = json!({"site":link.json(),"condition":compact(f.unit.slice(test.span()),80),"value":value,"owner":link.owner});
+            if !self.pruned.contains(&row) {
+                self.pruned.push(row);
+            }
         }
     }
 
@@ -244,6 +246,9 @@ impl<'a> Engine<'a, '_, '_> {
             }
             BindingPatternKind::ObjectPattern(p) => {
                 let value = value.unwrap_or_else(Arg::unknown);
+                if self.absent(f, &value, p.span, cx) {
+                    return Ok(());
+                }
                 let mut taken = vec![];
                 for item in &p.properties {
                     if item.computed {
@@ -261,8 +266,13 @@ impl<'a> Engine<'a, '_, '_> {
             }
             BindingPatternKind::ArrayPattern(p) => {
                 let value = value.unwrap_or_else(Arg::unknown);
-                for item in p.elements.iter().flatten() {
-                    self.bind(f, item, Some(value.part("[]")), cx)?;
+                if self.absent(f, &value, p.span, cx) {
+                    return Ok(());
+                }
+                for (i, item) in p.elements.iter().enumerate() {
+                    let Some(item) = item else { continue };
+                    let part = self.element_at(&value, i);
+                    self.bind(f, item, Some(part), cx)?;
                 }
                 if let Some(rest) = &p.rest {
                     self.bind(f, &rest.argument, Some(value.part("[]")), cx)?;
@@ -315,8 +325,12 @@ impl<'a> Engine<'a, '_, '_> {
         }
         if let Some(rest) = &params.rest {
             let id = if args.is_some() { "" } else { "arguments" };
+            let items = self.items();
+            for a in args.into_iter().flatten().skip(params.items.len()) {
+                self.hold(&items, a);
+            }
             let mut value = Arg::object(
-                Kind::Array,
+                Kind::Array(items),
                 id.into(),
                 if args.is_some() {
                     Home::Local
