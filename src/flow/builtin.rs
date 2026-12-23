@@ -279,8 +279,7 @@ pub(super) fn typed(path: &str) -> bool {
     path.ends_with("Array") && path != "Array" && !path.contains('.')
 }
 
-/// The first argument is an object that the function changes in place: its
-/// numbers, or what other code can do with it.
+/// The first argument is memory with numbers that the function changes.
 pub(super) fn writes_argument(path: &str) -> bool {
     matches!(
         path,
@@ -292,20 +291,18 @@ pub(super) fn writes_argument(path: &str) -> bool {
             | "Atomics.xor"
             | "Atomics.exchange"
             | "Atomics.compareExchange"
-            | "Object.freeze"
-            | "Object.seal"
-            | "Object.preventExtensions"
-            | "Reflect.preventExtensions"
+            | "crypto.getRandomValues"
+            | "crypto.randomFill"
+            | "crypto.randomFillSync"
     )
 }
 
-/// The method always fails on a list that is frozen or sealed.
-pub(super) fn resizes(method: &str, args: usize, list: &super::shape::Shape) -> bool {
-    match method {
-        "push" | "unshift" if args > 0 => list.is_sealed(),
-        "push" | "unshift" | "pop" | "shift" | "splice" => list.is_frozen(),
-        _ => false,
-    }
+/// The object takes some changes no more.
+pub(super) fn locks(path: &str) -> bool {
+    matches!(
+        path,
+        "Object.freeze" | "Object.seal" | "Object.preventExtensions" | "Reflect.preventExtensions"
+    )
 }
 
 /// Functions that run a callback later.

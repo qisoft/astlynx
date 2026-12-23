@@ -5,6 +5,12 @@ use super::*;
 /// Items that a container keeps apart. The last one stands for the rest.
 const MAX_ITEMS: usize = 64;
 
+/// The name is the position of an item that a list keeps apart.
+pub(super) fn position(name: &str) -> Option<usize> {
+    let at = name.parse::<usize>().ok()?;
+    (at < MAX_ITEMS - 1 && at.to_string() == name).then_some(at)
+}
+
 impl<'a> Engine<'a, '_, '_> {
     /// Nothing but this walk has changed the container, so it has these items
     /// only.
@@ -29,6 +35,17 @@ impl<'a> Engine<'a, '_, '_> {
         (all.len() < MAX_ITEMS).then(|| all.into_iter().map(|(_, item)| item).collect())
     }
 
+    /// The items with their positions, without the missing ones.
+    pub(super) fn present_items(&self, object: &Arg<'a>) -> Option<Vec<(usize, Arg<'a>)>> {
+        let all = self.every_item(object)?.into_iter().enumerate();
+        let missing = |at: usize| {
+            object
+                .items()
+                .is_some_and(|items| items.is_hole(&at.to_string()))
+        };
+        Some(all.filter(|(at, _)| !missing(*at)).collect())
+    }
+
     /// Fewest and most items that a method of a list passes to its callback.
     pub(super) fn visited(&self, object: &Arg<'a>, method: &str) -> (usize, usize) {
         let Some(all) = self.every_item(object) else {
@@ -41,9 +58,10 @@ impl<'a> Engine<'a, '_, '_> {
             };
             return (count(|m| m == Some(false)), count(|m| m != Some(true)));
         }
-        let holes = object.items().map_or(0, |items| items.holes());
-        let whole = method.starts_with("find");
-        let count = all.len() - if whole { 0 } else { holes.min(all.len()) };
+        let count = match method.starts_with("find") {
+            true => all.len(),
+            false => self.present_items(object).map_or(0, |all| all.len()),
+        };
         (count, count)
     }
 

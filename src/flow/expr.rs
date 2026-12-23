@@ -507,7 +507,8 @@ impl<'a> Engine<'a, '_, '_> {
                 }
                 ArrayExpressionElement::Elision(_) => {
                     self.hold(&items, &Arg::new(Val::Undefined));
-                    items.hole();
+                    let at = items.len() - 1;
+                    items.hole(&at.to_string());
                     continue;
                 }
                 _ => {

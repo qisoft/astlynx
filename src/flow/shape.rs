@@ -18,10 +18,11 @@ pub(crate) struct Shape<'a> {
     doubted: RefCell<HashSet<Rc<str>>>,
     /// More objects may be behind it than the walk follows.
     cut: bool,
-    lock: Cell<Lock>,
+    /// How far the object is locked at least, and at most.
+    lock: Cell<(Lock, Lock)>,
     /// Items of an array that are missing. A loop over the array sees them as
     /// undefined, and most of its methods leave them out.
-    holes: Cell<usize>,
+    holes: RefCell<HashSet<Rc<str>>>,
     /// Stands for an object that was not found. Nothing is ever known of it.
     blind: bool,
     /// What values that no property stands for depend on.
@@ -33,15 +34,16 @@ pub(crate) struct Shape<'a> {
     either: Vec<Rc<Shape<'a>>>,
 }
 
-/// Whether the object was frozen or sealed.
-#[derive(Clone, Copy, Default, PartialEq, Debug)]
+/// What an object does not allow any more. Each one includes those before it.
+#[derive(Clone, Copy, Default, PartialEq, PartialOrd, Debug)]
 pub(crate) enum Lock {
     #[default]
     Open,
-    /// On some way through the code.
-    Maybe,
     /// It gets no new properties.
+    Fixed,
+    /// It keeps the ones that it has.
     Sealed,
+    /// Their values cannot change.
     Frozen,
 }
 
@@ -149,49 +151,61 @@ impl<'a> Shape<'a> {
     pub fn is_cut(&self) -> bool {
         self.cut
     }
-    pub fn lock(&self, lock: Lock) {
-        let lock = match (self.lock.get(), lock) {
-            // Nothing takes it back.
-            (known @ (Lock::Frozen | Lock::Sealed), Lock::Maybe) => known,
-            (Lock::Frozen, _) => Lock::Frozen,
-            (_, lock) => lock,
-        };
-        self.lock.set(lock);
-        self.either.iter().for_each(|p| p.lock(Lock::Maybe));
+    /// `certain` tells that no way to the code that follows avoids it. Nothing
+    /// takes it back.
+    pub fn lock(&self, lock: Lock, certain: bool) {
+        let max = |a: Lock, b: Lock| if a < b { b } else { a };
+        let (least, most) = self.lock.get();
+        let least = if certain { max(least, lock) } else { least };
+        self.lock.set((least, max(most, lock)));
+        self.either.iter().for_each(|p| p.lock(lock, false));
     }
-    pub fn is_locked(&self) -> bool {
-        self.lock.get() != Lock::Open || self.either.iter().any(|p| p.is_locked())
+    /// The object is certainly locked that far.
+    pub fn is(&self, lock: Lock) -> bool {
+        self.lock.get().0 >= lock
     }
-    /// Nothing in it can change.
-    pub fn is_frozen(&self) -> bool {
-        self.lock.get() == Lock::Frozen
+    /// It may be.
+    pub fn may_be(&self, lock: Lock) -> bool {
+        self.lock.get().1 >= lock || self.either.iter().any(|p| p.may_be(lock))
     }
-    /// No property can be added.
-    pub fn is_sealed(&self) -> bool {
-        matches!(self.lock.get(), Lock::Sealed | Lock::Frozen)
+    /// Whether the object itself has the property, if that is known.
+    fn has(&self, name: &str) -> Option<bool> {
+        match self.props.borrow().contains_key(name) && !self.is_hole(name) {
+            true => (!self.is_doubted(name)).then_some(true),
+            false => (!self.is_open()).then_some(false),
+        }
     }
-    /// The property is there and nothing can delete it.
-    pub fn keeps(&self, name: &str) -> bool {
-        let known = self.props.borrow().contains_key(name) && !self.is_doubted(name);
-        self.is_sealed() && !self.is_loose(name) && (known || self.has_accessor(name))
+    /// Deleting the property fails. None if it only may.
+    pub fn keeps(&self, name: &str) -> Option<bool> {
+        if !self.may_be(Lock::Sealed) {
+            return Some(false);
+        }
+        if !self.either.is_empty() || self.is_loose(name) {
+            return None;
+        }
+        match self.has_accessor(name).then_some(true).or(self.has(name)) {
+            Some(false) => Some(false),
+            Some(true) if self.is(Lock::Sealed) => Some(true),
+            _ => None,
+        }
     }
     /// Writing the property fails. None if it only may.
     pub fn refuses(&self, name: &str) -> Option<bool> {
         if !self.either.is_empty() || self.is_loose(name) {
-            return (!self.is_locked()).then_some(false);
+            let blocked = self.may_be(Lock::Fixed) || self.has_getter(name);
+            return (!blocked).then_some(false);
         }
         if self.has_accessor(name) {
             return Some(self.setters(name).is_empty());
         }
-        let missing = match self.props.borrow().contains_key(name) {
-            true => self.is_doubted(name).then_some(false),
-            false => Some(!self.is_open()),
+        let has = self.has(name);
+        let refuses = |lock| match lock {
+            Lock::Open => Some(false),
+            Lock::Fixed | Lock::Sealed => has.map(|has| !has),
+            Lock::Frozen => Some(true),
         };
-        match (self.lock.get(), missing) {
-            (Lock::Open, _) | (Lock::Sealed, None) => Some(false),
-            (Lock::Frozen, _) | (Lock::Sealed, Some(true)) => Some(true),
-            _ => None,
-        }
+        let (least, most) = self.lock.get();
+        refuses(least).filter(|_| refuses(least) == refuses(most))
     }
     /// The object may have been created in another round.
     pub fn is_older(&self, era: usize) -> bool {
@@ -209,11 +223,15 @@ impl<'a> Shape<'a> {
     pub fn parts(&self) -> &[Rc<Shape<'a>>] {
         &self.either
     }
-    pub fn hole(&self) {
-        self.holes.set(self.holes.get() + 1);
+    /// An array has nothing at this place, although it reads as undefined.
+    pub fn hole(&self, name: &str) {
+        self.holes.borrow_mut().insert(name.into());
     }
-    pub fn holes(&self) -> usize {
-        self.holes.get()
+    pub fn is_hole(&self, name: &str) -> bool {
+        self.holes.borrow().contains(name) || self.either.iter().any(|p| p.is_hole(name))
+    }
+    pub fn has_holes(&self) -> bool {
+        !self.holes.borrow().is_empty() || self.either.iter().any(|p| p.has_holes())
     }
     pub fn len(&self) -> usize {
         self.order.borrow().len()
@@ -305,6 +323,7 @@ impl<'a> Shape<'a> {
         self.listed(&name);
         self.getters.borrow_mut().remove(&name);
         self.setters.borrow_mut().remove(&name);
+        self.holes.borrow_mut().remove(&name);
         self.props.borrow_mut().insert(name, value);
     }
     /// Write a data property. `certain` tells that no way to the code that

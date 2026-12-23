@@ -498,6 +498,12 @@ impl graph::Graph<'_> {
             v["incomplete"] = json!(true);
             v["partial_extraction"] = json!(true);
         }
+        if parsed && !field && strv(d, "owner") == "<module>" {
+            // A class puts its own name here.
+            if let Some(owner) = Some(self.holder_of(d)?).filter(|o| o != "<module>") {
+                v["owner"] = json!(owner);
+            }
+        }
         let flow = parsed && {
             let edge = q.get("edge").filter(|e| e.is_object());
             let options = flow::card::Options {

@@ -381,3 +381,27 @@ pub(super) fn definite(t: &TSType) -> bool {
         _ => true,
     }
 }
+
+/// The declared type has no objects.
+pub(super) fn plain(annotation: Option<&TSTypeAnnotation>) -> bool {
+    fn all(ty: &TSType) -> bool {
+        match ty {
+            TSType::TSStringKeyword(_)
+            | TSType::TSNumberKeyword(_)
+            | TSType::TSBooleanKeyword(_)
+            | TSType::TSBigIntKeyword(_)
+            | TSType::TSSymbolKeyword(_)
+            | TSType::TSNullKeyword(_)
+            | TSType::TSUndefinedKeyword(_)
+            | TSType::TSLiteralType(_)
+            | TSType::TSTemplateLiteralType(_) => true,
+            TSType::TSTypeOperatorType(t) => {
+                t.operator == TSTypeOperatorOperator::Unique && all(&t.type_annotation)
+            }
+            TSType::TSParenthesizedType(t) => all(&t.type_annotation),
+            TSType::TSUnionType(t) => t.types.iter().all(all),
+            _ => false,
+        }
+    }
+    annotation.is_some_and(|a| all(&a.type_annotation))
+}

@@ -425,7 +425,6 @@ impl<'a> Arg<'a> {
             Val::Num(n) => *n != 0.0 && !n.is_nan(),
             Val::Str(s) => !s.is_empty(),
             Val::Func(_) | Val::Class(_) => true,
-            Val::Object(Kind::Request(_)) => true,
             Val::Object(
                 Kind::Unknown | Kind::Builtin | Kind::Interface(..) | Kind::External(..),
             ) => return None,
@@ -489,6 +488,7 @@ impl<'a> Arg<'a> {
                     | Kind::External(..)
                     | Kind::Namespace(_)
                     | Kind::Request(_)
+                    | Kind::Settle(..)
                     | Kind::Either(_)
             )
         )
@@ -574,6 +574,25 @@ impl<'a> Arg<'a> {
             }
             _ => false,
         }
+    }
+    /// Joining the other value would add nothing.
+    pub fn covers(&self, other: &Self) -> bool {
+        let known = |all: &Choice<'a>, c: &Rc<Closure<'a>>| all.functions.iter().any(|f| f.same(c));
+        let same = match (&self.val, &other.val) {
+            (Val::Any(all), Val::Func(c)) => known(all, c),
+            (Val::Any(all), Val::Any(more)) => {
+                more.functions.iter().all(|c| known(all, c))
+                    && more.globals.iter().all(|name| all.globals.contains(name))
+                    && all.open >= more.open
+            }
+            (
+                Val::Object(Kind::Builtin),
+                Val::Object(Kind::Builtin) | Val::Bool(_) | Val::Num(_) | Val::Str(_),
+            ) => true,
+            (Val::Unknown, Val::Unknown | Val::Object(Kind::Builtin)) => self.home >= other.home,
+            _ => self.identical(other),
+        };
+        same && other.fresh.is_subset(&self.fresh)
     }
     /// Provably the same value.
     pub fn identical(&self, other: &Self) -> bool {

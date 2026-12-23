@@ -85,6 +85,21 @@ pub(crate) fn access(
                     node = parent;
                     continue;
                 }
+                // The value of these can be the object itself.
+                AstKind::LogicalExpression(_) | AstKind::AwaitExpression(_) if !deep => {
+                    node = parent;
+                    continue;
+                }
+                AstKind::ConditionalExpression(c) if !deep && !inside(c.test.span()) => {
+                    node = parent;
+                    continue;
+                }
+                AstKind::SequenceExpression(s)
+                    if !deep && s.expressions.last().is_some_and(|e| inside(e.span())) =>
+                {
+                    node = parent;
+                    continue;
+                }
                 AstKind::AssignmentExpression(a) if inside(a.left.span()) => {
                     if a.operator.is_assign() {
                         "write"
@@ -95,6 +110,10 @@ pub(crate) fn access(
                 AstKind::AssignmentExpression(_) if !deep => "alias",
                 AstKind::UpdateExpression(_) => "read_write",
                 AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Delete => "delete",
+                AstKind::AssignmentTargetWithDefault(a) if !deep && inside(a.init.span()) => {
+                    "alias"
+                }
+                AstKind::AssignmentPattern(_) if !deep => "alias",
                 AstKind::ArrayAssignmentTarget(_)
                 | AstKind::ObjectAssignmentTarget(_)
                 | AstKind::AssignmentTargetWithDefault(_)
@@ -117,16 +136,27 @@ pub(crate) fn access(
                 AstKind::NewExpression(c) if inside(c.callee.span()) => "call",
                 AstKind::CallExpression(c) if !deep => {
                     // Object.assign and its relatives write the first argument.
-                    let callee = unit.slice(c.callee.span());
                     let first = c.arguments.first().is_some_and(|a| inside(a.span()));
-                    if first && builtin::global(callee, 1) == Some("assign") {
-                        "mutate"
-                    } else {
-                        "argument"
+                    let writes = |path: String| {
+                        builtin::global(&path, 1) == Some("assign")
+                            || builtin::writes_argument(&path)
+                    };
+                    match platform(unit, &c.callee)
+                        .filter(|_| first)
+                        .is_some_and(writes)
+                    {
+                        true => "mutate",
+                        false => "argument",
                     }
                 }
                 AstKind::NewExpression(_) if !deep => "argument",
-                AstKind::ReturnStatement(_) if !deep => "returned",
+                AstKind::ReturnStatement(_)
+                | AstKind::ThrowStatement(_)
+                | AstKind::YieldExpression(_)
+                    if !deep =>
+                {
+                    "returned"
+                }
                 AstKind::ExpressionStatement(_)
                     if !deep
                         && matches!(
@@ -137,7 +167,7 @@ pub(crate) fn access(
                     "returned"
                 }
                 AstKind::VariableDeclarator(_) if !deep => "alias",
-                AstKind::ObjectProperty(_) if !deep => "property",
+                AstKind::ObjectProperty(_) | AstKind::PropertyDefinition(_) if !deep => "property",
                 AstKind::ArrayExpression(_) if !deep => "property",
                 AstKind::SpreadElement(_) => "read",
                 AstKind::JSXExpressionContainer(_) if !deep => "property",
@@ -154,6 +184,48 @@ pub(crate) fn access(
             whole,
         );
     }
+}
+
+/// Path of a function of the platform, if no other code has taken its name.
+fn platform(unit: &Unit, callee: &Expression) -> Option<String> {
+    let mut root = callee.get_inner_expression();
+    let mut path = vec![];
+    while let Some(m) = root.as_member_expression() {
+        path.push(m.static_property_name()?.to_owned());
+        root = m.object().get_inner_expression();
+    }
+    let Expression::Identifier(id) = root else {
+        return None;
+    };
+    let name = match unit.symbol(id) {
+        None => Some(id.name.to_string()),
+        Some(symbol) => {
+            let (node, kind) = unit.declaration(symbol);
+            let from = unit
+                .sem
+                .nodes()
+                .ancestor_kinds(node)
+                .find_map(|k| match k {
+                    AstKind::ImportDeclaration(d) => Some(d.source.value.as_str()),
+                    _ => None,
+                })?;
+            let crypto = from.strip_prefix("node:").unwrap_or(from) == "crypto";
+            match kind {
+                _ if !crypto => return None,
+                AstKind::ImportSpecifier(s) => Some(format!("crypto.{}", s.imported.name())),
+                AstKind::ImportDefaultSpecifier(_) | AstKind::ImportNamespaceSpecifier(_) => {
+                    Some("crypto".into())
+                }
+                _ => None,
+            }
+        }
+    }?;
+    path.push(name);
+    path.reverse();
+    if path.len() > 1 && ["globalThis", "window", "self", "global"].contains(&path[0].as_str()) {
+        path.remove(0);
+    }
+    Some(path.join("."))
 }
 
 impl<'a> Engine<'a, '_, '_> {
@@ -648,6 +720,8 @@ impl<'a> Engine<'a, '_, '_> {
     pub fn stability(&mut self, input: &Input<'a>) -> Result<Value> {
         // Another name of the same object exists.
         let mut borrowed = false;
+        // A plain value stays the same wherever it goes.
+        let mut plain = false;
         let (uses, declared, fixed) = match &input.source {
             Source::Environment => {
                 return Ok(json!({"stable":"no","reason":"environment"}));
@@ -657,10 +731,13 @@ impl<'a> Engine<'a, '_, '_> {
                 let span = unit.sem.scoping().symbol_span(*id);
                 let fixed = match unit.declaration(*id).1 {
                     AstKind::VariableDeclarator(v) => {
-                        borrowed = v.init.as_ref().is_some_and(|e| !own_object(e));
+                        let value = v.init.as_ref().map(Expression::get_inner_expression);
+                        plain = types::plain(v.id.type_annotation.as_deref())
+                            || value.is_some_and(|e| plain_value(unit, e));
+                        borrowed = !plain && value.is_some_and(|e| !own_object(unit, e));
                         v.kind.is_const()
                             && v.init.as_ref().is_some_and(|e| {
-                                let frozen = unit.slice(e.span()).starts_with("Object.freeze(");
+                                let frozen = freezes(unit, e);
                                 let closed = frozen || !borrowed && sealed(unit, *id);
                                 e.get_inner_expression().is_literal()
                                     || self
@@ -675,11 +752,17 @@ impl<'a> Engine<'a, '_, '_> {
             Source::Member(class, name, of_class) => {
                 let uses = self.member_uses(class, name, *of_class)?;
                 let (span, fixed) = match own_member(class, name, *of_class, false) {
-                    Some(Member::Property(_, p)) => (
-                        p.key.span(),
-                        p.readonly && p.value.as_ref().is_some_and(|v| v.is_literal()),
-                    ),
-                    Some(Member::Param(_, p)) => (p.span, false),
+                    Some(Member::Property(_, p)) => {
+                        plain = types::plain(p.type_annotation.as_deref());
+                        (
+                            p.key.span(),
+                            p.readonly && p.value.as_ref().is_some_and(|v| v.is_literal()),
+                        )
+                    }
+                    Some(Member::Param(_, p)) => {
+                        plain = types::plain(p.pattern.type_annotation.as_deref());
+                        (p.span, false)
+                    }
                     _ => (class.class.span, false),
                 };
                 (uses, (class.unit.clone(), span), fixed)
@@ -701,7 +784,8 @@ impl<'a> Engine<'a, '_, '_> {
             .iter()
             .chain(&uses.unresolved)
             .filter(|u| {
-                escapes(u.access) || uses.unresolved.iter().any(|x| x.at() == u.at()) && u.writes()
+                escapes(u.access) && !plain
+                    || uses.unresolved.iter().any(|x| x.at() == u.at()) && u.writes()
             })
             .collect();
         if !writers.is_empty() {
@@ -712,7 +796,7 @@ impl<'a> Engine<'a, '_, '_> {
             out["stable"] = json!("unknown");
             out["reason"] = json!(match uses.more {
                 true => "not every reference was checked",
-                false if borrowed => "the same object has another name",
+                false if borrowed => "other code may hold the same object",
                 false => "the object is handed to other code",
             });
             out["escapes"] = json!(leaks.iter().map(|w| w.json()).collect::<Vec<_>>());
@@ -723,21 +807,73 @@ impl<'a> Engine<'a, '_, '_> {
     }
 }
 
-/// The initializer makes a value of its own. A name or a property can lead to an
-/// object that other code holds as well.
-fn own_object(e: &Expression) -> bool {
+/// The initializer is no object.
+fn plain_value(unit: &Unit, e: &Expression) -> bool {
+    match e {
+        Expression::TemplateLiteral(_)
+        | Expression::BinaryExpression(_)
+        | Expression::UnaryExpression(_) => true,
+        Expression::CallExpression(c) => platform(unit, &c.callee).is_some_and(|path| {
+            matches!(
+                path.as_str(),
+                "Symbol" | "Symbol.for" | "String" | "Number" | "Boolean"
+            )
+        }),
+        _ => e.is_literal() && !matches!(e, Expression::RegExpLiteral(_)),
+    }
+}
+
+fn freezes(unit: &Unit, e: &Expression) -> bool {
+    matches!(e.get_inner_expression(), Expression::CallExpression(c)
+        if platform(unit, &c.callee).is_some_and(|path| path == "Object.freeze"))
+}
+
+/// The initializer makes a value of its own. A name, a property or a call can
+/// lead to an object that other code holds as well.
+fn own_object(unit: &Unit, e: &Expression) -> bool {
+    let own = |e: &Expression| own_object(unit, e);
     match e.get_inner_expression() {
         Expression::Identifier(id) => id.name == "undefined",
+        Expression::ConditionalExpression(c) => own(&c.consequent) && own(&c.alternate),
+        Expression::LogicalExpression(l) => own(&l.left) && own(&l.right),
+        Expression::SequenceExpression(s) => s.expressions.last().is_none_or(own),
+        // A proxy stands for its target.
+        Expression::NewExpression(n) => {
+            platform(unit, &n.callee).is_none_or(|path| path != "Proxy" && path != "Object")
+        }
+        Expression::CallExpression(c) => {
+            let Some(path) = platform(unit, &c.callee) else {
+                // `'a b'.split(' ')` makes a list. Another object can have its
+                // own method with that name.
+                let member = c.callee.get_inner_expression().as_member_expression();
+                return member.is_some_and(|m| {
+                    let known = matches!(
+                        m.object().get_inner_expression(),
+                        Expression::StringLiteral(_)
+                            | Expression::TemplateLiteral(_)
+                            | Expression::ArrayExpression(_)
+                    );
+                    let name = m.static_property_name().unwrap_or_default();
+                    known && builtin::result(name) == builtin::Shape::Array
+                });
+            };
+            let same = builtin::locks(&path) || builtin::global(&path, 1) == Some("assign");
+            match c.arguments.first().and_then(|a| a.as_expression()) {
+                // They return the object that they get.
+                Some(first) if same => own(first),
+                _ => builtin::global(&path, 1).is_some() && !builtin::hands_back(&path),
+            }
+        }
         Expression::StaticMemberExpression(_)
         | Expression::ComputedMemberExpression(_)
         | Expression::PrivateFieldExpression(_)
         | Expression::ChainExpression(_)
-        | Expression::AssignmentExpression(_) => false,
-        Expression::ConditionalExpression(c) => {
-            own_object(&c.consequent) && own_object(&c.alternate)
-        }
-        Expression::LogicalExpression(l) => own_object(&l.left) && own_object(&l.right),
-        Expression::SequenceExpression(s) => s.expressions.last().is_none_or(own_object),
+        | Expression::AssignmentExpression(_)
+        | Expression::AwaitExpression(_)
+        | Expression::YieldExpression(_)
+        | Expression::TaggedTemplateExpression(_)
+        | Expression::ImportExpression(_)
+        | Expression::ThisExpression(_) => false,
         _ => true,
     }
 }

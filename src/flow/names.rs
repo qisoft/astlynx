@@ -259,14 +259,6 @@ impl<'a> Engine<'a, '_, '_> {
         Ok(self.filled_up(value))
     }
 
-    /// A buffer depends on what a call has written into it.
-    fn filled_up(&self, mut value: Arg<'a>) -> Arg<'a> {
-        if let Some(sources) = self.poured.get(&value.id).filter(|_| !value.id.is_empty()) {
-            value.fresh.extend(sources.iter().cloned());
-        }
-        value
-    }
-
     pub(super) fn receiver_read(
         &mut self,
         f: &Rc<Frame<'a>>,
@@ -369,13 +361,13 @@ impl<'a> Engine<'a, '_, '_> {
         if self.absent(f, &object, m.span(), cx) {
             return Ok(Arg::unknown());
         }
-        if let Some(shape) = object.shared().filter(|shape| shape.is_locked()) {
-            let known = name.as_ref().filter(|_| object.exact);
-            if known.is_some_and(|name| shape.keeps(name)) {
+        match self.keeps(&object, name.as_deref()) {
+            Some(true) => {
                 self.refused(f, span, cx);
                 return Ok(Arg::new(Val::Bool(false)));
             }
-            self.risk();
+            Some(false) => {}
+            None => self.risk(),
         }
         let kind = "mutation.delete";
         self.mutation(f, cx, kind, span, m.span(), &object, name.clone());
@@ -601,17 +593,13 @@ impl<'a> Engine<'a, '_, '_> {
             })?;
             return Ok(());
         }
-        if let Some(shape) = object.shared().filter(|shape| shape.is_locked()) {
-            let refuses = match (&name, object.items()) {
-                (Some(name), None) => shape.refuses(name) == Some(true),
-                // An array has a length besides its items.
-                _ => shape.is_frozen() && shape.any_setter().is_empty(),
-            };
-            if object.exact && refuses {
+        match self.refuses(&object, name.as_deref()) {
+            Some(true) => {
                 self.refused(f, span, cx);
                 return Ok(());
             }
-            self.risk();
+            Some(false) => {}
+            None => self.risk(),
         }
         if let Some(name) = &name {
             let given = Some(value.clone());
@@ -636,11 +624,7 @@ impl<'a> Engine<'a, '_, '_> {
                 self.accessor(c, &object, &[value], link, cx)?;
                 return Ok(());
             }
-            if certain && name.as_ref().is_some_and(|n| shape.has_getter(n)) && setters.is_empty() {
-                self.refused(f, span, cx);
-                return Ok(());
-            }
-            if setters.is_empty() && name.as_ref().is_none_or(|n| shape.has_getter(n)) {
+            if setters.is_empty() && name.is_none() && !shape.any_getter().is_empty() {
                 // Modules are strict. There a write without a setter throws.
                 self.risk();
             }
@@ -669,10 +653,6 @@ impl<'a> Engine<'a, '_, '_> {
         }
         if let (Val::Class(class), Some(name)) = (&object.val, &name) {
             if let Some(Member::Method(def, kind)) = self.static_member(class, name, true) {
-                if self.blocks(&object, name, kind) {
-                    self.refused(f, span, cx);
-                    return Ok(());
-                }
                 if self.sets(&object, name, kind) {
                     self.property(f, &object, def, Some(value), span, cx)?;
                     return Ok(());
@@ -681,10 +661,6 @@ impl<'a> Engine<'a, '_, '_> {
         }
         if let (Val::Object(Kind::Instance(class, ..)), Some(name)) = (&object.val, &name) {
             if let Some(Member::Method(def, kind)) = self.class_member(class, name, true) {
-                if self.blocks(&object, name, kind) {
-                    self.refused(f, span, cx);
-                    return Ok(());
-                }
                 if self.sets(&object, name, kind) {
                     self.property(f, &object, def, Some(value), span, cx)?;
                     return Ok(());
@@ -695,6 +671,9 @@ impl<'a> Engine<'a, '_, '_> {
             self.replace_member(&object, name, &value);
         }
         self.write_field(&object, name.as_deref(), &value, cx);
+        if object.home == Home::Local {
+            self.pour(&object, value.sources());
+        }
         // A callback stored on a surviving object runs later.
         if object.home != Home::Local {
             self.release(&value, "stored_callback", cx, 0)?;
@@ -707,7 +686,7 @@ impl<'a> Engine<'a, '_, '_> {
     fn refused(&mut self, f: &Rc<Frame<'a>>, span: Span, cx: &Cx) {
         if f.unit.strict(span) {
             let link = self.link(&f.unit, span);
-            self.emit(cx, "error", "inferred", copies::FIXED, link);
+            self.emit(cx, "error", "inferred", locks::FIXED, link);
             self.path.leave(Exit::Throw);
         } else {
             self.risk();

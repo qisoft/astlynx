@@ -258,7 +258,10 @@ impl<'a> Engine<'a, '_, '_> {
                     if !init.exact || from.is_doubted(&name) {
                         own.doubt(&to);
                     }
-                    let value = value.unwrap_or_else(Arg::unknown);
+                    let mut value = value.unwrap_or_else(Arg::unknown);
+                    if !own.is_doubted(&to) {
+                        value = header_text(value);
+                    }
                     own.put(to.clone(), together(own.prop(&to), value));
                 }
                 own.mix(init.fresh.iter().cloned());
@@ -268,7 +271,7 @@ impl<'a> Engine<'a, '_, '_> {
                     match name {
                         Val::Str(name) => {
                             let to: Rc<str> = name.to_ascii_lowercase().into();
-                            own.put(to.clone(), together(own.prop(&to), value));
+                            own.put(to.clone(), together(own.prop(&to), header_text(value)));
                         }
                         _ => own.publish(),
                     }
@@ -312,7 +315,7 @@ impl<'a> Engine<'a, '_, '_> {
         }
         let certain = exact && self.certain(shape, cx);
         self.epoch += 1;
-        let mut value = call.arg(1).cloned().unwrap_or_else(Arg::unknown);
+        let mut value = header_text(call.arg(1).cloned().unwrap_or_else(Arg::unknown));
         value.fresh.extend(self.path.written());
         match (name, call.name.as_str()) {
             (None, _) => {
@@ -341,6 +344,21 @@ fn unique(headers: &Arg) -> bool {
     let mut seen = HashSet::new();
     let mut names = shape.names().into_iter();
     names.all(|name| seen.insert(name.to_ascii_lowercase()))
+}
+
+/// The text that a header gets for a value, without the space around it.
+fn header_text(mut value: Arg) -> Arg {
+    let space = |c| matches!(c, ' ' | '\t' | '\r' | '\n');
+    value.val = match value.val {
+        Val::Str(text) => Val::text(text.trim_matches(space)),
+        Val::Num(n) if n.fract() == 0.0 && n.abs() < 1e15 => Val::text(&(n as i64).to_string()),
+        Val::Bool(b) => Val::text(&b.to_string()),
+        Val::Null => Val::text("null"),
+        Val::Undefined => Val::text("undefined"),
+        Val::Num(_) => Val::Object(Kind::Builtin),
+        other => other,
+    };
+    value
 }
 
 /// The text of a header that has got two values. Both are sent.

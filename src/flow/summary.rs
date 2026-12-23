@@ -206,6 +206,11 @@ pub(super) fn overlap(a: &Step, b: &Step) -> Option<&'static str> {
         if *member == control::AHEAD && matches!(*other, control::LATE | control::UNSEEN) {
             continue;
         }
+        // The code that did not wait has an order of its own.
+        let own = |member| matches!(member, control::AHEAD | control::MEANWHILE);
+        if own(*member) && own(*other) {
+            continue;
+        }
         if member != other {
             return Some(TOGETHER);
         }

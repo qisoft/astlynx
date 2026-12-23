@@ -1,6 +1,6 @@
 //! What methods of lists do with their items and callbacks, and how the platform
 //! builds a list.
-use super::{builtin::Method, calls::Call, walk::Use, *};
+use super::{builtin::Method, calls::Call, locks::Failure, walk::Use, *};
 
 /// Objects in the result of one callback that are kept apart by round.
 const OBJECTS: usize = 256;
@@ -15,6 +15,7 @@ impl<'a> Engine<'a, '_, '_> {
     ) -> Result<Arg<'a>> {
         let recv = call.recv.clone().unwrap_or_else(Arg::unknown);
         let map = matches!(recv.val, Val::Object(Kind::Map(_)));
+        let set = matches!(recv.val, Val::Object(Kind::Set(_)));
         let (item, key) = match map {
             true => self.entry(&recv),
             false => (self.element(&recv, None), Arg::unknown()),
@@ -56,7 +57,6 @@ impl<'a> Engine<'a, '_, '_> {
             }
         }
         if let Some((at, required)) = callback {
-            let set = matches!(recv.val, Val::Object(Kind::Set(_)));
             let args = match call.name.as_str() {
                 _ if reduces => self.folded(call, &recv, &item, cx)?,
                 // It compares two of them.
@@ -71,6 +71,13 @@ impl<'a> Engine<'a, '_, '_> {
             if self.path.dead {
                 return Ok(Arg::unknown());
             }
+        }
+        let locked =
+            method == Method::Array && recv.items().is_some_and(|items| items.may_be(Lock::Fixed));
+        let fails = self.list_fails(call, &recv).filter(|_| locked);
+        if fails == Some(Failure::AtOnce) {
+            self.unchangeable(call, cx);
+            return Ok(Arg::unknown());
         }
         if matches!(method, Method::Array | Method::Collection) {
             let link = call.link.clone();
@@ -110,23 +117,17 @@ impl<'a> Engine<'a, '_, '_> {
             let rest = call.args.iter().any(|a| matches!(a.val, Val::Rest));
             if let Some(shape) = shape {
                 self.epoch += 1;
-                // Only arrays and plain objects keep their items in properties.
-                if shape.is_locked()
-                    && !matches!(recv.val, Val::Object(Kind::Map(_) | Kind::Set(_)))
-                {
-                    if recv.exact && builtin::resizes(&call.name, call.args.len(), shape) {
-                        let link = call.link.clone();
-                        let reason = "changes a list that cannot change";
-                        self.emit(cx, "error", "inferred", reason, link);
-                        self.path.leave(Exit::Throw);
-                        return Ok(Arg::unknown());
-                    }
-                    self.risk();
-                }
                 // Every way to the code that follows has added the same items.
                 if !(pushes && !rest && self.certain(shape, cx)) {
                     shape.publish();
                 }
+            }
+            if fails.is_some() {
+                self.unchangeable(call, cx);
+                return Ok(Arg::unknown());
+            }
+            if locked {
+                self.risk();
             }
             let keeps = matches!(
                 call.name.as_str(),
@@ -152,6 +153,20 @@ impl<'a> Engine<'a, '_, '_> {
         let mut fresh = call.fresh();
         if let Some(value) = &returned {
             fresh.extend(value.fresh.iter().cloned());
+        }
+        if matches!(recv.val, Val::Object(Kind::Builtin)) {
+            let writes = method != Method::Read || call.name.starts_with("set");
+            if writes || call.name == "subarray" {
+                let given = call.args.iter().flat_map(Arg::sources).collect();
+                self.pour(&recv, given);
+            }
+            if call.name == "subarray" {
+                // It shows the numbers of the same memory.
+                return Ok(self.filled_up(Arg {
+                    val: recv.val.clone(),
+                    ..recv.part(".subarray()")
+                }));
+            }
         }
         let mut out = match builtin::result(&call.name) {
             // There may be no such item.
@@ -181,39 +196,33 @@ impl<'a> Engine<'a, '_, '_> {
                         items.publish();
                         self.hold(&items, &Arg::unknown());
                     }
-                    (_, "split" | "matchAll" | "keys") => {}
-                    // The array has them under their positions.
-                    (_, "entries") if !map => match self.every_item(&recv) {
+                    (_, "split" | "matchAll") => {}
+                    (_, part @ ("keys" | "entries" | "values")) => match self.every_item(&recv) {
                         Some(all) => {
-                            for (i, item) in all.into_iter().enumerate() {
-                                let at = Arg::new(Val::Num(i as f64));
-                                let entry = self.pair(at, item);
-                                self.hold(&items, &entry);
+                            for (i, held) in all.into_iter().enumerate() {
+                                let (key, value) = self.keyed(&recv, i, held);
+                                let out = match part {
+                                    "keys" => key,
+                                    "values" => value,
+                                    _ => self.pair(key, value),
+                                };
+                                self.hold(&items, &out);
                             }
                         }
                         None => {
                             items.publish();
-                            let entry = self.pair(Arg::unknown(), item.clone());
-                            self.hold(&items, &entry);
+                            let held = self.element(&recv, None);
+                            let (_, value) = self.keyed(&recv, 0, held);
+                            let out = match part {
+                                "keys" if set => value,
+                                "keys" => Arg::unknown(),
+                                "values" => value,
+                                _ if set => self.pair(value.clone(), value),
+                                _ => self.pair(Arg::unknown(), value),
+                            };
+                            self.hold(&items, &out);
                         }
                     },
-                    (_, "values") if map => {
-                        match self.every_item(&recv) {
-                            Some(all) => {
-                                for entry in all {
-                                    let value = match entry.items() {
-                                        Some(_) => self.element_at(&entry, 1),
-                                        None => Arg::unknown(),
-                                    };
-                                    self.hold(&items, &value);
-                                }
-                            }
-                            None => {
-                                items.publish();
-                                self.hold(&items, &item);
-                            }
-                        };
-                    }
                     _ => {
                         self.hold_items(&items, &recv);
                         // Arguments in front of the values that it adds.
@@ -260,6 +269,26 @@ impl<'a> Engine<'a, '_, '_> {
         Ok(out)
     }
 
+    /// Key and value of one of the things that a container holds. A set has its
+    /// values as keys, and an array has them under their positions.
+    fn keyed(&self, recv: &Arg<'a>, at: usize, held: Arg<'a>) -> (Arg<'a>, Arg<'a>) {
+        match &recv.val {
+            Val::Object(Kind::Map(_)) if held.items().is_some() => {
+                (self.element_at(&held, 0), self.element_at(&held, 1))
+            }
+            Val::Object(Kind::Map(_)) => (Arg::unknown(), Arg::unknown()),
+            Val::Object(Kind::Set(_)) => (held.clone(), held),
+            _ => (Arg::new(Val::Num(at as f64)), held),
+        }
+    }
+
+    /// A method fails because its list is locked.
+    fn unchangeable(&mut self, call: &Call<'a>, cx: &Cx) {
+        let reason = "changes a list that cannot change";
+        self.emit(cx, "error", "inferred", reason, call.link.clone());
+        self.path.leave(Exit::Throw);
+    }
+
     /// The accumulator and the item that a round of `reduce` gets. The first
     /// round starts with the given value, the next ones with a result.
     fn folded(
@@ -271,52 +300,64 @@ impl<'a> Engine<'a, '_, '_> {
     ) -> Result<Vec<Arg<'a>>> {
         /// Results that are followed one by one.
         const ROUNDS: usize = 3;
-        let mut all = self.every_item(list);
+        let mut all = self.present_items(list);
         if call.name == "reduceRight" {
             all.iter_mut().for_each(|all| all.reverse());
         }
         let (start, item) = match (call.arg(1), &mut all) {
             (Some(start), _) => (start.clone(), item.clone()),
             (None, Some(all)) if !all.is_empty() => {
-                let first = all.remove(0);
-                let rest = all.iter().cloned().reduce(Arg::join);
+                let (_, first) = all.remove(0);
+                let rest = all.iter().map(|(_, item)| item.clone()).reduce(Arg::join);
                 (first, rest.unwrap_or_else(|| item.clone()))
             }
             _ => (item.clone(), item.clone()),
         };
-        let rounds = all.map(|all| all.len());
-        // Without a start value the first item has no round of its own.
-        let skipped = usize::from(call.arg(1).is_none());
-        let index = |round: usize| match (rounds, call.name.as_str()) {
-            (Some(count), "reduceRight") => Arg::new(Val::Num((count - round) as f64)),
-            (None, "reduceRight") => Arg::unknown(),
-            _ => Arg::new(Val::Num((round - 1 + skipped) as f64)),
-        };
-        let only = match rounds {
-            Some(1) => index(1),
+        let at = |at: usize| Arg::new(Val::Num(at as f64));
+        let only = match all.as_deref() {
+            Some([(position, _)]) => at(*position),
             _ => Arg::unknown(),
         };
         let Some(Val::Func(c)) = call.arg(0).map(|a| &a.val) else {
             return Ok(vec![start, item, only, list.clone()]);
         };
         let cx = cx.repeated(false);
-        let (mut given, mut last) = (start.clone(), start);
-        for round in 1..rounds.unwrap_or(usize::MAX) {
-            if round > ROUNDS || self.silent > 1 {
-                given = given.join(Arg::unknown());
-                break;
+        let run = |e: &mut Self, last: &Arg<'a>, item: &Arg<'a>, at: Arg<'a>| {
+            let args = [last.clone(), item.clone(), at, list.clone()];
+            e.quietly(|e| {
+                e.again(|e| e.callback_on(call, c, c.receiver(None), &args, &cx, Use::Value))
+            })
+        };
+        let mut given = start;
+        if self.silent > 1 {
+            // Lists in lists of lists take too long.
+            given = given.join(Arg::unknown());
+            return Ok(vec![given, item, only, list.clone()]);
+        }
+        match all.filter(|all| all.len() <= ROUNDS + 1) {
+            Some(all) => {
+                let mut last = given.clone();
+                let before = all.len().saturating_sub(1);
+                for (position, item) in &all[..before] {
+                    last = run(self, &last, item, at(*position))?;
+                    given = given.join(last.clone());
+                }
             }
-            let args = [last.clone(), item.clone(), index(round), list.clone()];
-            let run = |e: &mut Self| {
-                let this = c.receiver(None);
-                e.again(|e| e.callback_on(call, c, this, &args, &cx, Use::Value))
-            };
-            let next = self.quietly(run)?;
-            if next.identical(&last) {
-                break;
+            None => {
+                // One round stands for all until it adds nothing new.
+                let mut settled = false;
+                for _ in 0..ROUNDS {
+                    let next = run(self, &given, &item, Arg::unknown())?;
+                    settled = given.covers(&next);
+                    if settled {
+                        break;
+                    }
+                    given = given.join(next);
+                }
+                if !settled {
+                    given = given.join(Arg::unknown());
+                }
             }
-            given = given.join(next.clone());
-            last = next;
         }
         Ok(vec![given, item, only, list.clone()])
     }
@@ -422,14 +463,15 @@ impl<'a> Engine<'a, '_, '_> {
         Ok(returned)
     }
 
-    /// The items of an object with a length, as `Array.from` reads them.
+    /// The items of an object with a length, as `Array.from` reads them. Its
+    /// function runs between two getters. The flag tells that it did.
     pub(super) fn array_like(
         &mut self,
         call: &Call<'a>,
         object: &Arg<'a>,
         shape: &Rc<Shape<'a>>,
         cx: &Cx,
-    ) -> Result<Arg<'a>> {
+    ) -> Result<(Arg<'a>, bool)> {
         /// Longer lists only keep the items that they name.
         const MOST: f64 = 32.0;
         let items = self.shape();
@@ -444,6 +486,7 @@ impl<'a> Engine<'a, '_, '_> {
             _ => None,
         };
         let known = object.exact && !shape.is_open();
+        let mut mapped = call.arg(1).is_some_and(Arg::callable) && !shape.any_getter().is_empty();
         match length.filter(|n| known && *n <= MOST) {
             Some(length) => {
                 for i in 0..length as usize {
@@ -456,10 +499,20 @@ impl<'a> Engine<'a, '_, '_> {
                         true => item,
                         false => item.join(Arg::unknown()),
                     };
+                    let item = match mapped && !self.path.dead {
+                        true => {
+                            let args = [item, Arg::new(Val::Num(i as f64))];
+                            let each = (call.arg(1), call.arg(2));
+                            let value = self.each_item(call, each, &args, false, true, cx)?;
+                            value.unwrap_or_else(Arg::unknown)
+                        }
+                        false => item,
+                    };
                     self.hold(&items, &item);
                 }
             }
             None => {
+                mapped = false;
                 items.publish();
                 let numbered = |name: &str| name.parse::<u32>().is_ok();
                 let inner = cx.guarded("the list reaches this item");
@@ -473,10 +526,11 @@ impl<'a> Engine<'a, '_, '_> {
             }
         }
         let out = Arg::object(Kind::Array(items), String::new(), Home::Local);
-        Ok(Arg {
+        let out = Arg {
             fresh: object.sources(),
             ..out
-        })
+        };
+        Ok((out, mapped))
     }
 
     /// The results of `Array.from` with a function for every item.

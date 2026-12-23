@@ -13,6 +13,8 @@ const DEPTH: &str = "depth";
 /// Steps before it settled for sure, and whether anything could throw before.
 const SETTLED: &str = "settled";
 const DOUBTED: &str = "doubted";
+/// It did not have to wait for another promise.
+const EARLY: &str = "early";
 /// Risks known before the executor starts.
 const MARK: &str = "mark";
 
@@ -26,8 +28,10 @@ impl<'a> Engine<'a, '_, '_> {
         let id = recv.id.clone();
         let awaited = matches!(call.usage, Use::Awaited | Use::Joined);
         if awaited {
-            // The callbacks run after everything that settles it.
+            // The callbacks run after everything that settles it. Other code
+            // goes on before that.
             self.waited(&id);
+            self.give_way(self.steps.len());
         }
         // Several calls of a chain begin at the same place.
         let own = format!("{}#{}", call.promise(), self.activation());
@@ -256,8 +260,11 @@ impl<'a> Engine<'a, '_, '_> {
     /// platform calls that method once the code around has given way.
     pub(super) fn adopted(&mut self, call: &Call<'a>, value: Arg<'a>, cx: &Cx) -> Result<Arg<'a>> {
         let first = self.steps.len();
-        let out = self.adopted_now(call, value, cx)?;
         let waits = matches!(call.usage, Use::Awaited | Use::Joined | Use::Returned);
+        if waits && call.usage != Use::Returned && value.state().is_some() {
+            self.give_way(first);
+        }
+        let out = self.adopted_now(call, value, cx)?;
         if !waits && self.steps.len() > first {
             let group = self.activation();
             for step in &mut self.steps[first..] {
@@ -286,7 +293,12 @@ impl<'a> Engine<'a, '_, '_> {
         let then = self.member(&value, "then");
         let this = Some(value.clone());
         match &then.val {
-            Val::Func(c) if value.exact && then.exact => self.settled_by(call, c, this, cx),
+            Val::Func(c) if value.exact && then.exact => {
+                let out = self.settled_by(call, c, this, cx)?;
+                // The method has not run yet.
+                self.settled.remove(&out.id);
+                Ok(out)
+            }
             Val::Func(c) => {
                 let inner = cx.guarded("the object has this then method");
                 let run = |e: &mut Self| e.settled_by(call, c, this, &inner);
@@ -366,7 +378,8 @@ impl<'a> Engine<'a, '_, '_> {
         state.put(DEPTH.into(), Arg::new(Val::Num(depth)));
         let settle = |rejects| {
             let kind = Kind::Settle(state.clone(), rejects);
-            Arg::object(kind, "resolve".into(), Home::Local)
+            let name = if rejects { "reject" } else { "resolve" };
+            Arg::object(kind, format!("{name} of {id}"), Home::Local)
         };
         let before = self.path.clone();
         let args = [settle(false), settle(true)];
@@ -424,6 +437,11 @@ impl<'a> Engine<'a, '_, '_> {
             None if safe && !c.def.takes_arguments() => Fate::Never,
             _ => Fate::Open,
         };
+        let throws = failed && state.prop(FATE).is_none();
+        let early = throws || state.prop(EARLY).is_some_and(|e| e.truth() == Some(true));
+        if early && !c.def.call.is_async() {
+            self.settled.insert(id.clone());
+        }
         let value = match fate {
             Fate::Fulfills | Fate::Rejects => state.prop(VALUE),
             _ => None,
@@ -466,6 +484,7 @@ impl<'a> Engine<'a, '_, '_> {
         }
         // It takes over the state of a promise.
         let taken = given.fate();
+        let waits = !rejects && matches!(given.val, Val::Object(Kind::Promise(..)));
         // A throw before this call rejects the promise instead.
         let doubted = !matches!(state.prop(MARK), Some(m) if matches!(m.val, Val::Num(m) if self.risks.len() as f64 <= m));
         let fate = match taken {
@@ -502,6 +521,7 @@ impl<'a> Engine<'a, '_, '_> {
             let at = self.steps.len() as f64;
             state.put(SETTLED.into(), Arg::new(Val::Num(at)));
             state.put(DOUBTED.into(), Arg::new(Val::Bool(doubted)));
+            state.put(EARLY.into(), Arg::new(Val::Bool(!waits)));
         }
         Ok(())
     }
@@ -572,8 +592,10 @@ impl<'a> Engine<'a, '_, '_> {
         let any = |fate| items.iter().any(|item| item.fate() == fate);
         // The first one that has settled already wins a race.
         let instant = |item: &Arg| match &item.val {
-            Val::Object(Kind::Promise(_, Fate::Fulfills)) => item.id.is_empty(),
-            Val::Object(Kind::Promise(_, Fate::Rejects)) => self.rejected.contains(&item.id),
+            Val::Object(Kind::Promise(_, Fate::Fulfills)) if item.id.is_empty() => true,
+            Val::Object(Kind::Promise(_, Fate::Fulfills | Fate::Rejects)) => {
+                self.settled.contains(&item.id)
+            }
             _ => item.constant(),
         };
         let wins = match path {
@@ -599,7 +621,7 @@ impl<'a> Engine<'a, '_, '_> {
                 step.caught = false;
                 step.promises.insert(id.to_owned(), Carry::Open);
             }
-            self.rejected.insert(id.to_owned());
+            self.settled.insert(id.to_owned());
         }
         let all = |known: &[Fate]| items.iter().all(|item| known.contains(&item.fate()));
         use Fate::{Fulfills, Never, Open, Rejects};

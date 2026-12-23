@@ -14,6 +14,7 @@ use std::{
     rc::Rc,
 };
 
+mod assigns;
 mod builtin;
 mod calls;
 mod candidates;
@@ -27,8 +28,10 @@ mod expr;
 mod items;
 mod library;
 mod lists;
+mod locks;
 mod loops;
 mod members;
+mod memory;
 mod names;
 mod promise;
 mod request;
@@ -465,10 +468,12 @@ pub(crate) struct Engine<'a, 'g, 'db> {
     risks: Vec<usize>,
     pending: Vec<Pending>,
     touches: Vec<(usize, carry::Touch)>,
-    /// Promises that had already rejected when the walk got them.
-    rejected: HashSet<String>,
+    /// Promises that had already settled when the walk got them.
+    settled: HashSet<String>,
     /// What went into a storage without a shape of its own, by its identity.
     poured: HashMap<String, BTreeSet<String>>,
+    /// Arrays of numbers that may show the memory of another one.
+    views: HashMap<String, String>,
     /// Functions that replace members of an object, by its identity.
     replaced: HashMap<(String, String), Arg<'a>>,
     /// Literals of the walk. They can refer to each other.
@@ -544,8 +549,9 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
             risks: vec![],
             pending: vec![],
             touches: vec![],
-            rejected: HashSet::new(),
+            settled: HashSet::new(),
             poured: HashMap::new(),
+            views: HashMap::new(),
             replaced: HashMap::new(),
             shapes: vec![],
             descendants: HashMap::new(),
@@ -869,6 +875,7 @@ pub(crate) fn unwrap_parent<'a>(unit: &Unit<'a>, mut node: NodeId) -> (NodeId, A
         if !matches!(
             kind,
             AstKind::ParenthesizedExpression(_)
+                | AstKind::Argument(_)
                 | AstKind::TSAsExpression(_)
                 | AstKind::TSNonNullExpression(_)
                 | AstKind::TSSatisfiesExpression(_)

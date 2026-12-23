@@ -154,8 +154,7 @@ impl<'a> Engine<'a, '_, '_> {
             "" => {
                 let mut out = call.plain();
                 if builtin::buffer(path) {
-                    // Later calls can fill it.
-                    out.id = format!("{}:{}::buffer", call.link.at(), call.link.column);
+                    out = self.memory_of(call, path, out);
                 }
                 let first = self.steps.len();
                 match (path, call.arg(0)) {
@@ -172,11 +171,11 @@ impl<'a> Engine<'a, '_, '_> {
                 }
                 if let Some(object) = call.arg(0).filter(|a| !a.constant()) {
                     if builtin::writes_argument(path) {
-                        let numbers = path.starts_with("Atomics.").then(|| {
-                            let given = call.args.iter().skip(1);
-                            given.flat_map(Arg::sources).collect()
-                        });
-                        self.writes_argument(call, object, numbers.as_ref(), cx);
+                        let given = call.args.iter().skip(1);
+                        let numbers = given.flat_map(Arg::sources).collect();
+                        self.writes_argument(call, object, Some(&numbers), cx);
+                    } else if builtin::locks(path) {
+                        self.writes_argument(call, object, None, cx);
                     }
                 }
                 if throwing(path, &call.args) {
@@ -196,16 +195,16 @@ impl<'a> Engine<'a, '_, '_> {
                                 call.args.iter().for_each(|a| self.hold(&items, a));
                             }
                             ("Array.from", _) => {
-                                let from = match &first.val {
+                                let (from, mapped) = match &first.val {
                                     Val::Object(Kind::Literal(shape)) => {
                                         self.array_like(call, &first, shape, cx)?
                                     }
-                                    _ => first.clone(),
+                                    _ => (first.clone(), false),
                                 };
                                 if self.path.dead {
                                     return Ok(Some(Arg::unknown()));
                                 }
-                                match call.arg(1).is_some_and(Arg::callable) {
+                                match !mapped && call.arg(1).is_some_and(Arg::callable) {
                                     true => self.mapped(call, &from, &items, cx)?,
                                     false => self.hold_items(&items, &from),
                                 }
@@ -235,7 +234,13 @@ impl<'a> Engine<'a, '_, '_> {
                                 }
                             }
                             ("Object.keys" | "Object.entries", _) => items.publish(),
-                            _ => self.hold_items(&items, &first),
+                            _ => {
+                                if first.items().is_some_and(|items| items.has_holes()) {
+                                    // It leaves out the missing ones.
+                                    items.publish();
+                                }
+                                self.hold_items(&items, &first);
+                            }
                         }
                         out = Arg {
                             fresh: out.fresh,
@@ -250,24 +255,24 @@ impl<'a> Engine<'a, '_, '_> {
                             self.each_item(call, (call.arg(1), None), &args, false, false, cx)?;
                         // It runs in turn with the getters.
                         self.grouped(first, control::ROUND);
-                        out.fresh.extend(value.into_iter().flat_map(|v| v.fresh));
+                        if let Some(value) = &value {
+                            if !parses {
+                                // The text gets this in place of the original.
+                                self.replaced_by(call, value, cx)?;
+                                self.grouped(first, control::ROUND);
+                            }
+                            out.fresh.extend(value.sources());
+                        }
                         if parses {
                             out.val = Val::Unknown;
                         }
                     }
-                    "Object.freeze" | "Object.seal" | "Object.preventExtensions" => {
+                    _ if builtin::locks(path) => {
                         if let Some(a) = call.arg(0) {
-                            if let Some(shape) = a.shared() {
-                                let lock = match path {
-                                    _ if !(a.exact && self.certain(shape, cx)) => Lock::Maybe,
-                                    // Its properties can still be deleted.
-                                    "Object.preventExtensions" => Lock::Maybe,
-                                    "Object.seal" => Lock::Sealed,
-                                    _ => Lock::Frozen,
-                                };
-                                shape.lock(lock);
+                            self.locks(path, a, cx);
+                            if path.starts_with("Object.") {
+                                out = a.clone();
                             }
-                            out = a.clone();
                         }
                     }
                     // With new they are objects.
@@ -315,7 +320,7 @@ impl<'a> Engine<'a, '_, '_> {
                         if let (false, Some(step)) = (awaited, self.steps[first..].last_mut()) {
                             out.id = call.promise();
                             step.promises.insert(out.id.clone(), Carry::Open);
-                            self.rejected.insert(out.id.clone());
+                            self.settled.insert(out.id.clone());
                         }
                     }
                     "Promise.try" => out = self.attempted(call, cx)?,
@@ -361,55 +366,7 @@ impl<'a> Engine<'a, '_, '_> {
                 }
                 Ok(Some(out))
             }
-            "assign" => {
-                let none = || Arg::new(Val::Undefined);
-                let target = call.arg(0).cloned().unwrap_or_else(none);
-                if target.nullish() == Some(true) {
-                    // It fails before it reads any source.
-                    let link = call.link.clone();
-                    let reason = "writes to an absent value";
-                    self.emit(cx, "error", "inferred", reason, link);
-                    self.path.leave(Exit::Throw);
-                    return Ok(Some(Arg::unknown()));
-                }
-                if target.doubtful() {
-                    self.risk();
-                }
-                if path == "Object.assign" {
-                    for source in call.args.iter().skip(1) {
-                        self.copy(call, &target, source, cx)?;
-                    }
-                    if self.path.dead {
-                        return Ok(Some(target));
-                    }
-                } else {
-                    if let Some(shape) = target.state() {
-                        self.epoch += 1;
-                        shape.blur();
-                        let sources = call.args.iter().skip(1).flat_map(Arg::sources);
-                        shape.mix(sources.collect::<Vec<_>>());
-                    }
-                    // A new accessor runs with any later use of the object.
-                    for a in call.args.iter().skip(1) {
-                        self.release(a, "callback", cx, 0)?;
-                    }
-                }
-                let link = call.link.clone();
-                if let Some(step) = self.emit(
-                    cx,
-                    "mutation.assign",
-                    "proven",
-                    "writes its first argument",
-                    link,
-                ) {
-                    step.scope = Some(target.home);
-                    step.data.insert("target".into(), json!(target.id));
-                    if !target.id.is_empty() {
-                        step.data.insert("resource".into(), json!(target.id));
-                    }
-                }
-                Ok(Some(target))
-            }
+            "assign" => self.assigns(call, path, cx).map(Some),
             "network" => {
                 // Whatever name the call uses, the platform reads its options.
                 let call = &match path {

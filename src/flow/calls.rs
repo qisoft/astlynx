@@ -661,6 +661,9 @@ impl<'a> Engine<'a, '_, '_> {
         for part in value.either().iter().flat_map(|all| all.iter()) {
             self.expose(part);
         }
+        if matches!(value.val, Val::Object(Kind::Builtin)) && value.home == Home::Local {
+            self.pour(value, BTreeSet::from([format!("{MAYBE}{}", value.id)]));
+        }
         let mut next: Vec<_> = value.shared().cloned().into_iter().collect();
         if let Val::Object(Kind::Request(request)) = &value.val {
             // Only its headers can change.
@@ -756,40 +759,6 @@ impl<'a> Engine<'a, '_, '_> {
             out.val = Val::Object(Kind::Builtin);
         }
         Ok(out)
-    }
-
-    /// A built-in changes an object that it was given. The sources belong to
-    /// numbers that go into its memory.
-    pub(super) fn writes_argument(
-        &mut self,
-        call: &Call<'a>,
-        object: &Arg<'a>,
-        sources: Option<&BTreeSet<String>>,
-        cx: &Cx,
-    ) {
-        let link = call.link.clone();
-        let reason = "built-in writes its argument";
-        let kind = match sources {
-            Some(_) => "mutation.array",
-            None => "mutation.assign",
-        };
-        if let Some(step) = self.emit(cx, kind, "proven", reason, link) {
-            step.scope = Some(object.home);
-            step.data.insert("target".into(), json!(object.id));
-            if !object.id.is_empty() {
-                step.data.insert("resource".into(), json!(object.id));
-            }
-        }
-        self.epoch += 1;
-        let Some(sources) = sources else { return };
-        if let Some(shape) = object.shared() {
-            shape.blur();
-            shape.mix(sources.iter().cloned().collect::<Vec<_>>());
-        }
-        if !object.id.is_empty() {
-            let known = self.poured.entry(object.id.clone()).or_default();
-            known.extend(sources.iter().cloned());
-        }
     }
 
     /// Run a callback of a known function in place. Some built-ins pass a

@@ -150,6 +150,10 @@ fn name(part: &Arg, at: usize) -> String {
         Val::Object(Kind::Instance(class, ..)) if !class.name.is_empty() => class.name.clone(),
         Val::Object(Kind::External(module, _)) => module.clone(),
         Val::Object(Kind::Interface(_, name)) => name.clone(),
+        Val::Object(Kind::Settle(_, rejects)) => match rejects {
+            true => format!("reject function {}", at + 1),
+            false => format!("resolve function {}", at + 1),
+        },
         _ if !part.id.is_empty() => label(&part.id, ""),
         _ => format!("object {}", at + 1),
     }
