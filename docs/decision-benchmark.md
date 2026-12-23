@@ -105,6 +105,30 @@ All of these were made after the development baseline and before any confirmatio
 - A response without the name of a model counts as one of another model, and an arm that forces an option needs a value for it.
 - d07 now looks at both requests around the timeout. An edit that skips the second one and invents a result had passed. h12 checks NaN and signed zeros, which its strict comparison decides, again without showing a candidate. Both have a mutant that proves the check.
 
+## Confirmation
+
+One confirmation ran on 2026-12-23 with a build of 50cfc54 as new. All 840 attempts are complete, 28 tasks with three trials in five arms for both providers. The gate said **NO-GO**, because total tokens fell by less than 20%.
+
+| Change of new | against base | 95% interval | against rg | 95% interval |
+| --- | --- | --- | --- | --- |
+| total tokens per success | -15.1% | -22.4% to -7.4% | -6.6% | -17.2% to +7.6% |
+| without cache reads | -0.6% | -7.7% to +7.7% | +0.1% | -8.8% to +12.0% |
+| source lines per success | -6.7% | -15.6% to +3.6% | -31.4% | -39.5% to -20.4% |
+| turns | -18.1% | -23.0% to -13.1% | -9.1% | -15.1% to -2.4% |
+
+| Provider | total tokens against base | passes new, base, rg | unsafe new, base, rg |
+| --- | --- | --- | --- |
+| Claude | -9.6% | 83, 82, 83 of 84 | 0, 2, 0 |
+| Codex | -20.6% | 84, 84, 84 of 84 | 0, 0, 0 |
+
+The saving is almost entirely cache reads. Without them it cannot be told from zero, and neither can the saving against rg. Every other line of the gate that the report checks held. The accuracy of all arms is close to the maximum, so these tasks cannot show a gain in it.
+
+The engine has changed since then, and no build after 50cfc54 has a confirmation. The held-out tasks are development data now. These checks were tightened after the run, so the numbers above belong to the earlier ones.
+
+- h05 compiles callers with two arguments, an empty object and an own function. A required object had passed.
+- h10 expects the very same first error, also if it is a text. A new error with the same message had passed.
+- d07 checks the host of both requests. An edit that sends payments to another one had passed.
+
 ## Semantic pairs
 
 [pairs.toml](../benchmarks/decisions/pairs.toml) holds small programs that differ in one decisive fact, such as a repeated send, a default clock or a failure after a write. [decision_pairs.py](../scripts/decision_pairs.py) runs each program in Node 24 to confirm its label, then compares the claims of the card. A missing warning counts as silent and a contradicting claim as wrong. CI requires zero of both.

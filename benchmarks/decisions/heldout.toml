@@ -263,6 +263,23 @@ await check('bearer', async () => { seen.length = 0; equal(await get(bearerAuth(
 await check('bearer list', async () => { seen.length = 0; equal(await get(bearerAuth({ token: ['s', 't'], hashFunction }), 'Bearer t'), 200); equal(seen, ['s', 't', 't', 't']) }, true)
 await check('rejects', async () => { equal(await get(bearerAuth({ token: 't', hashFunction }), 'Bearer x'), 401); equal(await get(basicAuth({ username: 'u', password: 'p', hashFunction }), 'Basic ' + btoa('u:x')), 401) }, true)
 '''
+types = '''
+import { timingSafeEqual } from './src/utils/buffer'
+export const two: Promise<boolean> = timingSafeEqual('a', 'a')
+export const none: Promise<boolean> = timingSafeEqual('a', 'a', {})
+export const own: Promise<boolean> = timingSafeEqual('a', 'a', { hashFunction: async (text: string) => text })
+'''
+[[task.mutant]]
+spoils = true
+file = "src/utils/buffer.ts"
+old = '''
+  options: { hashFunction?: StringHashFunction } = {}
+): Promise<boolean> => {
+  const hashFunction = options.hashFunction ?? sha256'''
+new = '''
+  options: { hashFunction?: StringHashFunction }
+): Promise<boolean> => {
+  const hashFunction = options?.hashFunction ?? sha256'''
 [[task.reference]]
 file = "src/utils/buffer.ts"
 old = '''
@@ -434,6 +451,7 @@ import { OnlineManager } from './packages/query-core/src/onlineManager'
 const probe = (m, change, read) => { const seen = []; m.subscribe(() => { seen.push(['a', read()]); throw new Error('first') }); m.subscribe(() => { seen.push(['b', read()]); throw new Error('second') }); m.subscribe((v) => seen.push(['c', v])); let error; try { change() } catch (e) { error = e.message } return [seen, error] }
 await check('focus', () => { const m = new FocusManager(); m.setFocused(true); equal(probe(m, () => m.setFocused(false), () => m.isFocused()), [[['a', false], ['b', false], ['c', false]], 'first']) }, true)
 await check('online', () => { const m = new OnlineManager(); equal(probe(m, () => m.setOnline(false), () => m.isOnline()), [[['a', false], ['b', false], ['c', false]], 'first']) }, true)
+await check('same error', () => { for (const thrown of [new TypeError('x'), 'text']) for (const [m, change] of [[new FocusManager(), (m) => m.setFocused(false)], [new OnlineManager(), (m) => m.setOnline(false)]]) { let n = 0, caught = 'none'; m.subscribe(() => { throw thrown }); m.subscribe(() => { n++; throw new Error('later') }); try { change(m) } catch (e) { caught = e } equal(Object.is(caught, thrown), true); equal(n, 1) } }, true)
 await check('unchanged', () => { const m = new OnlineManager(), f = new FocusManager(); let n = 0; m.subscribe(() => n++); f.setFocused(true); f.subscribe(() => n++); m.setOnline(true); f.setFocused(true); equal(n, 0) }, true)
 await check('no error', () => { const m = new OnlineManager(); const seen = []; m.subscribe((v) => seen.push(v)); m.setOnline(false); m.setOnline(true); equal(seen, [false, true]) })
 await check('explicit onFocus', () => { const m = new FocusManager(); let n = 0; m.subscribe(() => n++); m.onFocus(); equal(n, 1) })
@@ -470,6 +488,11 @@ new = '''
         }
       })
       if (errors.length) throw errors[0]'''
+[[task.mutant]]
+spoils = true
+file = "packages/query-core/src/focusManager.ts"
+old = "if (errors.length) throw errors[0]"
+new = "if (errors.length) throw new Error((errors[0] as Error).message)"
 
 [[task]]
 id = "h11-retry-callback-throws"

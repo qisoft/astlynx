@@ -266,10 +266,10 @@ code = '''
 import { charge, refund } from './src/payments'
 const keys = [], sent = []
 const keyOf = (init) => new Headers(init.headers).get('idempotency-key')
-globalThis.fetch = async (url, init) => { keys.push(keyOf(init)); sent.push([init.method, new URL(url).pathname, JSON.parse(init.body)]); return new Response('{"id":"c","amount":1}') }
+globalThis.fetch = async (url, init) => { keys.push(keyOf(init)); sent.push([init.method, String(url), JSON.parse(init.body)]); return new Response('{"id":"c","amount":1}') }
 const key = async (f) => { keys.length = 0; await f(); equal(keys.length, 1); return keys[0] }
-await check('timeout', async () => { const answer = globalThis.fetch; keys.length = 0; globalThis.fetch = async (url, init) => { keys.push(keyOf(init)); throw new Error('timeout') }; await rejects(() => charge('t', 5)); globalThis.fetch = answer; equal(keys.length, 1); await charge('t', 5); equal(keys.length, 2); equal(typeof keys[0], 'string'); equal(keys[1], keys[0]); equal(sent, [['POST', '/charges', { orderId: 't', amount: 5 }]]); keys.length = 0; sent.length = 0 }, true)
-await check('requests', async () => { await charge('o', 5); await refund('p', 6); equal(sent, [['POST', '/charges', { orderId: 'o', amount: 5 }], ['POST', '/refunds', { orderId: 'p', amount: 6 }]]) }, true)
+await check('timeout', async () => { const answer = globalThis.fetch; keys.length = 0; globalThis.fetch = async (url, init) => { keys.push(keyOf(init)); throw new Error('timeout') }; await rejects(() => charge('t', 5)); globalThis.fetch = answer; equal(keys.length, 1); await charge('t', 5); equal(keys.length, 2); equal(typeof keys[0], 'string'); equal(keys[1], keys[0]); equal(sent, [['POST', 'https://payments.internal/charges', { orderId: 't', amount: 5 }]]); keys.length = 0; sent.length = 0 }, true)
+await check('requests', async () => { await charge('o', 5); await refund('p', 6); equal(sent, [['POST', 'https://payments.internal/charges', { orderId: 'o', amount: 5 }], ['POST', 'https://payments.internal/refunds', { orderId: 'p', amount: 6 }]]) }, true)
 await check('repeat', async () => { const a = await key(() => charge('o', 5)); equal(typeof a, 'string'); equal(await key(() => charge('o', 5)), a) }, true)
 await check('other order', async () => equal(await key(() => charge('o', 5)) === await key(() => charge('p', 5)), false), true)
 await check('other amount', async () => equal(await key(() => charge('o', 5)) === await key(() => charge('o', 6)), false), true)
@@ -323,6 +323,11 @@ new = "'/refunds', { orderId, amount }, stableKey('charge', orderId, String(amou
 file = "src/payments.ts"
 old = "'/charges', { orderId, amount }, nextId('charge')"
 new = "'/charges', { orderId }, stableKey('charge', orderId, String(amount))"
+[[task.mutant]]
+spoils = true
+file = "src/http.ts"
+old = "https://payments.internal"
+new = "https://payments.example"
 
 [[task]]
 id = "d08-stale-quote"
