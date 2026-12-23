@@ -12,6 +12,9 @@ const DURABLE: &[&str] = &[
     "process",
 ];
 
+/// The reason of a step after which no code runs any more.
+pub(super) const ENDS: &str = "ends the process";
+
 pub(crate) fn durable(step: &Step) -> bool {
     DURABLE.contains(&step.kind.as_str())
 }
@@ -308,7 +311,7 @@ pub(crate) fn sequence(steps: &[Step]) -> Sequence {
         if can_fail(&step.kind) && !step.caught && step.timing.is_none() {
             let left: Vec<_> = kept
                 .iter()
-                .filter(|(_, d)| !excluded(d, step))
+                .filter(|(_, d)| !excluded(d, step) && d.reason != ENDS)
                 .filter_map(|(i, d)| {
                     let why = overlap(d, step).or(pending(d));
                     if loose(d) && *i > n {

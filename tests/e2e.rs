@@ -33,6 +33,8 @@ mod objects;
 mod outcomes;
 #[path = "cases/platform.rs"]
 mod platform;
+#[path = "cases/rounds.rs"]
+mod rounds;
 #[path = "cases/route.rs"]
 mod route;
 #[path = "cases/semantics.rs"]

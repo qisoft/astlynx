@@ -3,6 +3,10 @@ use super::{calls::Call, walk::Use, *};
 
 /// Properties of the object that stands for the state of a new promise.
 const FATE: &str = "fate";
+const VALUE: &str = "value";
+/// Where the walk was when it called one of both functions. What follows there
+/// cannot settle the promise once more.
+const CLOSED: &str = "closed";
 const PROMISE: &str = "promise";
 /// Calls around the code that settles it.
 const DEPTH: &str = "depth";
@@ -20,6 +24,11 @@ impl<'a> Engine<'a, '_, '_> {
     pub(super) fn promise(&mut self, call: &Call<'a>, cx: &Cx) -> Result<Arg<'a>> {
         let recv = call.recv.clone().unwrap_or_else(Arg::unknown);
         let id = recv.id.clone();
+        let awaited = matches!(call.usage, Use::Awaited | Use::Joined);
+        if awaited {
+            // The callbacks run after everything that settles it.
+            self.waited(&id);
+        }
         // Several calls of a chain begin at the same place.
         let own = format!("{}#{}", call.promise(), self.activation());
         self.follows(&[&id], &own);
@@ -28,7 +37,6 @@ impl<'a> Engine<'a, '_, '_> {
             _ => Fate::Open,
         };
         let value = flat(recv);
-        let awaited = matches!(call.usage, Use::Awaited | Use::Joined);
         // How the next promise settles if this one fulfills, and if it rejects.
         let mut ends = [
             (value.clone(), Fate::Fulfills),
@@ -47,12 +55,17 @@ impl<'a> Engine<'a, '_, '_> {
         };
         let handler = usize::from(call.name == "then");
         let handles = matches!(call.name.as_str(), "then" | "catch")
-            && call.arg(handler).is_some_and(Arg::callable);
+            && call.arg(handler).is_some_and(certainly_callable);
         match handles {
-            true => self.handled(&id, true),
+            true => self.handled(&id, true, cx),
             // A failure that nobody has handled goes on.
-            false => self.inherits(&id, &own),
+            false => self.inherits(&id, &own, cx),
         }
+        // Somebody can wait for the new promise later on.
+        let stored = matches!(call.usage, Use::Value | Use::Settled);
+        let mut groups = self.awaited_groups(&id);
+        let new = (stored && groups.is_empty()).then(|| self.activation());
+        groups.extend(new);
         // One promise either fulfills or rejects.
         let activation = self.activation();
         for (i, a) in call.args.iter().enumerate().take(2) {
@@ -91,7 +104,9 @@ impl<'a> Engine<'a, '_, '_> {
                 inner.caught = false;
                 inner.sure = false;
                 inner.once = false;
-                inner.timing = inner.timing.or(Some("promise"));
+                if !stored {
+                    inner.timing = inner.timing.or(Some("promise"));
+                }
             }
             let first = self.steps.len();
             let risks = self.risks.len();
@@ -100,6 +115,7 @@ impl<'a> Engine<'a, '_, '_> {
                 (_, [true, false]) => Some(value.clone()),
                 _ => Some(Arg::unknown()),
             };
+            let input: Vec<_> = input.into_iter().collect();
             let result = if self.overlaps || !awaited && call.usage != Use::Returned {
                 // Other code runs before the callback does.
                 self.again(|e| e.handler(call, a, input, &inner))?
@@ -111,6 +127,10 @@ impl<'a> Engine<'a, '_, '_> {
                 step.returned = call.usage == Use::Returned && step.timing == Some("promise");
                 if !awaited && !step.caught && step.promises.is_empty() {
                     step.promises.insert(own.clone(), Carry::Open);
+                }
+                if !awaited {
+                    let late = groups.iter().map(|group| (*group, control::LATE));
+                    step.groups.extend(late);
                 }
             }
             if !awaited {
@@ -124,7 +144,7 @@ impl<'a> Engine<'a, '_, '_> {
                 None => self.adopted(call, given, &inner)?,
                 Some(_) => given,
             };
-            self.inherits(&given.id, &own);
+            self.inherits(&given.id, &own, &inner);
             self.follows(&[&given.id], &own);
             let next = match ended {
                 Some(end) => end,
@@ -132,11 +152,22 @@ impl<'a> Engine<'a, '_, '_> {
             };
             for n in (0..2).filter(|n| handles[*n]) {
                 if call.name != "finally" {
-                    ends[n] = (flat(given.clone()), next);
+                    let end = (flat(given.clone()), next);
+                    ends[n] = match certainly_callable(a) {
+                        true => end,
+                        // The promise may go on as if there was no callback.
+                        false => {
+                            let (value, fate) = ends[n].clone();
+                            (value.join(end.0), fate.join(end.1))
+                        }
+                    };
                 } else if matches!(next, Fate::Rejects | Fate::Never) || n == 0 {
                     ends[n].1 = next;
                 }
             }
+        }
+        if let Some(group) = new {
+            self.wait_for(vec![own.clone()], group, false);
         }
         let ends = ends.into_iter().zip(possible).filter(|(_, p)| *p);
         let ends: Vec<_> = ends.map(|(end, _)| end).collect();
@@ -151,142 +182,13 @@ impl<'a> Engine<'a, '_, '_> {
         Ok(next)
     }
 
-    /// Steps of a stored promise can still run from here on. The flag tells that
-    /// the code has given way to them already.
-    pub(super) fn wait_for(&mut self, promises: Vec<String>, group: usize, paused: bool) {
-        if self.pending.len() >= MAX_STEPS {
-            self.limited = true;
-            return;
-        }
-        let since = self.steps.len();
-        self.pending.push(Pending {
-            promises,
-            group,
-            since,
-            paused: paused.then_some(since),
-        });
-    }
-
-    /// The code is suspended, so stored promises go on from this step.
-    pub(super) fn give_way(&mut self, at: usize) {
-        for p in &mut self.pending {
-            p.paused.get_or_insert(at);
-        }
-    }
-
-    /// Whoever waits for one of these promises, or for the new one, waits for
-    /// the same steps.
-    fn follows(&mut self, given: &[&str], id: &str) {
-        for p in &mut self.pending {
-            if p.promises.iter().any(|p| given.contains(&&**p)) {
-                p.promises.push(id.to_owned());
-            }
-        }
-    }
-
-    /// The new promise takes over the failures of another one.
-    fn inherits(&mut self, given: &str, id: &str) {
-        for step in &mut self.steps {
-            let Some(carry) = step.promises.get_mut(given) else {
-                continue;
-            };
-            let next = match carry {
-                Carry::Inside => Carry::Inside,
-                other => {
-                    *other = Carry::Taken;
-                    Carry::Open
-                }
-            };
-            step.promises.insert(id.to_owned(), next);
-            step.caught &= !step.unhandled();
-        }
-    }
-
-    /// Note which steps have run while these promises were pending.
-    pub(super) fn meanwhile(&mut self, over: impl Fn(&Pending) -> bool) {
-        for p in self.pending.iter().filter(|p| over(p)) {
-            let since = p.since.min(self.steps.len());
-            for (i, step) in self.steps.iter_mut().enumerate().skip(since) {
-                let member = match p.paused.is_some_and(|at| at <= i) {
-                    true => control::MEANWHILE,
-                    false => control::AHEAD,
-                };
-                step.groups.push((p.group, member));
-            }
-        }
-    }
-
-    /// The code goes on after the promise has settled.
-    pub(super) fn waited(&mut self, id: &str) {
-        if !id.is_empty() {
-            let settles = |p: &Pending| p.promises.iter().any(|p| p == id);
-            self.meanwhile(settles);
-            self.pending.retain(|p| !settles(p));
-        }
-    }
-
-    /// Somebody waits for the promise and sees its failure. The flag tells that
-    /// it ends there. Whoever waits for the promise once more sees it again.
-    pub(super) fn handled(&mut self, id: &str, caught: bool) {
-        if id.is_empty() {
-            return;
-        }
-        if !caught {
-            self.surfaces(id);
-        }
-        for step in &mut self.steps {
-            match step.promises.get_mut(id) {
-                None | Some(Carry::Inside) => continue,
-                Some(carry) => *carry = Carry::Taken,
-            }
-            if !caught {
-                step.promises.clear();
-            }
-            step.caught = caught && !step.unhandled();
-        }
-    }
-
-    /// The failure of a promise ends the code around only from here on. What ran
-    /// since then is done as well.
-    pub(super) fn surfaces(&mut self, id: &str) {
-        let own = |s: &Step| s.promises.contains_key(id);
-        let fails = |s: &Step| {
-            let carry = s.promises.get(id);
-            carry.is_some_and(|c| *c != Carry::Inside) && summary::can_fail(&s.kind)
-        };
-        let first = self.steps.iter().position(fails);
-        let Some(first) = first.filter(|_| !id.is_empty()) else {
-            return;
-        };
-        if self.steps[first..].iter().all(own) {
-            return;
-        }
-        // Those that the promise ran after for sure keep their order.
-        let failing = self.steps[first..].iter().filter(|s| fails(s));
-        let late = failing.map(|s| {
-            let groups = s.groups.iter().filter(|g| g.1 == control::LATE);
-            groups.map(|g| g.0).collect::<BTreeSet<_>>()
-        });
-        let late = late.reduce(|a, b| &a & &b).unwrap_or_default();
-        let group = self.activation();
-        for step in &mut self.steps[first..] {
-            let ahead = |g: &(usize, usize)| g.1 == control::AHEAD && late.contains(&g.0);
-            let member = match own(step) {
-                true => control::AHEAD,
-                false if step.groups.iter().any(ahead) => continue,
-                false => control::UNSEEN,
-            };
-            step.groups.push((group, member));
-        }
-    }
-
     /// Run a callback of a promise. Returns its value and how it ends if it
     /// never returns.
     fn handler(
         &mut self,
         call: &Call<'a>,
         a: &Arg<'a>,
-        input: Option<Arg<'a>>,
+        input: Vec<Arg<'a>>,
         cx: &Cx,
     ) -> Result<Option<(Arg<'a>, Option<Fate>)>> {
         let mut given = None;
@@ -301,8 +203,8 @@ impl<'a> Engine<'a, '_, '_> {
         let end = self.arm(&before, &BTreeSet::new(), |e| {
             given = match &a.val {
                 Val::Func(c) => {
-                    // It gets one value or none. All others are undefined.
-                    let mut args: Vec<_> = input.into_iter().collect();
+                    // All others are undefined.
+                    let mut args = input;
                     let count = c.def.call.params().items.len().max(args.len());
                     args.resize_with(count, || Arg::new(Val::Undefined));
                     Some(e.callback_on(call, c, c.receiver(None), &args, cx, usage)?)
@@ -333,8 +235,24 @@ impl<'a> Engine<'a, '_, '_> {
         }
     }
 
-    /// A promise takes over how an object with a `then` method settles.
+    /// A promise takes over how an object with a `then` method settles. The
+    /// platform calls that method once the code around has given way.
     pub(super) fn adopted(&mut self, call: &Call<'a>, value: Arg<'a>, cx: &Cx) -> Result<Arg<'a>> {
+        let first = self.steps.len();
+        let out = self.adopted_now(call, value, cx)?;
+        let waits = matches!(call.usage, Use::Awaited | Use::Joined | Use::Returned);
+        if !waits && self.steps.len() > first {
+            let group = self.activation();
+            for step in &mut self.steps[first..] {
+                (step.sure, step.once, step.late) = (false, false, true);
+                step.groups.push((group, control::LATE));
+            }
+            self.wait_for(vec![out.id.clone()], group, false);
+        }
+        Ok(out)
+    }
+
+    fn adopted_now(&mut self, call: &Call<'a>, value: Arg<'a>, cx: &Cx) -> Result<Arg<'a>> {
         let other = match &value.val {
             Val::Object(Kind::Literal(shape)) => shape.has_getter("then"),
             Val::Object(Kind::Instance(..)) => false,
@@ -485,9 +403,13 @@ impl<'a> Engine<'a, '_, '_> {
             None if safe && !c.def.takes_arguments() => Fate::Never,
             _ => Fate::Open,
         };
+        let value = match fate {
+            Fate::Fulfills => state.prop(VALUE),
+            _ => None,
+        };
         Ok(Arg {
             id,
-            ..promise_of(someday(), fate)
+            ..promise_of(value.unwrap_or_else(someday), fate)
         })
     }
 
@@ -499,9 +421,16 @@ impl<'a> Engine<'a, '_, '_> {
         rejects: bool,
         cx: &Cx,
     ) -> Result<()> {
-        if state.prop(FATE).is_some() {
+        let region = self.here.region as f64;
+        let closed = |at: Arg| {
+            matches!(at.val, Val::Bool(true) | Val::Undefined)
+                || matches!(at.val, Val::Num(at) if at == region)
+        };
+        if state.prop(CLOSED).is_some_and(closed) {
             return Ok(());
         }
+        // An earlier call may have settled it on some other way.
+        let open = state.prop(FATE).is_none();
         let id = state.prop(PROMISE).map(|p| p.id).unwrap_or_default();
         let certain = self.certain(state, cx);
         let depth = self.stack.len() as f64 - 1.0;
@@ -510,7 +439,7 @@ impl<'a> Engine<'a, '_, '_> {
         let mut given = call.arg(0).cloned();
         if let (Some(value), false) = (given.take(), rejects) {
             let value = self.adopted(call, value, cx)?;
-            self.inherits(&value.id, &id);
+            self.inherits(&value.id, &id, cx);
             self.follows(&[&value.id], &id);
             given = Some(value);
         }
@@ -531,10 +460,20 @@ impl<'a> Engine<'a, '_, '_> {
             let link = call.link.clone();
             if let Some(step) = self.emit(cx, "error", "proven", REJECTED, link) {
                 step.caught = false;
+                step.sure &= open;
+                step.once &= open;
                 step.promises.insert(id, Carry::Open);
             }
         }
         state.write(FATE.into(), fate, certain);
+        let value = given.map_or_else(|| Arg::new(Val::Undefined), flat);
+        state.write(VALUE.into(), value, certain);
+        let closed = if certain {
+            Val::Bool(true)
+        } else {
+            Val::Num(region)
+        };
+        state.put(CLOSED.into(), Arg::new(closed));
         if certain && direct {
             let at = self.steps.len() as f64;
             state.put(SETTLED.into(), Arg::new(Val::Num(at)));
@@ -543,15 +482,58 @@ impl<'a> Engine<'a, '_, '_> {
         Ok(())
     }
 
-    /// How `Promise.all` and its relatives settle for a list. The new promise
-    /// takes over what those of the list fail with.
+    /// `Promise.try`: the callback runs at once, and its failure rejects.
+    pub(super) fn attempted(&mut self, call: &Call<'a>, cx: &Cx) -> Result<Arg<'a>> {
+        let own = format!("{}#{}", call.promise(), self.activation());
+        let awaited = matches!(call.usage, Use::Awaited | Use::Joined);
+        let inner = Cx {
+            caught: cx.caught && awaited,
+            ..cx.clone()
+        };
+        let none = Arg::new(Val::Undefined);
+        let callback = call.arg(0).unwrap_or(&none);
+        let given = call.args.get(1..).unwrap_or_default().to_vec();
+        let (first, mark) = (self.steps.len(), self.risks.len());
+        let result = self.handler(call, callback, given, &inner)?;
+        if !awaited {
+            for step in &mut self.steps[first..] {
+                if step.timing.is_none() && !step.caught && step.promises.is_empty() {
+                    step.promises.insert(own.clone(), Carry::Open);
+                }
+            }
+            let risk = self.risks.get(mark).copied();
+            self.interrupted(first..self.steps.len(), risk);
+            self.risks.truncate(mark);
+        }
+        let (given, ended) = match result {
+            Some((given, None)) => (self.adopted(call, given, &inner)?, None),
+            Some(known) => known,
+            None => {
+                let link = call.link.clone();
+                if let Some(step) = self.emit(&inner, "error", "inferred", REJECTED, link) {
+                    step.promises.insert(own.clone(), Carry::Open);
+                }
+                (Arg::unknown(), Some(Fate::Rejects))
+            }
+        };
+        self.inherits(&given.id, &own, cx);
+        self.follows(&[&given.id], &own);
+        let fate = ended.unwrap_or_else(|| given.fate().doubted());
+        Ok(Arg {
+            id: own,
+            ..promise_of(given, fate)
+        })
+    }
+
+    /// How `Promise.all` and its relatives settle for a list, and with what. The
+    /// new promise takes over what those of the list fail with.
     pub(super) fn settled_list(
         &mut self,
         call: &Call<'a>,
         path: &str,
         id: &str,
         cx: &Cx,
-    ) -> Result<Fate> {
+    ) -> Result<(Fate, Option<Arg<'a>>)> {
         if matches!(path, "Promise.all" | "Promise.allSettled") {
             let list = call.arg(0).and_then(Arg::items);
             let list = list.map(|items| items.entries()).unwrap_or_default();
@@ -559,7 +541,7 @@ impl<'a> Engine<'a, '_, '_> {
             self.follows(&ids, id);
         }
         let Some(items) = call.arg(0).and_then(|list| self.every_item(list)) else {
-            return Ok(Fate::Open);
+            return Ok((Fate::Open, None));
         };
         let items = items.into_iter().map(|item| self.adopted(call, item, cx));
         let items = items.collect::<Result<Vec<_>>>()?;
@@ -579,8 +561,8 @@ impl<'a> Engine<'a, '_, '_> {
             // Nobody sees such a failure any more.
             let consumed = fulfills || wins.is_some_and(|first| first < i);
             match consumed || path == "Promise.allSettled" {
-                true => self.handled(&item.id, true),
-                false => self.inherits(&item.id, id),
+                true => self.handled(&item.id, true, cx),
+                false => self.inherits(&item.id, id, cx),
             }
         }
         if path == "Promise.any" && items.is_empty() {
@@ -594,7 +576,7 @@ impl<'a> Engine<'a, '_, '_> {
         }
         let all = |known: &[Fate]| items.iter().all(|item| known.contains(&item.fate()));
         use Fate::{Fulfills, Never, Open, Rejects};
-        Ok(match path {
+        let fate = match path {
             "Promise.all" if any(Rejects) => Rejects,
             "Promise.all" if all(&[Fulfills]) => Fulfills,
             "Promise.all" if all(&[Fulfills, Never]) => Never,
@@ -610,11 +592,32 @@ impl<'a> Engine<'a, '_, '_> {
             "Promise.race" if all(&[Fulfills, Never]) => Fulfills,
             "Promise.race" if all(&[Rejects, Never]) => Rejects,
             _ => Open,
-        })
+        };
+        let value = match path {
+            "Promise.all" => {
+                let list = self.shape();
+                for item in &items {
+                    self.hold(&list, &flat(item.clone()));
+                }
+                Some(Arg::object(Kind::Array(list), id.into(), Home::Local))
+            }
+            "Promise.race" if wins == Some(0) => Some(flat(items[0].clone())),
+            _ => None,
+        };
+        Ok((fate, value))
     }
 }
 
 /// What a promise fulfills with that other code settles.
+/// Anything else than a function would be ignored.
+fn certainly_callable(value: &Arg) -> bool {
+    match &value.val {
+        Val::Func(_) | Val::Object(Kind::External(..) | Kind::Settle(..)) => true,
+        Val::Any(all) => !all.open && value.present,
+        _ => value.home == Home::Global || value.present && value.callable(),
+    }
+}
+
 fn someday<'a>() -> Arg<'a> {
     Arg {
         home: Home::Unknown,

@@ -174,6 +174,8 @@ pub(crate) enum Kind<'a> {
     Settle(Rc<Shape<'a>>, bool),
     /// A platform request with its known options.
     Request(Rc<Shape<'a>>),
+    /// Its headers, by their names in lower case.
+    Headers(Rc<Shape<'a>>),
     Literal(Rc<Shape<'a>>),
     Namespace(String),
     External(String, String),
@@ -209,7 +211,7 @@ impl<'a> Kind<'a> {
     /// Properties or items that several names can share.
     fn shared(&self) -> Option<&Rc<Shape<'a>>> {
         match self {
-            Kind::Literal(shape) => Some(shape),
+            Kind::Literal(shape) | Kind::Headers(shape) => Some(shape),
             _ => self.items(),
         }
     }
@@ -218,6 +220,7 @@ impl<'a> Kind<'a> {
             Kind::Array(_) => Kind::Array(shape),
             Kind::Map(_) => Kind::Map(shape),
             Kind::Set(_) => Kind::Set(shape),
+            Kind::Headers(_) => Kind::Headers(shape),
             _ => Kind::Literal(shape),
         }
     }

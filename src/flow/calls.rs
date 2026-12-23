@@ -569,6 +569,7 @@ impl<'a> Engine<'a, '_, '_> {
                     )
                 }
                 Val::Object(Kind::Promise(..)) => return self.promise(call, cx),
+                Val::Object(Kind::Headers(shape)) => return self.headers(call, &shape, cx),
                 Val::Object(Kind::Builtin | Kind::Request(_))
                 | Val::Str(_)
                 | Val::Num(_)
@@ -654,6 +655,11 @@ impl<'a> Engine<'a, '_, '_> {
             self.expose(part);
         }
         let mut next: Vec<_> = value.shared().cloned().into_iter().collect();
+        if let Val::Object(Kind::Request(request)) = &value.val {
+            // Only its headers can change.
+            let headers = request.prop("headers");
+            next.extend(headers.and_then(|h| h.shared().cloned()));
+        }
         let source = format!("{MAYBE}{}", value.id);
         while let Some(shape) = next.pop() {
             if !seen.insert(Rc::as_ptr(&shape)) {
@@ -718,6 +724,10 @@ impl<'a> Engine<'a, '_, '_> {
                 }
             }
         }
+        let fills = ["getRandomValues", "randomFillSync", "randomFill"];
+        if kind == "random" && fills.contains(&call.name.as_str()) {
+            return self.fill(call, cx);
+        }
         self.escape(call, cx)?;
         let mut out = call.opaque();
         if matches!(kind, "random" | "time") {
@@ -725,6 +735,38 @@ impl<'a> Engine<'a, '_, '_> {
             out.fresh.insert(kind.into());
             out.val = Val::Object(Kind::Builtin);
         }
+        Ok(out)
+    }
+
+    /// Random bytes go into a buffer of the caller, which is the result as well.
+    fn fill(&mut self, call: &Call<'a>, cx: &Cx) -> Result<Arg<'a>> {
+        let Some(buffer) = call.arg(0).cloned() else {
+            return Ok(call.opaque());
+        };
+        let link = call.link.clone();
+        let reason = "built-in writes its argument";
+        if let Some(step) = self.emit(cx, "mutation.array", "proven", reason, link) {
+            step.scope = Some(buffer.home);
+            step.data.insert("target".into(), json!(buffer.id));
+            if !buffer.id.is_empty() {
+                step.data.insert("resource".into(), json!(buffer.id));
+            }
+        }
+        let random = "random".to_owned();
+        if let Some(shape) = buffer.shared() {
+            shape.blur();
+            shape.mix([random.clone()]);
+        }
+        if !buffer.id.is_empty() {
+            let known = self.poured.entry(buffer.id.clone()).or_default();
+            known.insert(random.clone());
+        }
+        self.epoch += 1;
+        for a in call.args.iter().skip(1) {
+            self.release(a, "callback", cx, 0)?;
+        }
+        let mut out = buffer;
+        out.fresh.insert(random);
         Ok(out)
     }
 

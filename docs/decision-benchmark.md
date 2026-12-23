@@ -100,6 +100,7 @@ All of these were made after the development baseline and before any confirmatio
 - d07 now charges two fractional amounts of one order. A key made of the rounded amount had passed. A mutant proves the check.
 - h01 now measures its interval from the end of a run that takes longer than the interval, for a success and for a failure, again without showing a candidate. An edit that starts the interval with the run had passed. A mutant proves the check.
 - A response without the name of a model counts as one of another model, and an arm that forces an option needs a value for it.
+- d07 now looks at both requests around the timeout. An edit that skips the second one and invents a result had passed. h12 checks NaN and signed zeros, which its strict comparison decides, again without showing a candidate. Both have a mutant that proves the check.
 
 ## Semantic pairs
 

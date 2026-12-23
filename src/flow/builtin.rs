@@ -254,13 +254,19 @@ pub(super) fn hands_back(path: &str) -> bool {
             | "Reflect.getPrototypeOf"
             | "Reflect.getOwnPropertyDescriptor"
             | "Array.fromAsync"
-            | "Promise.try"
+            | "Promise.withResolvers"
             | "Proxy"
             | "WeakRef"
             | "ReadableStream"
             | "WritableStream"
             | "TransformStream"
     )
+}
+
+/// The call creates memory that other calls can write.
+pub(super) fn buffer(path: &str) -> bool {
+    let typed = path.ends_with("Array") && path != "Array";
+    typed || path == "DataView" || path.starts_with("Buffer.alloc")
 }
 
 /// Functions that run a callback later.

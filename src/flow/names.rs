@@ -30,11 +30,12 @@ impl<'a> Engine<'a, '_, '_> {
                 // The function around may have written it in the meantime.
                 let home = arg.home;
                 let id = id.name.to_string();
-                return Ok(arg.join(Arg::stored(id, home)));
+                return Ok(self.filled_up(arg.join(Arg::stored(id, home))));
             }
-            return Ok(arg);
+            return Ok(self.filled_up(arg));
         }
         let value = self.symbol(&f.unit.clone(), symbol)?;
+        let value = self.filled_up(value);
         if state(&value) {
             let known = self.imported_symbol(&f.unit, symbol);
             let source = known.unwrap_or_else(|| (f.unit.clone(), symbol));
@@ -243,7 +244,16 @@ impl<'a> Engine<'a, '_, '_> {
             }
             _ => {}
         }
-        Ok(self.member(object, name))
+        let value = self.member(object, name);
+        Ok(self.filled_up(value))
+    }
+
+    /// A buffer depends on what a call has written into it.
+    fn filled_up(&self, mut value: Arg<'a>) -> Arg<'a> {
+        if let Some(sources) = self.poured.get(&value.id).filter(|_| !value.id.is_empty()) {
+            value.fresh.extend(sources.iter().cloned());
+        }
+        value
     }
 
     pub(super) fn receiver_read(
@@ -332,6 +342,10 @@ impl<'a> Engine<'a, '_, '_> {
     ) -> Result<Arg<'a>> {
         if let Some(gate) = calls::before(m).filter(|g| self.gated(f, g.span()).is_none()) {
             let target = self.chain(f, gate, cx)?;
+            if !self.path.dead && target.value.nullish() == Some(true) {
+                // There is nothing to delete.
+                return Ok(Arg::new(Val::Bool(true)));
+            }
             return self.behind(f, gate, target, cx, |e, cx| e.unset(f, m, span, cx));
         }
         let object = self.expr(f, m.object(), cx)?;
@@ -568,8 +582,12 @@ impl<'a> Engine<'a, '_, '_> {
             })?;
             return Ok(());
         }
-        if object.shared().is_some_and(|shape| shape.is_frozen()) {
+        if let Some(shape) = object.shared().filter(|shape| shape.is_locked()) {
             self.risk();
+            let refuses = |name: &String| object.exact && shape.refuses(name) == Some(true);
+            if name.as_ref().is_some_and(refuses) {
+                return Ok(());
+            }
         }
         if let Some(items) = object.items() {
             items.publish();

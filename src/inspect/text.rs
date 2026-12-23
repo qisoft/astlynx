@@ -176,8 +176,9 @@ fn source(v: &Value, out: &mut Vec<String>) {
                 }
             })
             .collect();
-        let whole = file["lines"].as_array().map(Vec::len)
+        let all = file["lines"].as_array().map(Vec::len)
             == file["file_lines"].as_u64().map(|n| n as usize);
+        let whole = all && file["clipped"] != true;
         out.push(format!(
             "source {}:{}-{}{}{}",
             strv(file, "path"),
@@ -644,8 +645,13 @@ fn parsed(v: &Value) -> String {
     if v.get("refresh").is_some() {
         out.push(format!("refresh {}", v["refresh"]));
     }
-    if !rows(v, "source").is_empty() {
-        out.push("Numbered lines are the exact current file. An edit can quote them without another read.".into());
+    let source = rows(v, "source");
+    if !source.is_empty() {
+        let clipped = source.iter().any(|file| file["clipped"] == true);
+        out.push(format!(
+            "Numbered lines are the exact current file{}. An edit can quote them without another read.",
+            if clipped { " except those that end in `… more characters`" } else { "" }
+        ));
     }
     out.push("Static analysis. ~ inferred from a name or model, ? unresolved. Not found does not prove absence.".into());
     out.join("\n")

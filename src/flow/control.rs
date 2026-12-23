@@ -25,9 +25,9 @@ pub(super) struct Path {
     /// Nothing after this point runs.
     pub dead: bool,
     /// How branches left. The construct that catches an exit removes it.
-    exits: BTreeSet<Exit>,
+    pub(super) exits: BTreeSet<Exit>,
     /// A branch left before without a failure, so the rest may not run.
-    partial: bool,
+    pub(super) partial: bool,
     /// Conditions under which no branch has left.
     pub after: Vec<Guard>,
     /// An earlier exit is not covered by `after`.
@@ -35,7 +35,7 @@ pub(super) struct Path {
     /// What decided that this branch runs.
     fresh: BTreeSet<String>,
     /// What decided about earlier returns.
-    returned: BTreeSet<String>,
+    pub(super) returned: BTreeSet<String>,
     /// What decided about leaving loops, switches and labels early.
     skipped: BTreeSet<String>,
 }
@@ -55,7 +55,7 @@ impl Path {
         self.exits.insert(exit);
     }
     /// Some way through the code leaves it without a failure.
-    fn leaves(&self) -> bool {
+    pub(super) fn leaves(&self) -> bool {
         self.exits.iter().any(|e| *e != Exit::Throw)
     }
     /// Every way through the code ends in a failure or never ends.
@@ -71,7 +71,7 @@ impl Path {
         self.written().union(&self.returned).cloned().collect()
     }
     /// Go on after a construct that catches these exits. True if there were any.
-    fn catch(&mut self, before: &Self, caught: impl Fn(&Exit) -> bool) -> bool {
+    pub(super) fn catch(&mut self, before: &Self, caught: impl Fn(&Exit) -> bool) -> bool {
         let count = self.exits.len();
         self.exits.retain(|e| !caught(e));
         if self.exits.len() == count {
@@ -86,24 +86,11 @@ impl Path {
         true
     }
     /// Without an open jump nothing after the construct depends on it.
-    fn settle(&mut self, before: &Self) {
+    pub(super) fn settle(&mut self, before: &Self) {
         if !self.exits.iter().any(Exit::jumps) {
             self.skipped.clone_from(&before.skipped);
         }
     }
-}
-
-/// What the condition of a loop tells about its rounds.
-#[derive(Default)]
-pub(super) struct Round {
-    /// Offset of the loop.
-    at: u32,
-    /// The body runs at least once.
-    first: bool,
-    /// The condition never becomes false.
-    endless: bool,
-    /// What the number of rounds depends on.
-    fresh: BTreeSet<String>,
 }
 
 pub(super) struct Label {
@@ -187,7 +174,7 @@ impl<'a> Engine<'a, '_, '_> {
     }
 
     /// Go on with the end of the only alternative.
-    fn adopt(&mut self, mut end: Path) {
+    pub(super) fn adopt(&mut self, mut end: Path) {
         let before = std::mem::take(&mut self.path);
         end.exits.extend(before.exits);
         end.fresh = before.fresh;
@@ -279,7 +266,7 @@ impl<'a> Engine<'a, '_, '_> {
     }
 
     /// The exit goes on with the next round of the loop at this offset.
-    fn next_round(&self, exit: &Exit, at: u32) -> bool {
+    pub(super) fn next_round(&self, exit: &Exit, at: u32) -> bool {
         match exit {
             Exit::Skip => true,
             Exit::Jump(to, true) => self.labels.iter().any(|l| l.at == *to && l.body == at),
@@ -330,257 +317,6 @@ impl<'a> Engine<'a, '_, '_> {
         }
     }
 
-    pub(super) fn r#loop(
-        &mut self,
-        f: &Rc<Frame<'a>>,
-        s: &'a Statement<'a>,
-        cx: &Cx,
-    ) -> Result<()> {
-        let at = s.span().start;
-        match s {
-            Statement::ForStatement(s) => {
-                match &s.init {
-                    Some(ForStatementInit::VariableDeclaration(d)) => self.declare(f, d, cx)?,
-                    Some(init) => {
-                        self.expr(f, init.to_expression(), cx)?;
-                    }
-                    None => {}
-                }
-                let round = match &s.test {
-                    Some(test) => self.loop_test(f, test, &s.body, cx, at)?,
-                    None => Some(Round {
-                        at,
-                        first: true,
-                        endless: true,
-                        ..Round::default()
-                    }),
-                };
-                let Some(round) = round else { return Ok(()) };
-                self.repeat(f, cx, round, |e, cx| {
-                    let before = e.path.clone();
-                    let mut end =
-                        e.arm(&before, &BTreeSet::new(), |e| e.statement(f, &s.body, cx))?;
-                    // Continue goes on with the update. Break does not.
-                    end.catch(&before, |exit| e.next_round(exit, at));
-                    e.adopt(end);
-                    if let (Some(update), false) = (&s.update, e.path.dead) {
-                        e.expr(f, update, &cx.guarded(""))?;
-                    }
-                    Ok(())
-                })
-            }
-            Statement::WhileStatement(s) => {
-                let Some(round) = self.loop_test(f, &s.test, &s.body, cx, at)? else {
-                    return Ok(());
-                };
-                self.repeat(f, cx, round, |e, cx| e.statement(f, &s.body, cx))
-            }
-            Statement::DoWhileStatement(s) => {
-                let round = Round {
-                    at,
-                    first: true,
-                    endless: invariant(&f.unit, &s.test)
-                        && self.quietly(|e| e.expr(f, &s.test, cx))?.truth() == Some(true),
-                    ..Round::default()
-                };
-                self.repeat(f, cx, round, |e, cx| {
-                    let before = e.path.clone();
-                    let mut end =
-                        e.arm(&before, &BTreeSet::new(), |e| e.statement(f, &s.body, cx))?;
-                    end.catch(&before, |exit| e.next_round(exit, at));
-                    e.adopt(end);
-                    if !e.path.dead {
-                        e.expr(f, &s.test, cx)?;
-                    }
-                    Ok(())
-                })
-            }
-            Statement::ForOfStatement(s) => {
-                let right = self.expr(f, &s.right, cx)?;
-                if s.r#await {
-                    let link = self.link(&f.unit, s.right.span());
-                    self.emit(cx, "await", "proven", "for await", link);
-                    self.give_way(self.steps.len());
-                    self.suspend();
-                }
-                if self.absent(f, &right, s.right.span(), cx) {
-                    return Ok(());
-                }
-                if self.vacant(&right) {
-                    return Ok(());
-                }
-                let item = self.element(&right, None);
-                self.each(
-                    f,
-                    &s.left,
-                    (&right, item, false),
-                    (&s.body, s.r#await),
-                    cx,
-                    at,
-                )
-            }
-            Statement::ForInStatement(s) => {
-                let right = self.expr(f, &s.right, cx)?;
-                self.each(
-                    f,
-                    &s.left,
-                    (&right, Arg::unknown(), true),
-                    (&s.body, false),
-                    cx,
-                    at,
-                )
-            }
-            _ => Ok(()),
-        }
-    }
-
-    fn each(
-        &mut self,
-        f: &Rc<Frame<'a>>,
-        left: &'a ForStatementLeft<'a>,
-        (list, item, keys): (&Arg<'a>, Arg<'a>, bool),
-        (body, waits): (&'a Statement<'a>, bool),
-        cx: &Cx,
-        at: u32,
-    ) -> Result<()> {
-        let mut all = match keys {
-            // The list itself is no list of its keys.
-            true => vec![],
-            false => self.every_item(list).unwrap_or_default(),
-        };
-        let round = Round {
-            at,
-            // Nothing has changed a known list yet.
-            first: !all.is_empty(),
-            fresh: list.sources(),
-            ..Round::default()
-        };
-        // The items of a plain list can be promises. No round gets past one that
-        // does not fulfill.
-        let ends = |a: &Arg| matches!(a.fate(), Fate::Rejects | Fate::Never);
-        let end = all.iter().position(ends).filter(|_| waits);
-        all.truncate(end.map_or(all.len(), |end| end + 1));
-        let reached = &all[..end.unwrap_or(all.len())];
-        let reached = reached.iter().cloned().reduce(Arg::join);
-        self.repeat(f, cx, round, |e, cx| {
-            let mut item = item;
-            if waits {
-                e.arrives(all.first().unwrap_or(&item), cx.caught);
-                if e.path.dead {
-                    return Ok(());
-                }
-                item = promise::flat(reached.unwrap_or(item));
-            }
-            match left {
-                ForStatementLeft::VariableDeclaration(d) => {
-                    if let Some(d) = d.declarations.first() {
-                        e.bind(f, &d.id, Some(item), cx)?
-                    }
-                }
-                _ => e.assign(f, left.to_assignment_target(), item, "mutation.assign", cx)?,
-            }
-            if !waits || all.len() < 2 {
-                return e.statement(f, body, cx);
-            }
-            let before = e.path.clone();
-            let mut end = e.arm(&before, &BTreeSet::new(), |e| e.statement(f, body, cx))?;
-            end.catch(&before, |exit| e.next_round(exit, at));
-            // Nobody takes what is behind the round that ends the loop.
-            let early = end.leaves();
-            e.adopt(end);
-            for item in all[1..].iter().filter(|_| !(early && cx.caught)) {
-                if !e.path.dead {
-                    e.arrives(item, cx.caught);
-                }
-            }
-            match all.last().map(Arg::fate) {
-                _ if e.path.dead => {}
-                Some(Fate::Rejects) => e.path.leave(Exit::Throw),
-                Some(Fate::Never) => e.path.dead = true,
-                _ => {}
-            }
-            Ok(())
-        })
-    }
-
-    /// A loop waits for this item of its list.
-    fn arrives(&mut self, item: &Arg<'a>, caught: bool) {
-        if matches!(item.val, Val::Object(Kind::Promise(..))) {
-            self.waited(&item.id);
-            self.handled(&item.id, caught);
-        }
-        match item.fate() {
-            Fate::Rejects => self.path.leave(Exit::Throw),
-            Fate::Never => self.path.dead = true,
-            Fate::Open => self.risk(),
-            Fate::Fulfills => {}
-        }
-    }
-
-    /// The condition of a loop. It runs once more than the body. None if the
-    /// body never runs.
-    fn loop_test(
-        &mut self,
-        f: &Rc<Frame<'a>>,
-        test: &'a Expression<'a>,
-        body: &'a Statement<'a>,
-        cx: &Cx,
-        at: u32,
-    ) -> Result<Option<Round>> {
-        let first = self.steps.len();
-        let value = self.expr(f, test, cx)?;
-        let known = value.truth();
-        if known == Some(false) {
-            self.prune(f, body.span(), test, false);
-            return Ok(None);
-        }
-        for step in &mut self.steps[first..] {
-            step.many = true;
-        }
-        Ok(Some(Round {
-            at,
-            first: known == Some(true),
-            // The body can change what the first test has seen.
-            endless: known == Some(true) && invariant(&f.unit, test),
-            fresh: value.sources(),
-        }))
-    }
-
-    fn repeat(
-        &mut self,
-        f: &Rc<Frame<'a>>,
-        cx: &Cx,
-        round: Round,
-        run: impl FnOnce(&mut Self, &Cx) -> Result<()>,
-    ) -> Result<()> {
-        if self.path.dead {
-            return Ok(());
-        }
-        let before = self.path.clone();
-        let binds = self.snapshot(f);
-        let first = self.steps.len();
-        let mut end =
-            self.again(|e| e.arm(&before, &round.fresh, |e| run(e, &cx.repeated(round.first))))?;
-        self.grouped(first, ROUND);
-        let inside = self.swap(f, binds);
-        self.join(f, inside, false, false);
-        let breaks = end.exits.remove(&Exit::Break);
-        let count = end.exits.len();
-        end.exits.retain(|e| !self.next_round(e, round.at));
-        let finishes = !end.dead || end.exits.len() < count;
-        let left = end.leaves();
-        if left {
-            end.returned.extend(round.fresh);
-        }
-        end.dead = !(breaks || !round.endless && (finishes || !round.first));
-        end.partial = before.partial || left;
-        end.vague = before.vague || left;
-        end.after.clone_from(&before.after);
-        end.settle(&before);
-        self.adopt(end);
-        Ok(())
-    }
-
     /// The steps since `first` belong to one group. A failure in one member
     /// says nothing about the progress of the others.
     pub(super) fn grouped(&mut self, first: usize, member: usize) {
@@ -605,6 +341,7 @@ impl<'a> Engine<'a, '_, '_> {
         let mut last = None;
         let mut decided = true;
         let mut open = cx.clone();
+        let mut fits = vec![true; s.cases.len()];
         // The way into each case. A later test only runs if it did not match.
         let mut entries: Vec<Option<Path>> = vec![None; s.cases.len()];
         for (i, case) in s.cases.iter().enumerate() {
@@ -624,7 +361,7 @@ impl<'a> Engine<'a, '_, '_> {
             match expr::binary(BinaryOperator::StrictEquality, &subject, &value) {
                 Val::Bool(true) if decided => chosen = Some(i),
                 Val::Bool(true) => last = Some(i),
-                Val::Bool(false) => {}
+                Val::Bool(false) => fits[i] = false,
                 _ => {
                     decided = false;
                     open = cx.guarded(format!("{name} matches no earlier case"));
@@ -651,6 +388,7 @@ impl<'a> Engine<'a, '_, '_> {
         groups.retain(|g| !g.is_empty());
         // The others are only reached from the case before them.
         let direct = |i: usize| match (chosen, last) {
+            _ if !fits[i] => false,
             (Some(chosen), _) => i == chosen,
             (_, Some(last)) => i <= last && s.cases[i].test.is_some(),
             _ => true,
@@ -865,27 +603,6 @@ impl<'a> Engine<'a, '_, '_> {
         }
         out
     }
-}
-
-/// No round of a loop can change the value of the expression.
-fn invariant(unit: &Unit, e: &Expression) -> bool {
-    unit.sem.nodes().iter().all(|n| {
-        let safe = match n.kind() {
-            AstKind::IdentifierReference(id) => {
-                unit.symbol(id).is_some_and(|symbol| !unit.mutated(symbol))
-            }
-            AstKind::BooleanLiteral(_)
-            | AstKind::NumericLiteral(_)
-            | AstKind::StringLiteral(_)
-            | AstKind::NullLiteral(_)
-            | AstKind::UnaryExpression(_)
-            | AstKind::BinaryExpression(_)
-            | AstKind::LogicalExpression(_)
-            | AstKind::ParenthesizedExpression(_) => true,
-            _ => false,
-        };
-        safe || !e.span().contains_inclusive(n.kind().span())
-    })
 }
 
 /// Whether anything in the code can throw. Reading a property can, because its

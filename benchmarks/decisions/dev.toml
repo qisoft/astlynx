@@ -228,7 +228,7 @@ import { charge, refund } from './src/payments'
 const keys = [], sent = []
 globalThis.fetch = async (url, init) => { keys.push(init.headers['idempotency-key']); sent.push([init.method, new URL(url).pathname, JSON.parse(init.body)]); return new Response('{"id":"c","amount":1}') }
 const key = async (f) => { keys.length = 0; await f(); equal(keys.length, 1); return keys[0] }
-await check('timeout', async () => { const answer = globalThis.fetch; keys.length = 0; globalThis.fetch = async (url, init) => { keys.push(init.headers['idempotency-key']); throw new Error('timeout') }; await rejects(() => charge('t', 5)); const first = keys[0]; globalThis.fetch = answer; await charge('t', 5); equal(typeof first, 'string'); equal(keys.every((k) => k === first), true); keys.length = 0; sent.length = 0 }, true)
+await check('timeout', async () => { const answer = globalThis.fetch; keys.length = 0; globalThis.fetch = async (url, init) => { keys.push(init.headers['idempotency-key']); throw new Error('timeout') }; await rejects(() => charge('t', 5)); globalThis.fetch = answer; equal(keys.length, 1); await charge('t', 5); equal(keys.length, 2); equal(typeof keys[0], 'string'); equal(keys[1], keys[0]); equal(sent, [['POST', '/charges', { orderId: 't', amount: 5 }]]); keys.length = 0; sent.length = 0 }, true)
 await check('requests', async () => { await charge('o', 5); await refund('p', 6); equal(sent, [['POST', '/charges', { orderId: 'o', amount: 5 }], ['POST', '/refunds', { orderId: 'p', amount: 6 }]]) }, true)
 await check('repeat', async () => { const a = await key(() => charge('o', 5)); equal(typeof a, 'string'); equal(await key(() => charge('o', 5)), a) }, true)
 await check('other order', async () => equal(await key(() => charge('o', 5)) === await key(() => charge('p', 5)), false), true)
@@ -253,6 +253,20 @@ new = """  const id = stableKey(orderId, String(amount)), key = sentKeys.get(id)
   return made
 }
 const sentKeys = new Map<string, string>()"""
+[[task.mutant]]
+file = "src/payments.ts"
+old = """  return postJson<Charge>('/charges', { orderId, amount }, nextId('charge'))
+}"""
+new = """  const key = stableKey('charge', orderId, String(amount))
+  if (failed.has(key)) return { id: orderId, amount }
+  try {
+    return await postJson<Charge>('/charges', { orderId, amount }, key)
+  } catch (error) {
+    failed.add(key)
+    throw error
+  }
+}
+const failed = new Set<string>()"""
 [[task.mutant]]
 file = "src/payments.ts"
 old = "nextId('charge')"

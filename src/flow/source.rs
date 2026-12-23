@@ -309,8 +309,12 @@ impl<'a> Excerpt<'a> {
                     .iter()
                     .map(|&l| format!("{l}| {}", clip(unit.line_text(l))))
                     .collect();
-                json!({"path":path,"start":lines.first(),"end":lines.last(),"file_lines":count,
-                    "parts":parts,"lines":text})
+                let mut out = json!({"path":path,"start":lines.first(),"end":lines.last(),
+                    "file_lines":count,"parts":parts,"lines":text});
+                if lines.iter().any(|&l| too_wide(unit.line_text(l))) {
+                    out["clipped"] = json!(true);
+                }
+                out
             })
             .collect();
         // Another piece can hold the rest.
@@ -764,11 +768,15 @@ fn types<'a>(unit: &Rc<Unit<'a>>, code: Span, out: &mut Excerpt<'a>) {
     }
 }
 
+fn too_wide(line: &str) -> bool {
+    line.chars().count() > WIDTH
+}
+
 fn clip(line: &str) -> String {
-    let count = line.chars().count();
-    if count <= WIDTH {
+    if !too_wide(line) {
         return line.to_owned();
     }
+    let count = line.chars().count();
     let start: String = line.chars().take(WIDTH).collect();
     format!("{start} … {} more characters", count - WIDTH)
 }

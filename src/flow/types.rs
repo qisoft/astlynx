@@ -152,7 +152,28 @@ impl<'a> Engine<'a, '_, '_> {
         let mut more = all.1;
         let setter = kind == MethodDefinitionKind::Set;
         for class in all.0.iter() {
-            let def = match own_member(class, name, false, setter) {
+            // It may have the member from a base class. That of the type itself
+            // is known to the caller.
+            let mut at = class.clone();
+            let mut member = own_member(&at, name, false, setter);
+            for _ in 0..MAX_DEPTH {
+                if member.is_some() {
+                    break;
+                }
+                at = match self.superclass(&at).map(|base| base.val) {
+                    Some(Val::Class(base)) if base.name == ty && base.unit.path == unit.path => {
+                        break
+                    }
+                    Some(Val::Class(base)) => base,
+                    Some(_) => {
+                        more = true;
+                        break;
+                    }
+                    None => break,
+                };
+                member = own_member(&at, name, false, setter);
+            }
+            let def = match member {
                 Some(Member::Method(def, found)) if found == kind => def,
                 // A field of a derived class takes the place of a method.
                 Some(Member::Property(owner, p)) if kind == MethodDefinitionKind::Method => {
@@ -166,6 +187,12 @@ impl<'a> Engine<'a, '_, '_> {
                 }
                 _ => continue,
             };
+            if out
+                .iter()
+                .any(|d| (&d.unit.path, d.at) == (&def.unit.path, def.at))
+            {
+                continue;
+            }
             match def.call.body().is_some() {
                 true if out.len() < ALTERNATIVES => out.push(def),
                 true => more = true,

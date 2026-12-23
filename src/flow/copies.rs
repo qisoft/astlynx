@@ -10,28 +10,51 @@ use super::{
 const MAX_SERIALIZED: usize = 32;
 
 impl<'a> Engine<'a, '_, '_> {
-    /// Reading every property of an object runs its getters.
-    pub(super) fn enumerate(&mut self, call: &Call<'a>, value: &Arg<'a>, cx: &Cx) -> Result<()> {
-        let Val::Object(Kind::Literal(shape)) = &value.val else {
-            return Ok(());
-        };
-        let each = shape.names().into_iter().flat_map(|name| {
-            let known = value.exact && !shape.is_loose(&name);
-            let all = shape.getters(&name).into_iter();
-            all.map(move |c| (c, known))
-        });
-        for (c, known) in each.collect::<Vec<_>>() {
-            let link = call.link.clone();
-            if known {
-                self.accessor(&c, value, &[], link, cx)?;
-            } else {
-                let inner = cx.guarded("the object has this accessor");
-                self.aside(&value.sources(), |e| {
-                    e.accessor(&c, value, &[], link, &inner)
-                })?;
+    /// Read every property of an object, which runs its getters.
+    pub(super) fn enumerate(
+        &mut self,
+        call: &Call<'a>,
+        value: &Arg<'a>,
+        shape: &Shape<'a>,
+        cx: &Cx,
+    ) -> Result<Vec<(Rc<str>, Arg<'a>)>> {
+        let mut out = vec![];
+        for name in shape.names() {
+            if self.path.dead {
+                break;
             }
+            let found = self.own_value(call, value, (shape, &name), cx)?;
+            out.push((name, found));
         }
-        Ok(())
+        Ok(out)
+    }
+
+    /// Read a property that the object itself has.
+    fn own_value(
+        &mut self,
+        call: &Call<'a>,
+        object: &Arg<'a>,
+        (shape, name): (&Shape<'a>, &str),
+        cx: &Cx,
+    ) -> Result<Arg<'a>> {
+        let getters = shape.getters(name);
+        if let ([c], true) = (&getters[..], object.exact && !shape.is_loose(name)) {
+            return self.accessor(c, object, &[], call.link.clone(), cx);
+        }
+        let mut found = shape.prop(name);
+        for c in &getters {
+            let link = call.link.clone();
+            let inner = cx.guarded("the object has this accessor");
+            let given = self.aside(&object.sources(), |e| {
+                e.accessor(c, object, &[], link, &inner)
+            })?;
+            found = Some(match found {
+                Some(found) => found.join(given),
+                None => given,
+            });
+        }
+        // A setter alone reads as undefined.
+        Ok(found.unwrap_or_else(|| Arg::new(Val::Undefined)))
     }
 
     /// Copy or print a value with everything in it. Its getters run, and an
@@ -61,11 +84,27 @@ impl<'a> Engine<'a, '_, '_> {
             false => cx.guarded("this object is the value"),
         };
         let own = match &value.val {
-            Val::Object(Kind::Literal(_) | Kind::Instance(..)) if text => {
-                self.member(value, "toJSON").val
+            Val::Object(Kind::Literal(shape)) if text && shape.has_getter("toJSON") => {
+                let shape = shape.clone();
+                self.own_value(call, value, (&shape, "toJSON"), &inner)?.val
             }
+            Val::Object(Kind::Instance(class, ..)) if text => {
+                match self.class_member(class, "toJSON", false) {
+                    Some(Member::Method(def, MethodDefinitionKind::Get)) => {
+                        let this = Some(value.clone());
+                        let link = call.link.clone();
+                        self.enter_call(&def, None, this, &[], link, &inner, Use::Value)?
+                            .val
+                    }
+                    _ => self.member(value, "toJSON").val,
+                }
+            }
+            Val::Object(Kind::Literal(_)) if text => self.member(value, "toJSON").val,
             _ => Val::Undefined,
         };
+        if self.path.dead {
+            return Ok(fresh);
+        }
         if let Val::Func(c) = &own {
             let this = Some(value.clone());
             let mut given = Arg::unknown();
@@ -303,8 +342,15 @@ impl<'a> Engine<'a, '_, '_> {
             }
         }
         if let Val::Object(Kind::Literal(shape)) = &target.val {
-            if shape.is_frozen() {
-                self.risk();
+            match shape.refuses(name) {
+                Some(true) if target.exact => {
+                    let reason = "writes a property that cannot change";
+                    self.emit(cx, "error", "inferred", reason, link);
+                    self.path.leave(Exit::Throw);
+                    return Ok(());
+                }
+                Some(false) => {}
+                _ => self.risk(),
             }
             let setters = shape.setters(name);
             if let ([c], true) = (&setters[..], target.exact && !shape.is_loose(name)) {

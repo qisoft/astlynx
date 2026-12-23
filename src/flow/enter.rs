@@ -279,6 +279,7 @@ impl<'a> Engine<'a, '_, '_> {
                 self.owner.push(def.name.clone());
                 let gates = std::mem::take(&mut self.gates);
                 let pending = std::mem::take(&mut self.pending);
+                let touches = std::mem::take(&mut self.touches);
                 let result = self.parameters(&frame, def, Some(args), &[], &Cx::default());
                 let begun = self.steps.len();
                 let refuses = (!self.risks.is_empty(), self.ends());
@@ -287,6 +288,7 @@ impl<'a> Engine<'a, '_, '_> {
                 let diverges = self.ends();
                 self.meanwhile(|_| true);
                 let pending = std::mem::replace(&mut self.pending, pending);
+                let touches = std::mem::replace(&mut self.touches, touches);
                 self.gates = gates;
                 self.here = here;
                 self.owner.pop();
@@ -323,6 +325,7 @@ impl<'a> Engine<'a, '_, '_> {
                     begun,
                     refuses,
                     pending: pending.into_iter().map(|p| (p.promises, p.group)).collect(),
+                    touches,
                     quiet: Cell::new(self.silent > 0),
                 });
                 if let Some(key) = key {
@@ -365,12 +368,22 @@ impl<'a> Engine<'a, '_, '_> {
         let given_promise = matches!(outcome.value.val, Val::Object(Kind::Promise(..)));
         let stored = usage == Use::Value && !generator && (is_async || given_promise);
         let mut late = vec![];
+        let to = carry::Taken {
+            inside: &promised,
+            outside: &promise,
+            settled: usage == Use::Settled,
+        };
+        let mut touches = outcome.touches.iter().peekable();
         for (i, step) in outcome.steps.iter().enumerate() {
+            while let Some((_, touch)) = touches.next_if(|(at, _)| *at <= i) {
+                self.touched(touch, &to, cx);
+            }
             if self.steps.len() >= MAX_STEPS {
                 self.limited = true;
                 break;
             }
             let mut step = step.clone();
+            step.era = self.here.era;
             let later = generator && i >= outcome.begun;
             // Whether it is over when the call is. A promise that the call
             // returns counts as a part of it.
@@ -464,6 +477,9 @@ impl<'a> Engine<'a, '_, '_> {
                 step.transaction = step.transaction.or_else(|| cx.transaction.clone());
             }
             self.steps.push(step);
+        }
+        for (_, touch) in touches {
+            self.touched(touch, &to, cx);
         }
         if !swallowed && (!generator || outcome.refuses.0) {
             self.risks.extend(risk.map(|r| first + r));
@@ -795,6 +811,7 @@ fn describe(a: &Arg, text: &mut String) -> Option<()> {
                 Kind::Interface(u, n) => format!("t{}{n}", u.path),
                 Kind::Literal(shape) => format!("l{:p}", Rc::as_ptr(shape)),
                 Kind::Request(shape) => format!("r{:p}", Rc::as_ptr(shape)),
+                Kind::Headers(shape) => format!("h{:p}", Rc::as_ptr(shape)),
                 Kind::Either(all) => format!("y{:p}", Rc::as_ptr(all)),
                 Kind::Namespace(p) => format!("n{p}"),
                 Kind::External(m, n) => format!("e{m}:{n}"),

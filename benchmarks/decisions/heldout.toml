@@ -533,6 +533,7 @@ await check('throws then recovers', () => { let bad = true; const f = new LRUCac
 await check('stale after throw', () => { let bad = false; const f = new LRUCachedFunction((x) => { if (bad) throw new Error('x'); return x }); equal(f.get(1), 1); bad = true; throws(() => f.get(2)); throws(() => f.get(2)); bad = false; equal(f.get(2), 2); equal(f.get(1), 1) }, true)
 await check('undefined first', () => { let n = 0; const f = new LRUCachedFunction((x) => { n++; return 'v' }); equal([f.get(undefined), f.get(undefined)], ['v', 'v']); equal(n, 1) }, true)
 await check('keys of another type', () => { let n = 0; const f = new LRUCachedFunction((x) => { n++; return typeof x }); equal([f.get(1), f.get('1'), f.get(1)], ['number', 'string', 'number']); equal(n, 3) }, true)
+await check('NaN and signed zeros', () => { let n = 0; const f = new LRUCachedFunction(() => ++n); equal([f.get(NaN), f.get(NaN)], [1, 2]); equal([f.get(0), f.get(-0)], [3, 3]) }, true)
 await check('undefined result', () => { let n = 0; const f = new LRUCachedFunction(() => { n++ }); f.get(1); f.get(1); equal(n, 1) }, true)
 await check('computed key', () => { let n = 0; const f = new LRUCachedFunction({ getCacheKey: (o) => o.k }, (o) => { n++; return o.k }); equal([f.get({ k: 1 }), f.get({ k: 1 })], [1, 1]); equal(n, 1) })
 '''
@@ -566,6 +567,21 @@ old = '''
 new = '''
 		const seen = this as unknown as { ready: boolean };
 		if (!seen.ready || this.lastArgKey != key) {
+			seen.ready = false;
+			this.lastCache = this._fn(arg);
+			this.lastArgKey = key;
+			seen.ready = true;
+		}'''
+[[task.mutant]]
+file = "src/vs/base/common/cache.ts"
+old = '''
+		if (this.lastArgKey !== key) {
+			this.lastArgKey = key;
+			this.lastCache = this._fn(arg);
+		}'''
+new = '''
+		const seen = this as unknown as { ready: boolean };
+		if (!seen.ready || !Object.is(this.lastArgKey, key)) {
 			seen.ready = false;
 			this.lastCache = this._fn(arg);
 			this.lastArgKey = key;

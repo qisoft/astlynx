@@ -18,8 +18,7 @@ pub(crate) struct Shape<'a> {
     doubted: RefCell<HashSet<Rc<str>>>,
     /// More objects may be behind it than the walk follows.
     cut: bool,
-    /// A write may throw because the object was frozen or sealed.
-    frozen: Cell<bool>,
+    lock: Cell<Lock>,
     /// Items of an array that are missing. A loop over the array sees them as
     /// undefined, and most of its methods leave them out.
     holes: Cell<usize>,
@@ -32,6 +31,18 @@ pub(crate) struct Shape<'a> {
     /// The object is one of these. Its own tables stay empty, so a change
     /// through any name of an object is visible through all of them.
     either: Vec<Rc<Shape<'a>>>,
+}
+
+/// Whether the object was frozen or sealed.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub(crate) enum Lock {
+    #[default]
+    Open,
+    /// On some way through the code.
+    Maybe,
+    /// It gets no new properties.
+    Sealed,
+    Frozen,
 }
 
 /// A place in the walk, as far as it matters for objects.
@@ -113,12 +124,36 @@ impl<'a> Shape<'a> {
     pub fn is_cut(&self) -> bool {
         self.cut
     }
-    pub fn freeze(&self) {
-        self.frozen.set(true);
-        self.either.iter().for_each(|p| p.freeze());
+    pub fn lock(&self, lock: Lock) {
+        let lock = match (self.lock.get(), lock) {
+            // Nothing takes it back.
+            (known @ (Lock::Frozen | Lock::Sealed), Lock::Maybe) => known,
+            (Lock::Frozen, _) => Lock::Frozen,
+            (_, lock) => lock,
+        };
+        self.lock.set(lock);
+        self.either.iter().for_each(|p| p.lock(Lock::Maybe));
     }
-    pub fn is_frozen(&self) -> bool {
-        self.frozen.get() || self.either.iter().any(|p| p.is_frozen())
+    pub fn is_locked(&self) -> bool {
+        self.lock.get() != Lock::Open || self.either.iter().any(|p| p.is_locked())
+    }
+    /// Writing the property fails. None if it only may.
+    pub fn refuses(&self, name: &str) -> Option<bool> {
+        if !self.either.is_empty() || self.is_loose(name) {
+            return (!self.is_locked()).then_some(false);
+        }
+        if self.has_accessor(name) {
+            return Some(self.setters(name).is_empty());
+        }
+        let missing = match self.props.borrow().contains_key(name) {
+            true => self.is_doubted(name).then_some(false),
+            false => Some(!self.is_open()),
+        };
+        match (self.lock.get(), missing) {
+            (Lock::Open, _) | (Lock::Sealed, None) => Some(false),
+            (Lock::Frozen, _) | (Lock::Sealed, Some(true)) => Some(true),
+            _ => None,
+        }
     }
     /// The object may have been created in another round.
     pub fn is_older(&self, era: usize) -> bool {
@@ -311,17 +346,6 @@ impl<'a> Shape<'a> {
     pub fn mix(&self, sources: impl IntoIterator<Item = String> + Clone) {
         self.either.iter().for_each(|p| p.mix(sources.clone()));
         self.mixed.borrow_mut().extend(sources);
-    }
-    /// Give a new object the same values.
-    pub fn copy_to(&self, other: &Self) {
-        if self.is_open() {
-            other.publish();
-        }
-        for name in self.names() {
-            let value = self.prop(&name).unwrap_or_else(Arg::unknown);
-            other.put(name, value);
-        }
-        self.contents(&mut other.mixed.borrow_mut(), &mut |_, _| {});
     }
     /// Go through everything that the object holds.
     pub fn contents(

@@ -358,6 +358,9 @@ impl<'a> Engine<'a, '_, '_> {
                 }
                 part
             }
+            Val::Object(Kind::Request(shape)) if name == "headers" => {
+                shape.prop(name).unwrap_or(part)
+            }
             Val::Object(Kind::Instance(class, ..)) => {
                 let class = class.clone();
                 self.instance_member(object, &class, name, part)

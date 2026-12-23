@@ -230,6 +230,12 @@ impl<'a> Unit<'a> {
         let scope = self.sem.scoping();
         scope.symbol_is_mutated(id) || !scope.symbol_redeclarations(id).is_empty()
     }
+    /// Code in this part of the file writes the name.
+    pub fn written_in(&self, id: SymbolId, part: Span) -> bool {
+        let nodes = self.sem.nodes();
+        let mut uses = self.sem.scoping().get_resolved_references(id);
+        uses.any(|r| r.is_write() && part.contains_inclusive(nodes.kind(r.node_id()).span()))
+    }
     /// Code of another function than the declaring one uses the name.
     pub fn captured(&self, id: SymbolId) -> bool {
         let scope = self.sem.scoping();

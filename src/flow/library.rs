@@ -54,9 +54,13 @@ impl<'a> Engine<'a, '_, '_> {
         let (fewest, most) = self.visited(&recv, &call.name);
         let callback = builtin::callback(&call.name).filter(|_| most >= least);
         if let Some((at, required)) = callback {
-            let args = match reduces {
-                true => vec![Arg::unknown(), item.clone()],
-                false => vec![item.clone(), key, recv.clone()],
+            let set = matches!(recv.val, Val::Object(Kind::Set(_)));
+            let args = match call.name.as_str() {
+                _ if reduces => vec![Arg::unknown(), item.clone()],
+                // It compares two of them.
+                "sort" | "toSorted" => vec![item.clone(), item.clone()],
+                _ if set => vec![item.clone(), item.clone(), recv.clone()],
+                _ => vec![item.clone(), key, recv.clone()],
             };
             let this = call.arg(at + 1).filter(|_| !reduces);
             let runs = fewest >= least;
@@ -102,6 +106,9 @@ impl<'a> Engine<'a, '_, '_> {
             };
             if let Some(shape) = shape {
                 self.epoch += 1;
+                if shape.is_locked() {
+                    self.risk();
+                }
                 shape.publish();
             }
             let keeps = matches!(
@@ -135,7 +142,9 @@ impl<'a> Engine<'a, '_, '_> {
             builtin::Shape::Item => self.element(&recv, Some(&Arg::unknown())),
             builtin::Shape::Array => {
                 let at = call.link.at();
-                let known = self.every_item(&recv).filter(|_| call.name == "map");
+                let maps = matches!(call.name.as_str(), "map" | "flatMap");
+                let known = self.every_item(&recv);
+                let known = known.filter(|all| call.name == "map" || maps && all.is_empty());
                 let items = match &known {
                     // It has one result for each item.
                     Some(all) if all.len() == fewest => self.shape(),
@@ -148,6 +157,12 @@ impl<'a> Engine<'a, '_, '_> {
                     (Some(value), "map" | "flatMap") => {
                         self.hold(&items, value);
                         self.hold_items(&items, value);
+                    }
+                    // The callback is not known, or there was nothing to call it for.
+                    (None, "map" | "flatMap") if !items.is_open() && fewest == 0 => {}
+                    (None, "map" | "flatMap") => {
+                        items.publish();
+                        self.hold(&items, &Arg::unknown());
                     }
                     (_, "split" | "matchAll" | "keys") => {}
                     // The array has them under their positions.
@@ -184,8 +199,14 @@ impl<'a> Engine<'a, '_, '_> {
                     }
                     _ => {
                         self.hold_items(&items, &recv);
-                        for a in call.args.iter().filter(|_| call.name != "filter") {
-                            // Values that concat, with and toSpliced add.
+                        // Arguments in front of the values that it adds.
+                        let skip = match call.name.as_str() {
+                            "concat" => 0,
+                            "with" => 1,
+                            "toSpliced" => 2,
+                            _ => call.args.len(),
+                        };
+                        for a in call.args.iter().skip(skip) {
                             self.hold(&items, a);
                             self.hold_items(&items, a);
                         }
@@ -354,6 +375,10 @@ impl<'a> Engine<'a, '_, '_> {
             if path == "Request" {
                 return Ok(Some(self.request_of(call, cx)?));
             }
+            if path == "Headers" {
+                let id = format!("{}:{}::headers", call.link.at(), call.link.column);
+                return Ok(Some(self.headers_of(call.arg(0), id)));
+            }
             let kind = match path {
                 "Map" | "WeakMap" => Some((Kind::Map(self.filled(call)), "map")),
                 "Set" | "WeakSet" => Some((Kind::Set(self.filled(call)), "set")),
@@ -390,11 +415,12 @@ impl<'a> Engine<'a, '_, '_> {
         match kind.as_str() {
             "" => {
                 let mut out = call.plain();
+                if builtin::buffer(path) {
+                    // Later calls can fill it.
+                    out.id = format!("{}:{}::buffer", call.link.at(), call.link.column);
+                }
                 let first = self.steps.len();
                 match (path, call.arg(0)) {
-                    ("Object.values" | "Object.entries", Some(value)) => {
-                        self.enumerate(call, value, cx)?
-                    }
                     ("JSON.stringify", Some(value)) => {
                         // A replacer can leave out any part.
                         let replacer = call.arg(1).filter(|a| a.nullish() != Some(true));
@@ -427,14 +453,32 @@ impl<'a> Engine<'a, '_, '_> {
                                 }
                                 call.args.iter().for_each(|a| self.hold(&items, a));
                             }
+                            ("Array.from", _) => {
+                                let from = match &first.val {
+                                    Val::Object(Kind::Literal(shape)) => {
+                                        self.array_like(&first, shape)
+                                    }
+                                    _ => first.clone(),
+                                };
+                                match call.arg(1).is_some_and(Arg::callable) {
+                                    true => self.mapped(call, &from, &items, cx)?,
+                                    false => self.hold_items(&items, &from),
+                                }
+                            }
                             (_, Val::Object(Kind::Literal(shape))) => {
                                 let doubted = |name: &Rc<str>| shape.is_doubted(name);
                                 let doubted = shape.names().iter().any(doubted);
-                                let getters = !shape.any_getter().is_empty();
-                                if shape.is_open() || !first.exact || doubted || getters {
+                                if shape.is_open() || !first.exact || doubted {
                                     items.publish();
                                 }
-                                for (name, value) in shape.entries() {
+                                let all = match path {
+                                    "Object.keys" => {
+                                        let names = shape.names().into_iter();
+                                        names.map(|name| (name, Arg::unknown())).collect()
+                                    }
+                                    _ => self.enumerate(call, &first, shape, cx)?,
+                                };
+                                for (name, value) in all {
                                     let value = match path {
                                         "Object.keys" => Arg::new(Val::Str(name)),
                                         "Object.entries" => {
@@ -444,9 +488,6 @@ impl<'a> Engine<'a, '_, '_> {
                                     };
                                     self.hold(&items, &value);
                                 }
-                            }
-                            ("Array.from", _) if call.arg(1).is_some_and(Arg::callable) => {
-                                self.mapped(call, &first, &items, cx)?;
                             }
                             ("Object.keys" | "Object.entries", _) => items.publish(),
                             _ => self.hold_items(&items, &first),
@@ -471,7 +512,14 @@ impl<'a> Engine<'a, '_, '_> {
                     }
                     "Object.freeze" | "Object.seal" => {
                         if let Some(a) = call.arg(0) {
-                            a.shared().iter().for_each(|shape| shape.freeze());
+                            if let Some(shape) = a.shared() {
+                                let lock = match path {
+                                    _ if !(a.exact && self.certain(shape, cx)) => Lock::Maybe,
+                                    "Object.seal" => Lock::Sealed,
+                                    _ => Lock::Frozen,
+                                };
+                                shape.lock(lock);
+                            }
                             out = a.clone();
                         }
                     }
@@ -512,16 +560,19 @@ impl<'a> Engine<'a, '_, '_> {
                             self.rejected.insert(out.id.clone());
                         }
                     }
-                    _ if path.starts_with("Promise.") => {
+                    "Promise.try" => out = self.attempted(call, cx)?,
+                    "Promise.all" | "Promise.allSettled" | "Promise.any" | "Promise.race" => {
                         let inner = Arg {
                             fresh: call.fresh(),
                             ..Arg::unknown()
                         };
                         let id = call.promise();
-                        let fate = self.settled_list(call, path, &id, cx)?;
+                        let (fate, value) = self.settled_list(call, path, &id, cx)?;
+                        let mut value = value.unwrap_or(inner);
+                        value.fresh.extend(call.fresh());
                         out = Arg {
                             id,
-                            ..promise_of(inner, fate)
+                            ..promise_of(value, fate)
                         };
                     }
                     "Object.groupBy" | "Map.groupBy" => {
@@ -637,12 +688,58 @@ impl<'a> Engine<'a, '_, '_> {
                 Ok(Some(out))
             }
             "log" | "timer" | "process" => {
-                self.effect(call, cx, &kind, "inferred", "built-in");
+                let ends = matches!(path, "process.exit" | "process.abort");
+                let reason = if ends { summary::ENDS } else { "built-in" };
+                self.effect(call, cx, &kind, "inferred", reason);
+                // Nothing after it runs, not even a handler.
+                self.path.dead |= ends;
                 Ok(Some(call.plain()))
             }
             kind => self
                 .effectful(call, kind, "call spelling model", cx)
                 .map(Some),
+        }
+    }
+
+    /// The items of an object with a length, as `Array.from` reads them.
+    fn array_like(&mut self, object: &Arg<'a>, shape: &Rc<Shape<'a>>) -> Arg<'a> {
+        /// Longer lists only keep the items that they name.
+        const MOST: f64 = 32.0;
+        let items = self.shape();
+        let fixed = |name: &str| !(shape.is_doubted(name) || shape.has_accessor(name));
+        let length = shape.prop("length").filter(|_| fixed("length"));
+        let length = match length.map(|l| l.val) {
+            Some(Val::Num(n)) => Some(n.trunc().max(0.0)),
+            None if !shape.is_open() && fixed("length") => Some(0.0),
+            _ => None,
+        };
+        let known = object.exact && !shape.is_open();
+        match length.filter(|n| known && *n <= MOST) {
+            Some(length) => {
+                for i in 0..length as usize {
+                    let name = i.to_string();
+                    let item = match shape.prop(&name) {
+                        None if fixed(&name) => Arg::new(Val::Undefined),
+                        Some(item) if fixed(&name) => item,
+                        _ => Arg::unknown(),
+                    };
+                    self.hold(&items, &item);
+                }
+            }
+            None => {
+                items.publish();
+                let numbered = |name: &str| name.parse::<u32>().is_ok();
+                let all = shape.entries().into_iter();
+                for (_, item) in all.filter(|(name, _)| numbered(name)) {
+                    self.hold(&items, &item);
+                }
+                self.hold(&items, &Arg::unknown());
+            }
+        }
+        let out = Arg::object(Kind::Array(items), String::new(), Home::Local);
+        Arg {
+            fresh: object.sources(),
+            ..out
         }
     }
 

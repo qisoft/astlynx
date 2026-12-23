@@ -425,7 +425,7 @@ impl<'a> Engine<'a, '_, '_> {
                 let value = self.awaited(f, value, a.span, Use::Awaited, cx)?;
                 if matches!(value.val, Val::Object(Kind::Promise(..))) {
                     self.waited(&value.id);
-                    self.handled(&value.id, cx.caught);
+                    self.handled(&value.id, cx.caught, cx);
                 }
                 let link = self.link(&f.unit, a.span);
                 self.emit(cx, "await", "proven", "suspends", link);
@@ -456,6 +456,9 @@ impl<'a> Engine<'a, '_, '_> {
             Expression::NewExpression(c) => self.call(f, Site::new(c), cx, usage)?,
             Expression::ImportExpression(i) => {
                 self.expr(f, &i.source, cx)?;
+                if let Some(options) = &i.options {
+                    self.expr(f, options, cx)?;
+                }
                 let link = self.link(&f.unit, i.span);
                 self.emit(cx, "dispatch", "unknown", "dynamic import", link);
                 Arg::unknown()
@@ -661,7 +664,12 @@ impl<'a> Engine<'a, '_, '_> {
         for item in &j.opening_element.attributes {
             match item {
                 JSXAttributeItem::SpreadAttribute(s) => {
-                    self.expr(f, &s.argument, cx)?;
+                    let value = self.expr(f, &s.argument, cx)?;
+                    let own = self.shape();
+                    self.spread(f, &own, &value, &[], s.span, cx)?;
+                    for (_, value) in own.entries() {
+                        self.release(&value, "event_handler", cx, 0)?;
+                    }
                 }
                 JSXAttributeItem::Attribute(a) => {
                     if let Some(JSXAttributeValue::ExpressionContainer(c)) = &a.value {

@@ -295,3 +295,52 @@ fn a_throw_before_an_executor_settles_rejects() {
     assert_eq!(certain("JSON.parse(j); [1].forEach(() => ok())"), false);
     assert_eq!(certain("ok(); JSON.parse(j)"), true);
 }
+
+#[test]
+fn callbacks_of_a_stored_promise_run_later() {
+    let (kinds, _, left) =
+        outcome("const p = Promise.resolve().then(() => { throw Error() }); db.insert(1); await p");
+    assert_eq!(kinds, ["db.write", "error"]);
+    assert!(left.contains("db.write"), "{left}");
+    let (kinds, ..) =
+        outcome("const p = Promise.resolve().then(() => bus.emit(1)); db.insert(1); await p");
+    assert_eq!(kinds, ["db.write", "event"]);
+    // The platform calls the method of such an object later as well.
+    let (kinds, ..) = outcome("Promise.resolve({ then(ok){ bus.emit(1); ok() } }); db.insert(1)");
+    assert_eq!(kinds, ["db.write", "event"]);
+}
+
+#[test]
+fn a_handler_counts_where_it_is_installed() {
+    let caught = |body: &str| outcome(&format!("const p = Promise.reject(1); {body}")).1[0];
+    assert!(caught("p.catch(() => {})"));
+    assert!(!caught("if (flag) p.catch(() => {})"));
+    assert!(!caught("for (const x of flag) p.catch(() => {})"));
+    assert!(!caught("p.catch(flag ? () => {} : undefined)"));
+}
+
+#[test]
+fn a_helper_handles_the_promise_of_its_caller() {
+    let caught = |body: &str| {
+        let code = format!(
+            "function recover(p){{ return p.catch(() => 0) }}\nasync function wait(p){{ await p }}\nfunction maybe(p, x){{ if (x) p.catch(() => {{}}) }}\nexport async function run(flag){{ const p = Promise.reject(1); {body} }}"
+        );
+        let (v, _) = steps(&code, "retry");
+        let rows = v["sequence"]["items"].as_array().unwrap().clone();
+        rows.iter().find(|r| r["kind"] == "error").unwrap()["caught"] == true
+    };
+    assert!(caught("await recover(p)"));
+    assert!(!caught("await wait(p)"));
+    assert!(caught("try { await wait(p) } catch {}"));
+    assert!(caught("await wait(p).catch(() => {})"));
+    assert!(!caught("maybe(p, flag)"));
+}
+
+#[test]
+fn a_possible_settlement_does_not_hide_the_next_one() {
+    let (kinds, caught, _) =
+        outcome("await new Promise((ok, no) => { if (flag) ok(1); no(2) }); db.insert(1)");
+    assert_eq!((kinds[0].as_str(), &caught[..]), ("error", &[false][..]));
+    let (kinds, ..) = outcome("await new Promise((ok, no) => { ok(1); no(2) }); db.insert(1)");
+    assert_eq!(kinds, ["db.write"]);
+}

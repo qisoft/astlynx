@@ -7,6 +7,8 @@ const MAX_HOPS: usize = 12;
 pub(super) enum Found<'a> {
     Symbol(Rc<Unit<'a>>, SymbolId),
     Value(Rc<Unit<'a>>, &'a Expression<'a>),
+    /// A default export without a name.
+    Nameless(Rc<Unit<'a>>, &'a ExportDefaultDeclarationKind<'a>),
     Namespace(String),
     External(String, String),
 }
@@ -430,6 +432,17 @@ impl<'a> Engine<'a, '_, '_> {
         Ok(match found {
             Found::Symbol(unit, id) => self.symbol(&unit, id)?,
             Found::Value(unit, e) => self.initializer(&unit, e, true, None)?,
+            Found::Nameless(unit, kind) => match kind {
+                ExportDefaultDeclarationKind::FunctionDeclaration(func) => {
+                    let frame = self.outside(&unit, true, None);
+                    let (at, name) = (func.span.start, "default".to_owned());
+                    self.closure(&frame, Callable::Function(func), name, at, func.span)
+                }
+                ExportDefaultDeclarationKind::ClassDeclaration(class) => {
+                    members::class_value(&self.class_ref(&unit, class))
+                }
+                _ => Arg::unknown(),
+            },
             Found::Namespace(path) => {
                 Arg::object(Kind::Namespace(path.clone()), path, Home::Module)
             }
@@ -566,7 +579,7 @@ impl<'a> Engine<'a, '_, '_> {
                         }
                         return Ok(Some(Found::Value(unit.clone(), e)));
                     }
-                    return Ok(None);
+                    return Ok(Some(Found::Nameless(unit.clone(), &d.declaration)));
                 }
                 Statement::ExportAllDeclaration(d) => match &d.exported {
                     Some(alias) if alias.name() == name => {
@@ -575,34 +588,11 @@ impl<'a> Engine<'a, '_, '_> {
                     None if name != "default" => stars.push(d.source.value.to_string()),
                     _ => {}
                 },
-                Statement::ExpressionStatement(s) => {
-                    let Expression::AssignmentExpression(a) = &s.expression else {
-                        continue;
-                    };
-                    let left = unit.slice(a.left.span());
-                    if left == "module.exports" {
-                        if name == "default" {
-                            return Ok(Some(Found::Value(unit.clone(), &a.right)));
-                        }
-                        if let Expression::ObjectExpression(o) = &a.right {
-                            for p in &o.properties {
-                                if let ObjectPropertyKind::ObjectProperty(p) = p {
-                                    if unit.key(&p.key) == name {
-                                        return Ok(Some(Found::Value(unit.clone(), &p.value)));
-                                    }
-                                }
-                            }
-                        }
-                    } else if left
-                        .strip_prefix("module.exports.")
-                        .or_else(|| left.strip_prefix("exports."))
-                        == Some(name)
-                    {
-                        return Ok(Some(Found::Value(unit.clone(), &a.right)));
-                    }
-                }
                 _ => {}
             }
+        }
+        if let Some(value) = assigned_export(&unit, name) {
+            return Ok(value.map(|value| Found::Value(unit.clone(), value)));
         }
         let mut found = None;
         for source in stars {
@@ -648,5 +638,77 @@ impl<'a> Engine<'a, '_, '_> {
                 None
             }
         }
+    }
+}
+
+/// What the assignments of a CommonJS module leave under a name. None if it has
+/// none, and nothing inside if that is not certain.
+fn assigned_export<'a>(unit: &Unit<'a>, name: &str) -> Option<Option<&'a Expression<'a>>> {
+    let targets = |a: &'a AssignmentExpression<'a>| {
+        // Several targets can share one value.
+        let mut lefts = vec![unit.slice(a.left.span())];
+        let mut value = &a.right;
+        while let Expression::AssignmentExpression(next) = value.get_inner_expression() {
+            lefts.push(unit.slice(next.left.span()));
+            value = &next.right;
+        }
+        (lefts, value)
+    };
+    let member = |left: &str, whole: &str| {
+        let rest = left.strip_prefix(whole)?.strip_prefix('.')?;
+        (rest == name).then_some(())
+    };
+    let mut found = None;
+    // The module gives another object away than the one behind `exports`.
+    let mut apart = false;
+    let mut top = HashSet::new();
+    for s in &unit.program.body {
+        let Statement::ExpressionStatement(s) = s else {
+            continue;
+        };
+        let Expression::AssignmentExpression(a) = &s.expression else {
+            continue;
+        };
+        top.insert(a.span);
+        let (lefts, value) = targets(a);
+        if lefts.contains(&"module.exports") {
+            apart = !lefts.contains(&"exports");
+            found = match value.get_inner_expression() {
+                _ if name == "default" => Some(value),
+                Expression::ObjectExpression(o) => {
+                    o.properties.iter().rev().find_map(|p| match p {
+                        ObjectPropertyKind::ObjectProperty(p) if unit.key(&p.key) == name => {
+                            Some(&p.value)
+                        }
+                        _ => None,
+                    })
+                }
+                _ => None,
+            };
+            continue;
+        }
+        let own = |left: &&str| {
+            member(left, "module.exports").is_some() || !apart && member(left, "exports").is_some()
+        };
+        if lefts.iter().any(own) {
+            found = Some(value);
+        }
+    }
+    // Code inside of a branch or a function can still replace it.
+    let other = unit.sem.nodes().iter().any(|n| match n.kind() {
+        AstKind::AssignmentExpression(a) => {
+            let left = unit.slice(a.left.span());
+            let own = left == "module.exports"
+                || member(left, "module.exports").is_some()
+                || member(left, "exports").is_some();
+            own && !top
+                .iter()
+                .any(|span: &Span| span.contains_inclusive(a.span))
+        }
+        _ => false,
+    });
+    match other {
+        true => Some(None),
+        false => found.map(Some),
     }
 }

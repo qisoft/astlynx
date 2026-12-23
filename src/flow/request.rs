@@ -1,5 +1,5 @@
 //! Outgoing requests: address, method, identity and what they vary with.
-use super::{calls::Call, *};
+use super::{builtin::Method, calls::Call, *};
 
 impl<'a> Engine<'a, '_, '_> {
     /// Method, address, identity and changing inputs of an outgoing effect.
@@ -42,9 +42,16 @@ impl<'a> Engine<'a, '_, '_> {
                 let mut options = options.filter_map(|(e, s)| Some((e, s.prop("headers")?)));
                 if let Some((exact, headers)) = options.next() {
                     let all = sent(&headers).map(|shape| shape.entries());
-                    let all = all.into_iter().flatten();
-                    let all = all.filter(|(name, _)| builtin::identity(name));
-                    keys.extend(all.map(|(name, v)| (name, v, exact && headers.exact)));
+                    let all = all
+                        .into_iter()
+                        .flatten()
+                        .filter(|(name, v)| builtin::identity(name) && v.missing() != Some(true));
+                    let doubted =
+                        |name: &str| sent(&headers).is_some_and(|shape| shape.is_doubted(name));
+                    keys.extend(all.map(|(name, v)| {
+                        let always = exact && headers.exact && !doubted(&name);
+                        (name, v, always)
+                    }));
                 }
             }
             false => {
@@ -198,18 +205,115 @@ impl<'a> Engine<'a, '_, '_> {
             overlay(&shape, options);
         }
         // It keeps a copy, so later writes to the given object do not arrive.
-        if let Some(headers) = shape.prop("headers") {
-            if let Val::Object(Kind::Literal(given)) = &headers.val {
-                let copy = self.shape();
-                given.copy_to(&copy);
-                let val = Val::Object(Kind::Literal(copy));
-                shape.put("headers".into(), Arg { val, ..headers });
-            }
-        }
+        let given = match shape.prop("headers") {
+            None if shape.is_open() => Some(Arg::unknown()),
+            given => given,
+        };
+        let id = format!("{}:{}::headers", call.link.at(), call.link.column);
+        let headers = self.headers_of(given.as_ref(), id);
+        shape.put("headers".into(), headers);
         let mut out = call.plain();
         out.val = Val::Object(Kind::Request(shape));
         out.exact = true;
         Ok(out)
+    }
+}
+
+impl<'a> Engine<'a, '_, '_> {
+    /// `new Headers(init)`: a copy with names in lower case.
+    pub(super) fn headers_of(&mut self, init: Option<&Arg<'a>>, id: String) -> Arg<'a> {
+        let own = self.shape();
+        let none = Arg::new(Val::Undefined);
+        let init = init.unwrap_or(&none);
+        let pairs = self.every_item(init);
+        let pairs = pairs.map(|all| {
+            let part = |entry: &Arg<'a>, at| self.element_at(entry, at);
+            let all = all.iter().map(|entry| (part(entry, 0).val, part(entry, 1)));
+            all.collect::<Vec<_>>()
+        });
+        match (&init.val, pairs) {
+            (Val::Undefined, _) => {}
+            (Val::Object(Kind::Literal(from) | Kind::Headers(from)), _) => {
+                if from.is_open() {
+                    own.publish();
+                }
+                for name in from.names() {
+                    let value = from.prop(&name).filter(|_| !from.has_getter(&name));
+                    let to: Rc<str> = name.to_ascii_lowercase().into();
+                    if !init.exact || from.is_doubted(&name) {
+                        own.doubt(&to);
+                    }
+                    own.put(to, value.unwrap_or_else(Arg::unknown));
+                }
+                own.mix(init.fresh.iter().cloned());
+            }
+            (_, Some(pairs)) => {
+                for (name, value) in pairs {
+                    match name {
+                        Val::Str(name) => own.put(name.to_ascii_lowercase().into(), value),
+                        _ => own.publish(),
+                    }
+                }
+            }
+            _ => {
+                own.publish();
+                own.mix(init.sources());
+            }
+        }
+        Arg::object(Kind::Headers(own), id, Home::Local)
+    }
+
+    /// A method of the headers of a request.
+    pub(super) fn headers(
+        &mut self,
+        call: &Call<'a>,
+        shape: &Rc<Shape<'a>>,
+        cx: &Cx,
+    ) -> Result<Arg<'a>> {
+        let name: Option<Rc<str>> = match call.arg(0).map(|a| &a.val) {
+            Some(Val::Str(name)) => Some(name.to_ascii_lowercase().into()),
+            _ => None,
+        };
+        let exact = call.recv.as_ref().is_some_and(|r| r.exact);
+        let known = |shape: &Shape<'a>, name: &str| match shape.prop(name) {
+            None if shape.is_open() => Arg::unknown(),
+            None => Arg::new(Val::Undefined),
+            Some(value) => value,
+        };
+        if call.name == "get" {
+            self.builtin(call, Method::Read, "mutation.collection", cx)?;
+            let value = name.map_or_else(Arg::unknown, |name| known(shape, &name));
+            return Ok(value);
+        }
+        if !matches!(call.name.as_str(), "set" | "append" | "delete") {
+            return self.builtin(call, Method::Read, "mutation.collection", cx);
+        }
+        let certain = exact && self.certain(shape, cx);
+        self.epoch += 1;
+        let mut value = call.arg(1).cloned().unwrap_or_else(Arg::unknown);
+        value.fresh.extend(self.path.written());
+        match (name, call.name.as_str()) {
+            (None, _) => {
+                shape.blur();
+                shape.mix(call.args.iter().flat_map(Arg::sources).collect::<Vec<_>>());
+            }
+            (Some(name), "delete") if certain => shape.forget(&name),
+            (Some(name), "delete") => shape.remove(&name, false),
+            (Some(name), action) => {
+                let old = known(shape, &name);
+                if action == "append" && old.missing() != Some(true) {
+                    // Both texts are sent.
+                    value.fresh.extend(old.sources());
+                    let fixed = old.constant() && value.constant();
+                    value.val = match fixed {
+                        true => Val::Object(Kind::Builtin),
+                        false => Val::Unknown,
+                    };
+                }
+                shape.write(name, value, certain);
+            }
+        }
+        self.builtin(call, Method::Collection, "mutation.collection", cx)
     }
 }
 
@@ -235,7 +339,9 @@ const OPTIONS: &[&str] = &[
 /// The options in an argument of a request.
 fn sent<'s, 'a>(value: &'s Arg<'a>) -> Option<&'s Rc<Shape<'a>>> {
     match &value.val {
-        Val::Object(Kind::Literal(shape) | Kind::Request(shape)) => Some(shape),
+        Val::Object(Kind::Literal(shape) | Kind::Request(shape) | Kind::Headers(shape)) => {
+            Some(shape)
+        }
         _ => None,
     }
 }

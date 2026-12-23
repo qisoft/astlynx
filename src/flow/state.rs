@@ -433,7 +433,7 @@ impl<'a> Engine<'a, '_, '_> {
         if let Some(private) = name.strip_prefix('#') {
             for node in class.unit.sem.nodes().iter() {
                 if let AstKind::PrivateFieldExpression(p) = node.kind() {
-                    if class.class.span.contains_inclusive(p.span) && p.field.name == private {
+                    if p.field.name == private && declares(&class.unit, node.id(), class, name) {
                         let mut row = self.use_at(&class.unit, node.id(), p.field.span.start);
                         row.initial = !fixed && initializes(&class.unit, node.id(), &p.object);
                         uses.rows.push(row);
@@ -774,6 +774,22 @@ fn fixed_value(value: &Arg, frozen: bool) -> bool {
         }
         v => plain(v),
     }
+}
+
+/// The private name at this node is the one of the class. An inner class can have
+/// its own under the same name.
+fn declares<'a>(unit: &Unit<'a>, node: NodeId, class: &ClassRef, name: &str) -> bool {
+    let around = unit.sem.nodes().ancestor_kinds(node);
+    let mut around = around.filter_map(|kind| match kind {
+        AstKind::Class(c) => Some(c),
+        _ => None,
+    });
+    let own = |c: &'a Class<'a>| {
+        let mut items = c.body.body.iter();
+        items.any(|i| i.property_key().is_some_and(|key| unit.key(key) == name))
+    };
+    let owner = around.find(|c| own(c));
+    owner.is_some_and(|c| c.span == class.class.span)
 }
 
 /// The code of a constructor itself uses its own object. A function inside

@@ -66,7 +66,9 @@ def cold(runner, case):
 
 def sites(runner, case):
     _, text = runner.run(["callers", case["name"], "--from", case["file"], "--json", "--limit", "500"])
-    return sorted({f"{r['path']}:{r['line']}" for r in json.loads(text)["items"]})
+    found = json.loads(text)
+    rows = sorted(f"{r['path']}:{r['line']}:{r['column']}" for r in found["items"])
+    return {"sites": rows, "cut": bool(found.get("truncated"))}
 
 
 def main():
@@ -108,8 +110,11 @@ def main():
                 size = sum(f.stat().st_size for f in r.home.rglob("*") if f.is_file())
                 out[name]["disk_mib"] = round(size / 2**20)
             first = next(iter(answers.values()))
-            out["same_callers"] = all(a == first for a in answers.values())
-            out["caller_sites"] = {n: sum(map(len, a)) for n, a in answers.items()}
+            same = all(a == first for a in answers.values())
+            # Equal parts of two longer lists prove nothing.
+            cut = any(c["cut"] for a in answers.values() for c in a)
+            out["same_callers"] = "inconclusive" if same and cut else same
+            out["caller_sites"] = {n: sum(len(c["sites"]) for c in a) for n, a in answers.items()}
             report[root.name] = out
         finally:
             for r in runners.values():

@@ -18,6 +18,7 @@ mod builtin;
 mod calls;
 mod candidates;
 pub(crate) mod card;
+mod carry;
 mod control;
 mod copies;
 mod either;
@@ -25,6 +26,7 @@ mod enter;
 mod expr;
 mod items;
 mod library;
+mod loops;
 mod members;
 mod names;
 mod promise;
@@ -39,7 +41,7 @@ mod unit;
 mod value;
 mod walk;
 use control::{Exit, Label, Path};
-pub(crate) use shape::{Point, Shape};
+pub(crate) use shape::{Lock, Point, Shape};
 pub(crate) use summary::label;
 pub(crate) use unit::{Pool, Unit, Units};
 pub(crate) use value::*;
@@ -246,6 +248,8 @@ pub(crate) struct Step {
     /// Groups of steps without a fixed order, with the member it belongs to:
     /// the calls of a promise list, or the rounds of a loop.
     pub groups: Vec<(usize, usize)>,
+    /// The round or the later call that it belongs to.
+    pub era: usize,
     pub data: Map<String, Value>,
 }
 impl Step {
@@ -407,6 +411,8 @@ struct Outcome<'a> {
     refuses: (bool, Option<Fate>),
     /// Promises and groups of steps that nobody has waited for.
     pending: Vec<(Vec<String>, usize)>,
+    /// What it does with promises of the caller, before which of its steps.
+    touches: Vec<(usize, carry::Touch)>,
     /// Set while no recorded walk has reached them.
     quiet: Cell<bool>,
 }
@@ -455,8 +461,11 @@ pub(crate) struct Engine<'a, 'g, 'db> {
     /// of steps before each of them.
     risks: Vec<usize>,
     pending: Vec<Pending>,
+    touches: Vec<(usize, carry::Touch)>,
     /// Promises that had already rejected when the walk got them.
     rejected: HashSet<String>,
+    /// What went into a storage without a shape of its own, by its identity.
+    poured: HashMap<String, BTreeSet<String>>,
     /// Functions that replace members of an object, by its identity.
     replaced: HashMap<(String, String), Arg<'a>>,
     /// Literals of the walk. They can refer to each other.
@@ -531,7 +540,9 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
             overlaps: false,
             risks: vec![],
             pending: vec![],
+            touches: vec![],
             rejected: HashSet::new(),
+            poured: HashMap::new(),
             replaced: HashMap::new(),
             shapes: vec![],
             descendants: HashMap::new(),
@@ -763,6 +774,7 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
             returned: false,
             promises: BTreeMap::new(),
             groups: vec![],
+            era: self.here.era,
             data: Map::new(),
         });
         self.steps.last_mut()
@@ -782,6 +794,7 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
         let handed = std::mem::take(&mut self.handed);
         let risks = std::mem::take(&mut self.risks);
         let pending = std::mem::take(&mut self.pending);
+        let touches = std::mem::take(&mut self.touches);
         self.silent += 1;
         let result = work(self);
         self.silent -= 1;
@@ -793,6 +806,7 @@ impl<'a, 'g, 'db> Engine<'a, 'g, 'db> {
         self.handed = handed;
         self.risks = risks;
         self.pending = pending;
+        self.touches = touches;
         result
     }
 
