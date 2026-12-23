@@ -10,6 +10,7 @@
 "fs.writeFileSync" = "fs.write"
 "Date.now" = "time"
 "crypto.getRandomValues" = "random"
+"crypto.randomUUID" = "random"
 "globalThis.crypto.getRandomValues" = "random"
 "window.crypto.getRandomValues" = "random"
 "self.crypto.getRandomValues" = "random"

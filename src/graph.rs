@@ -47,7 +47,7 @@ impl Graph<'_> {
 
     // When candidates can be discarded or expanded, let the visitor stop at
     // the first extra output row instead of limiting the input candidates.
-    fn visit_rows(
+    pub(crate) fn visit_rows(
         &self,
         kind: &str,
         name: &str,
@@ -56,7 +56,13 @@ impl Graph<'_> {
         limit: Option<usize>,
         mut visit: impl FnMut(Value) -> Result<bool>,
     ) -> Result<()> {
-        let mut sql=String::from("SELECT path,line,col,name,owner,detail FROM facts t JOIN blobs b ON b.seq=t.blob JOIN files f ON f.blob=b.id WHERE f.root=?1 AND kind=?2");
+        // Without a file the facts of the name come first. The planner may
+        // otherwise look for them in one file after another.
+        let join = match scope.is_none() && directory.is_none() {
+            true => "CROSS JOIN",
+            false => "JOIN",
+        };
+        let mut sql=format!("SELECT path,line,col,name,owner,detail FROM facts t {join} blobs b ON b.seq=t.blob {join} files f ON f.blob=b.id WHERE f.root=?1 AND kind=?2");
         if !name.is_empty() {
             sql.push_str(" AND name=?3")
         } else {
@@ -154,6 +160,7 @@ impl Graph<'_> {
         let file = strv(q, "file");
         ensure!(
             !name.is_empty()
+                || q.get("saved").is_some()
                 || matches!(
                     op,
                     "symbols" | "imports" | "diagnostics" | "types" | "implementations"
@@ -172,6 +179,7 @@ impl Graph<'_> {
                         | "callees"
                         | "path"
                         | "explain"
+                        | "inspect"
                         | "effects"
                         | "purity"
                         | "determinism"
@@ -209,7 +217,13 @@ impl Graph<'_> {
             "callers" | "impact" | "callees" => {
                 return edges::Edges::new(self).query(q, file.as_deref(), limit);
             }
-            "path" | "explain" => return self.trace(q, file, limit),
+            "inspect" => {
+                return match q.get("saved") {
+                    Some(saved) => self.compare(q, file, saved, limit),
+                    None => self.inspect(q, file, limit),
+                }
+            }
+            "path" | "explain" => return self.trace(q, file, None, limit),
             "effects" | "purity" | "determinism" | "idempotence" | "transactions"
             | "invariants" => return self.effects(name, None, file, false, None),
             _ => bail!("unsupported operation {op}"),
@@ -263,6 +277,10 @@ impl Graph<'_> {
         }
         let mut deps = BTreeSet::new();
         let mut queue = VecDeque::from([(name.to_owned(), Vec::<Value>::new(), file.clone())]);
+        // Functions reached again by another path. They follow once every
+        // function was seen, so that they never hide a kind of effect.
+        let mut repeats = VecDeque::new();
+        let mut repeats_omitted = 0;
         let mut events = vec![];
         let mut expanded = BTreeSet::new();
         let mut truncated = false;
@@ -276,15 +294,33 @@ impl Graph<'_> {
                 &mut events,
             );
         }
-        while let Some((symbol, mut chain, bound)) = queue.pop_front() {
-            if expanded.len() >= 256 || events.len() >= 256 || chain.len() > 32 {
-                truncated = true;
+        let mut visits = 0;
+        let mut replayed = false;
+        loop {
+            let (again, (symbol, mut chain, bound)) = match queue.pop_front() {
+                Some(next) => (false, next),
+                None => match repeats.pop_front() {
+                    Some(next) => (true, next),
+                    None => break,
+                },
+            };
+            visits += 1;
+            if visits > 512 || expanded.len() >= 256 || events.len() >= 256 || chain.len() > 32 {
+                if again || replayed {
+                    repeats_omitted += 1 + repeats.len() + queue.len();
+                } else {
+                    truncated = true;
+                }
                 break;
             }
+            replayed |= again;
             deps.insert(symbol.clone());
             let module = project_only && symbol == "<module>" && chain.is_empty();
+            let start = trace.as_ref().and_then(|t| t.start.clone());
             let defs = if module {
                 vec![json!({"path":bound,"name":symbol})]
+            } else if let Some(start) = start.filter(|_| chain.is_empty()) {
+                vec![start]
             } else {
                 self.rows("definitions", &symbol, bound.as_deref().map(|p| (p, "")), 2)?
             };
@@ -299,7 +335,10 @@ impl Graph<'_> {
                     continue;
                 }
             }
-            if !expanded.insert((symbol.clone(), strv(d, "path").to_owned())) {
+            if !expanded.insert((symbol.clone(), strv(d, "path").to_owned())) && !again {
+                if trace.is_none() {
+                    repeats.push_back((symbol, chain, bound));
+                }
                 continue;
             }
             if let Some(trace) = trace.as_deref_mut() {
@@ -321,7 +360,18 @@ impl Graph<'_> {
             } else {
                 vec![]
             };
+            let mut annotations = std::collections::HashMap::new();
+            if self.family(strv(d, "path")) == Some("ecmascript") {
+                let facts = self.rows("behavior", "", scope, 257)?;
+                truncated |= facts.len() > 256;
+                for meta in facts {
+                    let pos = (meta["line"].as_u64(), meta["column"].as_u64());
+                    annotations.insert(pos, serde_json::from_str::<Value>(strv(&meta, "detail"))?);
+                }
+            }
             for kind in [
+                "boundary",
+                "parameter_call",
                 "effect",
                 "model",
                 "diagnostics",
@@ -335,7 +385,11 @@ impl Graph<'_> {
                 }
                 for site in rows.into_iter().take(256) {
                     if events.len() >= 256 || queue.len() >= 512 {
-                        truncated = true;
+                        if again {
+                            repeats_omitted += 1;
+                        } else {
+                            truncated = true;
+                        }
                         break;
                     }
                     let mut target = strv(&site, "name");
@@ -343,6 +397,24 @@ impl Graph<'_> {
                     let expr = strv(&site, "detail");
                     let mut path = chain.clone();
                     path.push(json!({"from":symbol,"via":expr,"path":site["path"],"line":site["line"],"column":site["column"]}));
+                    if let Some(meta) =
+                        annotations.get(&(site["line"].as_u64(), site["column"].as_u64()))
+                    {
+                        let step = path.last_mut().unwrap();
+                        for key in ["scope", "target", "timing", "condition"] {
+                            if let Some(v) = meta.get(key) {
+                                step[key] = v.clone();
+                            }
+                        }
+                        if meta["array_mutator"] == true && kind == "calls" {
+                            events.push(json!({"kind":"mutation.array","chain":path,"evidence":"inferred","reason":"array parameter mutator"}));
+                            continue;
+                        }
+                    }
+                    if matches!(kind, "parameter_call" | "boundary") {
+                        events.push(json!({"kind":if kind=="parameter_call"{"dispatch"}else{"factory"},"chain":path,"evidence":"unknown","reason":if kind=="parameter_call"{"parameter callback"}else{"factory result not resolved"}}));
+                        continue;
+                    }
                     if !matches!(kind, "calls" | "imported") {
                         events.push(json!({"kind":target,"chain":path,"evidence":match kind{"effect"=>"proven","model"=>"inferred",_=>"unknown"},"reason":"syntax at site only; execution and visibility unproven"}));
                         continue;
@@ -379,6 +451,10 @@ impl Graph<'_> {
                                     .is_none_or(|m| m.package.meta.resolver != "node")
                             {
                                 events.push(json!({"kind":"unresolved","chain":path,"evidence":"unknown","reason":"unresolved language import"}));
+                                continue;
+                            }
+                            if again {
+                                repeats_omitted += 1;
                                 continue;
                             }
                             let default = !self
@@ -455,79 +531,27 @@ impl Graph<'_> {
                 count <= 1
             });
         }
-        let has = |names: &[&str]| events.iter().any(|e| names.contains(&strv(e, "kind")));
+        let kinds: BTreeSet<&str> = events
+            .iter()
+            .filter(|e| {
+                let local = e["chain"]
+                    .as_array()
+                    .and_then(|c| c.last())
+                    .is_some_and(|s| s["scope"] == "local");
+                !(local && strv(e, "kind").starts_with("mutation."))
+            })
+            .map(|e| strv(e, "kind"))
+            .collect();
         let contract = if request.is_some() {
             &Value::Null
         } else {
             &self.config["contracts"][name]
         };
-        let mut conflicts = vec![];
-        let mut properties = json!({});
-        for (property, reason) in [
-            (
-                "purity",
-                if has(&[
-                    "db.write",
-                    "network",
-                    "fs.write",
-                    "event",
-                    "mutation.increment",
-                    "mutation.assign",
-                    "mutation.compound",
-                    "db.read",
-                    "fs.read",
-                    "time",
-                    "random",
-                    "error",
-                ]) {
-                    Some("possible observable effect or local mutation")
-                } else {
-                    None
-                },
-            ),
-            (
-                "determinism",
-                if has(&["time", "random", "network", "fs.read", "db.read"]) {
-                    Some("depends on external state")
-                } else {
-                    None
-                },
-            ),
-            (
-                "idempotence",
-                if has(&["mutation.increment", "mutation.compound", "event"]) {
-                    Some("repetition may accumulate or emit again")
-                } else {
-                    None
-                },
-            ),
-            (
-                "transactions",
-                if has(&["transaction"]) {
-                    Some("transaction API present; coverage unverified")
-                } else {
-                    None
-                },
-            ),
-            (
-                "invariants",
-                if has(&["invariant.check"]) {
-                    Some("assertion present; enforcement depends on runtime and control flow")
-                } else {
-                    None
-                },
-            ),
-        ] {
-            let claim = &contract[property];
-            let conflict = !matches!(property, "transactions" | "invariants")
-                && claim == true
-                && reason.is_some();
-            if conflict {
-                conflicts.push(property)
-            }
-            properties[property] = json!({"evidence":if !claim.is_null(){"declared"}else if reason.is_some(){"inferred"}else{"unknown"},"declared":claim,"risk":reason,"possible_conflict":conflict});
-        }
+        let (properties, conflicts) = properties(&kinds, contract);
         let mut result = json!({"name":name,"effects":events,"properties":properties,"possible_conflicts":conflicts,"truncated":truncated,"cached":false,"scope":"Syntax only. Chains inferred from paths and spelling. No proof of reachability, purity, atomicity or repeat safety."});
+        if repeats_omitted > 0 {
+            result["repeated_paths_omitted"] = json!(repeats_omitted);
+        }
         // A lockfile alone cannot detect an in-place package edit or a pnpm
         // symlink change. Re-resolve on demand and share immutable units only.
         if libraries.attempted {
@@ -556,6 +580,73 @@ impl Graph<'_> {
         )?;
         Ok(result)
     }
+}
+/// Risks that the observed effect kinds suggest, compared with the contract.
+pub(crate) fn properties(kinds: &BTreeSet<&str>, contract: &Value) -> (Value, Vec<&'static str>) {
+    let has = |names: &[&str]| names.iter().any(|n| kinds.contains(n));
+    let writes = kinds.iter().any(|k| k.starts_with("mutation."));
+    let outside = &[
+        "db.read",
+        "db.write",
+        "error",
+        "event",
+        "fs.read",
+        "fs.write",
+        "navigation",
+        "network",
+        "process",
+        "random",
+        "storage.read",
+        "storage.write",
+        "time",
+        "timer",
+    ];
+    let mut conflicts = vec![];
+    let mut properties = json!({});
+    for (property, reason) in [
+        (
+            "purity",
+            match writes || outside.iter().any(|k| *k != "error" && kinds.contains(k)) {
+                true => Some("possible observable effect or mutation"),
+                false => has(&["error"]).then_some("can throw"),
+            },
+        ),
+        (
+            "determinism",
+            has(&[
+                "time",
+                "random",
+                "network",
+                "fs.read",
+                "db.read",
+                "storage.read",
+            ])
+            .then_some("depends on external state"),
+        ),
+        (
+            "idempotence",
+            has(&["mutation.increment", "mutation.compound", "event"])
+                .then_some("repetition may accumulate or emit again"),
+        ),
+        (
+            "transactions",
+            has(&["transaction"]).then_some("transaction API present; coverage unverified"),
+        ),
+        (
+            "invariants",
+            has(&["invariant.check"])
+                .then_some("assertion present; enforcement depends on runtime and control flow"),
+        ),
+    ] {
+        let claim = &contract[property];
+        let conflict =
+            !matches!(property, "transactions" | "invariants") && claim == true && reason.is_some();
+        if conflict {
+            conflicts.push(property)
+        }
+        properties[property] = json!({"evidence":if !claim.is_null(){"declared"}else if reason.is_some(){"inferred"}else{"unknown"},"declared":claim,"risk":reason,"possible_conflict":conflict});
+    }
+    (properties, conflicts)
 }
 pub(crate) fn key(d: &Value) -> String {
     format!("{}@{}:{}", strv(d, "name"), d["line"], d["column"])

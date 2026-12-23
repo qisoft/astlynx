@@ -30,7 +30,11 @@ a narrower scope such as `definitions ROOT NAME --from FILE` if needed.
 - `impact` runs the existing inferred graph query scoped to the saved file
   and name. With `--cross-check`, the text scan uses the saved symbol name.
   If that file contains multiple declarations with the same name,
-  the graph cannot separate them and the request fails.
+  the graph cannot separate them and the request fails. `inspect --handle`
+  keeps the exact position and works in that case.
+- `inspect --compare` takes the handle of a card after its files changed.
+  It is the only read that accepts an older generation. See
+  [inspect](inspect.md#limits-and-follow-ups).
 - `rename` requests an [LSP preview](rename.md) at the saved declaration.
   Astlynx converts the byte column to UTF-16 and checks that the provider
   edits that exact identifier. A successful preview leaves source files

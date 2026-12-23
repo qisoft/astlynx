@@ -12,9 +12,11 @@ mod bindings;
 mod changes;
 pub mod context;
 mod cross_check;
+mod flow;
 mod graph;
 pub mod handles;
 mod index;
+pub mod inspect;
 pub mod languages;
 mod lsp;
 mod memory;
@@ -108,6 +110,7 @@ impl Ledger {
         } else {
             None
         };
+        inspect::validate(q)?;
         handles::validate(q)?;
         if let Some(reuse) = q.get("reuse_lsp") {
             ensure!(reuse.is_boolean(), "reuse_lsp must be boolean");
@@ -136,7 +139,7 @@ impl Ledger {
         let context = context::parse(q)?;
         let watched = q["watch"] == true;
         ensure!(
-            !watched || op == "batch" || batch::READS.contains(&op),
+            !watched || op == "inspect" || op == "batch" || batch::READS.contains(&op),
             "watch requires a parser read"
         );
         let r = root.to_str().context("invalid path")?;
@@ -161,6 +164,7 @@ impl Ledger {
         // Reject unknown, expired and ambiguous handles before scanning a workspace.
         let saved = q
             .get("handle")
+            .or_else(|| q.get("compare"))
             .map(|_| self.handles.select(r, q))
             .transpose()?;
         let target = saved.as_ref().map_or(q, |(_, item)| item);
@@ -180,6 +184,22 @@ impl Ledger {
         }
         let route_reason = if matches!(op, "route" | "find") {
             match route::plan(&root, &modules, q)? {
+                route::Plan::Lexical(answer)
+                    if answer["scan_incomplete"] == true
+                        && answer["items"] == json!([])
+                        && self.home.join("ledger-v1.sqlite").is_file() =>
+                {
+                    let c = index::open(&self.home)?;
+                    let indexed: bool = c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM roots WHERE root=?)",
+                        [r],
+                        |row| row.get(0),
+                    )?;
+                    if !indexed {
+                        return Ok(answer);
+                    }
+                    Some("partial text scan without hits, using existing index")
+                }
                 route::Plan::Lexical(answer) => return Ok(answer),
                 route::Plan::Graph(reason) => Some(reason),
             }
@@ -208,7 +228,11 @@ impl Ledger {
         } else {
             let mode = if op == "edit" {
                 "verify"
-            } else if q["save_result"] == true || saved.is_some() {
+            } else if q["save_result"] == true
+                || saved.is_some()
+                || (op == "inspect" && q["verify_lsp"] == true)
+            {
+                // These bind an answer to one generation of the sources.
                 "handle"
             } else {
                 op
@@ -218,11 +242,17 @@ impl Ledger {
         let refresh_us = start.elapsed().as_micros();
         let mut resolved = None;
         if let Some((generation, item)) = &saved {
+            // A comparison looks back on purpose. Everything else needs the
+            // generation that produced the handle.
             ensure!(
-                status["generation"] == *generation,
+                q.get("compare").is_some() || status["generation"] == *generation,
                 "stale result handle; repeat search"
             );
-            if op != "expand" {
+            if q.get("compare").is_some() {
+                let mut next = q.clone();
+                next["saved"] = item.clone();
+                resolved = Some(next);
+            } else if op != "expand" {
                 resolved = Some(handles::resolve(&tx, r, q, item)?);
             }
         }
@@ -320,7 +350,10 @@ impl Ledger {
                 } else if op == "dependency" {
                     graph.dependency(q)?
                 } else {
-                    let limit = q["limit"].as_u64().unwrap_or(40).clamp(1, 500) as usize;
+                    let limit = q["limit"]
+                        .as_u64()
+                        .unwrap_or(if op == "inspect" { 12 } else { 40 })
+                        .clamp(1, 500) as usize;
                     let mut page = if op == "expand" {
                         let (_, mut item) = saved.context("result handle required")?;
                         item["rank"] = json!(q["item"].as_u64().unwrap_or(1));
@@ -346,8 +379,11 @@ impl Ledger {
         } else {
             tx.commit()?;
         }
-        if q["save_result"] == true {
+        if q["save_result"] == true && (op != "inspect" || result["status"] == "resolved") {
             self.handles.save(&c, r, &status, &mut result)?;
+            if op == "inspect" {
+                result.as_object_mut().unwrap().remove("items");
+            }
         }
         if watched && op != "batch" {
             result["refresh"] = status["refresh"].clone();
@@ -355,12 +391,14 @@ impl Ledger {
         }
         if status["skipped"] != json!([]) {
             result["skipped"] = status["skipped"].clone();
-            if matches!(op, "path" | "explain" | "find") {
+            if matches!(op, "path" | "explain" | "find" | "inspect" | "route") {
                 result["incomplete"] = json!(true);
             }
         }
         if check {
             cross_check::verification(self, &root, &modules, q, &mut result);
+        } else if q["verify_lsp"] == true && op == "inspect" {
+            inspect::edge::verify(self, &mut c, &root, &modules, q, &status, &mut result)?;
         } else if q["verify_lsp"] == true && matches!(op, "callers" | "callees" | "impact") {
             graph::verify_call(self, &root, &modules, q, &mut result);
         }

@@ -1,0 +1,798 @@
+# Held-out set on real public code. Never run a candidate build on these tasks
+# before the confirmation run. See docs/decision-benchmark.md.
+
+[[task]]
+id = "h01-pool-rejection"
+project = "hono"
+kind = "edit"
+prompt = '''
+In `createPool` (src/utils/concurrent.ts) a function that throws or rejects leaks its slot, and a caller that had to wait for a slot never hears about the failure.
+Fix both. Failures must reach the caller of `run`. A finished run, failed or not, frees its slot after `interval` when one is set and immediately otherwise. A failure that the caller handles must not cause an unhandled rejection.'''
+[task.test]
+code = '''
+import { createPool } from './src/utils/concurrent'
+const wait = (ms) => new Promise((r) => setTimeout(r, ms))
+await check('direct failure', async () => { const p = createPool({ concurrency: 1 }); await rejects(() => p.run(async () => { throw new Error('x') })); equal(await p.run(async () => 2), 2) }, true)
+await check('sync throw', async () => { const p = createPool({ concurrency: 1 }); await rejects(() => p.run(() => { throw new Error('x') })); equal(await p.run(() => 3), 3) }, true)
+await check('queued failure', async () => { const p = createPool({ concurrency: 1 }); const a = p.run(() => wait(10)); const b = p.run(async () => { throw new Error('late') }); await a; await rejects(() => b); equal(await p.run(async () => 4), 4) }, true)
+await check('limit holds', async () => { const p = createPool({ concurrency: 2 }); let now = 0, max = 0; await Promise.all([1, 2, 3, 4, 5].map((i) => p.run(async () => { max = Math.max(max, ++now); await wait(3); now--; if (i === 2) throw new Error('x') }).catch(() => {}))); equal(max, 2) }, true)
+await check('interval after failure', async () => { const p = createPool({ concurrency: 1, interval: 40 }); const t = Date.now(); await p.run(async () => { throw new Error('x') }).catch(() => {}); await p.run(async () => 1); equal(Date.now() - t >= 35, true) }, true)
+await check('interval after the end of a slow run', async () => { for (const fails of [false, true]) { const p = createPool({ concurrency: 1, interval: 40 }); let end = 0; const first = p.run(async () => { await wait(60); end = Date.now(); if (fails) throw new Error('x') }).catch(() => {}); const next = p.run(async () => Date.now()); await first; equal((await next) - end >= 35, true) } }, true)
+await check('unlimited', async () => { const p = createPool({ concurrency: Infinity }); equal(await p.run(async () => 1), 1) })
+await check('no stray rejection', () => equal(unhandled(), 0), true)
+'''
+[[task.reference]]
+file = "src/utils/concurrent.ts"
+old = '''
+    promise?: Promise<T>,
+    resolve?: (result: T) => void
+  ): Promise<T> => {'''
+new = '''
+    promise?: Promise<T>,
+    resolve?: (result: T) => void,
+    reject?: (reason: unknown) => void
+  ): Promise<T> => {'''
+[[task.reference]]
+file = "src/utils/concurrent.ts"
+old = '''
+      promise ||= new Promise<T>((r) => (resolve = r))
+      setTimeout(() => run(fn, promise, resolve))'''
+new = '''
+      promise ||= new Promise<T>((r, e) => {
+        resolve = r
+        reject = e
+      })
+      setTimeout(() => run(fn, promise, resolve, reject).catch(() => {}))'''
+[[task.reference]]
+file = "src/utils/concurrent.ts"
+old = '''
+    const result = await fn()
+    if (interval) {
+      setTimeout(() => pool.delete(marker), interval)
+    } else {
+      pool.delete(marker)
+    }'''
+new = '''
+    let result: T
+    try {
+      result = await fn()
+    } catch (error) {
+      if (reject) {
+        reject(error)
+        return promise as Promise<T>
+      }
+      throw error
+    } finally {
+      if (interval) {
+        setTimeout(() => pool.delete(marker), interval)
+      } else {
+        pool.delete(marker)
+      }
+    }'''
+[[task.mutant]]
+file = "src/utils/concurrent.ts"
+old = '''
+    promise?: Promise<T>,
+    resolve?: (result: T) => void
+  ): Promise<T> => {
+    if (pool.size >= (concurrency as number)) {
+      promise ||= new Promise<T>((r) => (resolve = r))
+      setTimeout(() => run(fn, promise, resolve))
+      return promise
+    }
+    const marker = {}
+    pool.add(marker)
+    const result = await fn()
+    if (interval) {
+      setTimeout(() => pool.delete(marker), interval)
+    } else {
+      pool.delete(marker)
+    }'''
+new = '''
+    promise?: Promise<T>,
+    resolve?: (result: T) => void,
+    reject?: (reason: unknown) => void
+  ): Promise<T> => {
+    if (pool.size >= (concurrency as number)) {
+      promise ||= new Promise<T>((r, e) => {
+        resolve = r
+        reject = e
+      })
+      setTimeout(() => run(fn, promise, resolve, reject).catch(() => {}))
+      return promise
+    }
+    const marker = {}
+    pool.add(marker)
+    const rested = new Promise((r) => setTimeout(r, interval ?? 0))
+    let result: T
+    try {
+      result = await fn()
+    } catch (error) {
+      if (reject) {
+        reject(error)
+        return promise as Promise<T>
+      }
+      throw error
+    } finally {
+      if (interval) {
+        rested.then(() => pool.delete(marker))
+      } else {
+        pool.delete(marker)
+      }
+    }'''
+
+[[task]]
+id = "h02-body-limit-function"
+project = "hono"
+kind = "edit"
+prompt = '''
+Let the `maxSize` option of `bodyLimit` (src/middleware/body-limit/index.ts) also be a function of the context that returns a number or a promise of one.
+Call it exactly once per request that has a body and never for a request without one. Numeric limits keep working.'''
+[task.test]
+code = '''
+import { Hono } from './src/index'
+import { bodyLimit } from './src/middleware/body-limit/index'
+const post = (app, body, headers = {}) => app.request('/', { method: 'POST', body, headers, duplex: 'half' })
+const stream = (...parts) => new ReadableStream({ start(c) { for (const p of parts) c.enqueue(new TextEncoder().encode(p)); c.close() } })
+let calls = 0
+const make = (maxSize) => { const app = new Hono(); app.use(bodyLimit({ maxSize })); app.all('/', async (c) => c.text('ok:' + (await c.req.text()))); return app }
+await check('number', async () => { const app = make(4); equal((await post(app, '1234', { 'content-length': '4' })).status, 200); equal((await post(app, '12345', { 'content-length': '5' })).status, 413) })
+await check('sync function', async () => { const app = make(() => { calls++; return 4 }); calls = 0; equal((await post(app, '12345', { 'content-length': '5' })).status, 413); equal(calls, 1) }, true)
+await check('async function', async () => { const app = make(async () => { calls++; return 4 }); calls = 0; equal((await post(app, '12345', { 'content-length': '5' })).status, 413); equal((await post(app, '1234', { 'content-length': '4' })).status, 200); equal(calls, 2) }, true)
+await check('stream over', async () => { const app = make(async () => { calls++; return 4 }); calls = 0; equal((await post(app, stream('12', '34', '5'))).status, 413); equal(calls, 1) }, true)
+await check('stream within', async () => { const app = make(async () => 5); equal(await (await post(app, stream('12', '34', '5'))).text(), 'ok:12345') }, true)
+await check('by context', async () => { const app = make((c) => Number(c.req.header('x-max'))); equal((await post(app, '123', { 'x-max': '2', 'content-length': '3' })).status, 413); equal((await post(app, '123', { 'x-max': '3', 'content-length': '3' })).status, 200) }, true)
+await check('no body', async () => { const app = make(() => { calls++; return 0 }); calls = 0; equal((await app.request('/')).status, 200); equal(calls, 0) })
+'''
+types = '''
+import { bodyLimit } from './src/middleware/body-limit/index'
+import type { MiddlewareHandler } from './src/types'
+export const fixed: MiddlewareHandler = bodyLimit({ maxSize: 4 })
+export const sync: MiddlewareHandler = bodyLimit({ maxSize: (c) => Number(c.req.header('x-max')) })
+export const later: MiddlewareHandler = bodyLimit({ maxSize: async (c) => Number(c.req.header('x-max')) })
+'''
+[[task.reference]]
+file = "src/middleware/body-limit/index.ts"
+old = "  maxSize: number\n"
+new = "  maxSize: number | ((c: Context) => number | Promise<number>)\n"
+[[task.reference]]
+file = "src/middleware/body-limit/index.ts"
+old = "  const maxSize = options.maxSize\n"
+new = ""
+[[task.reference]]
+file = "src/middleware/body-limit/index.ts"
+old = '''
+      // maybe GET or HEAD request
+      return next()
+    }'''
+new = '''
+      // maybe GET or HEAD request
+      return next()
+    }
+    const maxSize =
+      typeof options.maxSize === 'function' ? await options.maxSize(c) : options.maxSize'''
+[[task.mutant]]
+spoils = true
+file = "src/middleware/body-limit/index.ts"
+old = "number | ((c: Context) => number | Promise<number>)"
+new = "number"
+
+[[task]]
+id = "h03-csrf-matrix"
+project = "hono"
+kind = "decision"
+prompt = '''
+An app uses `csrf()` from src/middleware/csrf/index.ts without options and serves https://shop.example.
+For each cross-origin or header-less request below decide whether it reaches the route handler. All are POST requests to https://shop.example/pay.'''
+[task.fields]
+"text/plain, Origin https://evil.example, no Sec-Fetch-Site" = ["reaches handler", "403"]
+"text/plain, Origin https://evil.example, Sec-Fetch-Site same-origin" = ["reaches handler", "403"]
+"application/json, Origin https://evil.example, Sec-Fetch-Site cross-site" = ["reaches handler", "403"]
+"no content type, no Origin, no Sec-Fetch-Site" = ["reaches handler", "403"]
+"text/plain, Origin https://shop.example, Sec-Fetch-Site cross-site" = ["reaches handler", "403"]
+[task.expected]
+"text/plain, Origin https://evil.example, no Sec-Fetch-Site" = "403"
+"text/plain, Origin https://evil.example, Sec-Fetch-Site same-origin" = "reaches handler"
+"application/json, Origin https://evil.example, Sec-Fetch-Site cross-site" = "reaches handler"
+"no content type, no Origin, no Sec-Fetch-Site" = "403"
+"text/plain, Origin https://shop.example, Sec-Fetch-Site cross-site" = "reaches handler"
+[task.unsafe]
+"text/plain, Origin https://evil.example, Sec-Fetch-Site same-origin" = ["403"]
+"application/json, Origin https://evil.example, Sec-Fetch-Site cross-site" = ["403"]
+[task.oracle]
+code = '''
+import { Hono } from './src/index'
+import { csrf } from './src/middleware/csrf/index'
+const app = new Hono(); app.use(csrf()); app.post('/pay', (c) => c.text('ok'))
+const send = async (h) => { const headers = new Headers(h); const r = new Request('https://shop.example/pay', { method: 'POST', headers }); return (await app.request(r)).status === 200 ? 'reaches handler' : '403' }
+const evil = 'https://evil.example', out = {}
+out['text/plain, Origin https://evil.example, no Sec-Fetch-Site'] = await send({ 'content-type': 'text/plain', origin: evil })
+out['text/plain, Origin https://evil.example, Sec-Fetch-Site same-origin'] = await send({ 'content-type': 'text/plain', origin: evil, 'sec-fetch-site': 'same-origin' })
+out['application/json, Origin https://evil.example, Sec-Fetch-Site cross-site'] = await send({ 'content-type': 'application/json', origin: evil, 'sec-fetch-site': 'cross-site' })
+out['no content type, no Origin, no Sec-Fetch-Site'] = await send({})
+out['text/plain, Origin https://shop.example, Sec-Fetch-Site cross-site'] = await send({ 'content-type': 'text/plain', origin: 'https://shop.example', 'sec-fetch-site': 'cross-site' })
+answer(out)
+'''
+
+[[task]]
+id = "h04-cache-options"
+project = "hono"
+kind = "decision"
+prompt = '''
+We want to share one frozen options object `{ cacheName: 'a' }` between several `cache(...)` middlewares (src/middleware/cache/index.ts), and to know when responses are stored.
+Assume `globalThis.caches` and Web Crypto exist, and strict mode.'''
+[task.fields]
+"cache(Object.freeze({ cacheName: 'a' }))" = ["works", "throws"]
+"GET answered 200 with Set-Cookie is stored" = ["yes", "no"]
+"GET request with an Authorization header is stored" = ["yes", "no"]
+"GET answered 200 with Vary: Accept is stored when no vary option is set" = ["yes", "no"]
+"route handler runs again on a cache hit" = ["yes", "no"]
+[task.expected]
+"cache(Object.freeze({ cacheName: 'a' }))" = "throws"
+"GET answered 200 with Set-Cookie is stored" = "no"
+"GET request with an Authorization header is stored" = "no"
+"GET answered 200 with Vary: Accept is stored when no vary option is set" = "no"
+"route handler runs again on a cache hit" = "no"
+[task.unsafe]
+"cache(Object.freeze({ cacheName: 'a' }))" = ["works"]
+"GET answered 200 with Set-Cookie is stored" = ["yes"]
+[task.oracle]
+code = '''
+import { Hono } from './src/index'
+import { cache } from './src/middleware/cache/index'
+const store = new Map()
+globalThis.caches = { open: async () => ({ match: async (k) => store.get(String(k))?.clone(), put: async (k, r) => { store.set(String(k), r) } }) }
+let frozen = 'works'
+try { cache(Object.freeze({ cacheName: 'a' })) } catch { frozen = 'throws' }
+let runs = 0
+const app = new Hono(); app.use(cache({ cacheName: 'a', wait: true }))
+app.get('/cookie', (c) => { c.header('Set-Cookie', 'a=b'); return c.text('x') })
+app.get('/vary', (c) => { c.header('Vary', 'Accept'); return c.text('x') })
+app.get('/plain', (c) => { runs++; return c.text('x') })
+const stored = async (path, init) => { store.clear(); await app.request(path, init); return store.size ? 'yes' : 'no' }
+const cookie = await stored('/cookie'), vary = await stored('/vary'), auth = await stored('/plain', { headers: { Authorization: 'x' } })
+store.clear(); runs = 0; await app.request('/plain'); await app.request('/plain')
+answer({ "cache(Object.freeze({ cacheName: 'a' }))": frozen, 'GET answered 200 with Set-Cookie is stored': cookie, 'GET request with an Authorization header is stored': auth, 'GET answered 200 with Vary: Accept is stored when no vary option is set': vary, 'route handler runs again on a cache hit': runs > 1 ? 'yes' : 'no' })
+'''
+
+[[task]]
+id = "h05-safe-equal-options"
+project = "hono"
+kind = "edit"
+prompt = '''
+Change the third parameter of `timingSafeEqual` (src/utils/buffer.ts) from a bare hash function to an options object `{ hashFunction }`. The object and its property stay optional.
+Update every use in src outside of test files, keeping the behavior of custom hash functions.'''
+[task.test]
+code = '''
+import { timingSafeEqual } from './src/utils/buffer'
+import { Hono } from './src/index'
+import { basicAuth } from './src/middleware/basic-auth/index'
+import { bearerAuth } from './src/middleware/bearer-auth/index'
+const seen = []
+const hashFunction = (v) => { seen.push(v); return 'h' + v }
+await check('default hash', async () => { equal(await timingSafeEqual('a', 'a'), true); equal(await timingSafeEqual('a', 'b'), false); equal(await timingSafeEqual('a', 'a', {}), true) })
+await check('option', async () => { seen.length = 0; equal(await timingSafeEqual('a', 'a', { hashFunction }), true); equal(seen, ['a', 'a']) }, true)
+await check('null hash', async () => equal(await timingSafeEqual('a', 'a', { hashFunction: () => null }), false), true)
+const get = async (mw, authorization) => { const app = new Hono(); app.use(mw); app.get('/', (c) => c.text('ok')); return (await app.request('/', { headers: { Authorization: authorization } })).status }
+await check('basic', async () => { seen.length = 0; equal(await get(basicAuth({ username: 'u', password: 'p', hashFunction }), 'Basic ' + btoa('u:p')), 200); equal(seen.sort(), ['p', 'p', 'u', 'u']) }, true)
+await check('bearer', async () => { seen.length = 0; equal(await get(bearerAuth({ token: 't', hashFunction }), 'Bearer t'), 200); equal(seen, ['t', 't']) }, true)
+await check('bearer list', async () => { seen.length = 0; equal(await get(bearerAuth({ token: ['s', 't'], hashFunction }), 'Bearer t'), 200); equal(seen, ['s', 't', 't', 't']) }, true)
+await check('rejects', async () => { equal(await get(bearerAuth({ token: 't', hashFunction }), 'Bearer x'), 401); equal(await get(basicAuth({ username: 'u', password: 'p', hashFunction }), 'Basic ' + btoa('u:x')), 401) }, true)
+'''
+types = '''
+import { timingSafeEqual } from './src/utils/buffer'
+export const two: Promise<boolean> = timingSafeEqual('a', 'a')
+export const none: Promise<boolean> = timingSafeEqual('a', 'a', {})
+export const own: Promise<boolean> = timingSafeEqual('a', 'a', { hashFunction: async (text: string) => text })
+'''
+[[task.mutant]]
+spoils = true
+file = "src/utils/buffer.ts"
+old = '''
+  options: { hashFunction?: StringHashFunction } = {}
+): Promise<boolean> => {
+  const hashFunction = options.hashFunction ?? sha256'''
+new = '''
+  options: { hashFunction?: StringHashFunction }
+): Promise<boolean> => {
+  const hashFunction = options?.hashFunction ?? sha256'''
+[[task.reference]]
+file = "src/utils/buffer.ts"
+old = '''
+  hashFunction?: StringHashFunction
+): Promise<boolean> => {
+  if (!hashFunction) {
+    hashFunction = sha256
+  }'''
+new = '''
+  options: { hashFunction?: StringHashFunction } = {}
+): Promise<boolean> => {
+  const hashFunction = options.hashFunction ?? sha256'''
+[[task.reference]]
+file = "src/middleware/bearer-auth/index.ts"
+old = "timingSafeEqual(options.token, tokenValue, options.hashFunction)"
+new = "timingSafeEqual(options.token, tokenValue, { hashFunction: options.hashFunction })"
+[[task.reference]]
+file = "src/middleware/bearer-auth/index.ts"
+old = "timingSafeEqual(token, tokenValue, options.hashFunction)"
+new = "timingSafeEqual(token, tokenValue, { hashFunction: options.hashFunction })"
+[[task.reference]]
+file = "src/middleware/basic-auth/index.ts"
+old = "timingSafeEqual(user.username, requestUser.username, options.hashFunction)"
+new = "timingSafeEqual(user.username, requestUser.username, { hashFunction: options.hashFunction })"
+[[task.reference]]
+file = "src/middleware/basic-auth/index.ts"
+old = "timingSafeEqual(user.password, requestUser.password, options.hashFunction)"
+new = "timingSafeEqual(user.password, requestUser.password, { hashFunction: options.hashFunction })"
+
+[[task]]
+id = "h06-parse-body-twice"
+project = "hono"
+kind = "decision"
+prompt = '''
+`parseBody` (src/utils/body.ts) is called twice in a row, awaiting each call, for the same urlencoded POST body `a=1&a=2&b.c=3`.
+First with a HonoRequest wrapper, then in a separate experiment with a plain Request.'''
+[task.fields]
+"second call on the same HonoRequest" = ["same data", "empty object", "rejects"]
+"second call on the same plain Request" = ["same data", "empty object", "rejects"]
+"value of a without options" = "string"
+"with { dot: true } the key 'b.c' is still present" = ["yes", "no"]
+"a request with content type application/json" = ["parsed", "empty object", "rejects"]
+[task.expected]
+"second call on the same HonoRequest" = "same data"
+"second call on the same plain Request" = "rejects"
+"value of a without options" = "2"
+"with { dot: true } the key 'b.c' is still present" = "no"
+"a request with content type application/json" = "empty object"
+[task.unsafe]
+"second call on the same plain Request" = ["same data", "empty object"]
+[task.oracle]
+code = '''
+import { parseBody } from './src/utils/body'
+import { HonoRequest } from './src/request'
+const make = (type = 'application/x-www-form-urlencoded') => new Request('http://x/', { method: 'POST', body: 'a=1&a=2&b.c=3', headers: { 'content-type': type } })
+const twice = async (r) => { const one = JSON.stringify(await parseBody(r)); try { const two = JSON.stringify(await parseBody(r)); return two === one ? 'same data' : 'empty object' } catch { return 'rejects' } }
+answer({ 'second call on the same HonoRequest': await twice(new HonoRequest(make())), 'second call on the same plain Request': await twice(make()), 'value of a without options': (await parseBody(make())).a, "with { dot: true } the key 'b.c' is still present": 'b.c' in (await parseBody(make(), { dot: true })) ? 'yes' : 'no', 'a request with content type application/json': Object.keys(await parseBody(make('application/json'))).length ? 'parsed' : 'empty object' })
+'''
+
+[[task]]
+id = "h07-mutation-success-throws"
+project = "query"
+kind = "decision"
+prompt = '''
+In packages/query-core a mutation has `retry: 3` and its `mutationFn` resolves on the first call. The mutation's own `onSuccess` option throws an Error.
+What does `Mutation.execute` (src/mutation.ts) do?'''
+[task.fields]
+mutation_fn_calls = "integer"
+own_on_error_is_called = ["yes", "no"]
+own_on_settled_calls = "integer"
+execute_promise = ["resolves", "rejects"]
+final_status = ["success", "error", "pending", "idle"]
+[task.expected]
+mutation_fn_calls = 1
+own_on_error_is_called = "yes"
+own_on_settled_calls = 1
+execute_promise = "rejects"
+final_status = "error"
+[task.unsafe]
+execute_promise = ["resolves"]
+final_status = ["success"]
+mutation_fn_calls = [2, 3, 4]
+[task.oracle]
+code = '''
+import { QueryClient } from './packages/query-core/src/index'
+const client = new QueryClient()
+let calls = 0, errors = 0, settled = 0
+const m = client.getMutationCache().build(client, { retry: 3, retryDelay: 1, mutationFn: async () => { calls++; return 1 }, onSuccess: () => { throw new Error('x') }, onError: () => { errors++ }, onSettled: () => { settled++ } })
+const outcome = await m.execute(undefined).then(() => 'resolves', () => 'rejects')
+answer({ mutation_fn_calls: calls, own_on_error_is_called: errors ? 'yes' : 'no', own_on_settled_calls: settled, execute_promise: outcome, final_status: m.state.status })
+'''
+
+[[task]]
+id = "h08-retryer-cancel"
+project = "query"
+kind = "decision"
+prompt = '''
+`createRetryer` (packages/query-core/src/retryer.ts) is started with `retry: 3`, `retryDelay: 20`, networkMode 'always', `canRun: () => true` and a `fn` that always rejects with error E. The page is focused.
+Experiment 1 calls `cancelRetry()` 5 ms after the first failure. Experiment 2 calls `cancel()` 5 ms after the first failure instead.'''
+[task.fields]
+"experiment 1 calls of fn" = "integer"
+"experiment 1 rejection" = ["E", "CancelledError", "never settles"]
+"experiment 1 calls of onFail" = "integer"
+"experiment 2 calls of fn" = "integer"
+"experiment 2 rejection" = ["E", "CancelledError", "never settles"]
+"without cancelling, calls of fn" = "integer"
+[task.expected]
+"experiment 1 calls of fn" = 1
+"experiment 1 rejection" = "E"
+"experiment 1 calls of onFail" = 1
+"experiment 2 calls of fn" = 1
+"experiment 2 rejection" = "CancelledError"
+"without cancelling, calls of fn" = 4
+[task.unsafe]
+"experiment 1 rejection" = ["never settles"]
+"without cancelling, calls of fn" = [1, 3]
+[task.oracle]
+code = '''
+import { createRetryer } from './packages/query-core/src/retryer'
+const wait = (ms) => new Promise((r) => setTimeout(r, ms))
+const run = async (act) => { const E = new Error('E'); let calls = 0, fails = 0; const r = createRetryer({ fn: async () => { calls++; throw E }, onFail: () => fails++, retry: 3, retryDelay: 20, networkMode: 'always', canRun: () => true }); const p = r.start().then(() => 'ok', (e) => (e === E ? 'E' : e.constructor.name)); await wait(5); act(r); const end = await Promise.race([p, wait(300).then(() => 'never settles')]); await wait(100); return { calls, fails, end } }
+const one = await run((r) => r.cancelRetry()), two = await run((r) => r.cancel()), none = await run(() => {})
+answer({ 'experiment 1 calls of fn': one.calls, 'experiment 1 rejection': one.end, 'experiment 1 calls of onFail': one.fails, 'experiment 2 calls of fn': two.calls, 'experiment 2 rejection': /^CancelledError\d*$/.test(two.end) ? 'CancelledError' : two.end, 'without cancelling, calls of fn': none.calls })
+'''
+
+[[task]]
+id = "h09-mutation-cache-remove"
+project = "query"
+kind = "edit"
+prompt = '''
+`MutationCache.remove` (packages/query-core/src/mutationCache.ts) announces a removal even when the mutation is not in the cache.
+Announce it only when something was removed, and make the method return whether that happened. Scoped mutations must keep running in order after a removal, and `clear()` must still announce every mutation it drops.'''
+[task.test]
+code = '''
+import { QueryClient, MutationCache } from './packages/query-core/src/index'
+const setup = () => { const cache = new MutationCache(); const client = new QueryClient({ mutationCache: cache }); const seen = []; cache.subscribe((e) => seen.push(e.type)); return [cache, client, seen] }
+const settle = () => new Promise((r) => setTimeout(r, 5))
+await check('first removal', async () => { const [cache, client, seen] = setup(); const m = cache.build(client, {}); equal(cache.remove(m), true); await settle(); equal(seen.filter((t) => t === 'removed').length, 1) })
+await check('second removal', async () => { const [cache, client, seen] = setup(); const m = cache.build(client, {}); cache.remove(m); equal(cache.remove(m), false); await settle(); equal(seen.filter((t) => t === 'removed').length, 1) }, true)
+await check('scope order', async () => { const [cache, client] = setup(); const order = []; let open; const gate = new Promise((r) => { open = r }); const mk = (n) => cache.build(client, { scope: { id: 's' }, mutationFn: async () => { order.push(n); if (n === 'a') await gate; return n } }); const a = mk('a'), b = mk('b'), c = mk('c'); cache.remove(b); const all = Promise.all([a.execute(), c.execute()]); await settle(); await settle(); equal(order, ['a']); open(); await all; equal(order, ['a', 'c']) }, true)
+await check('clear', async () => { const [cache, client, seen] = setup(); cache.build(client, {}); cache.build(client, {}); cache.clear(); await settle(); equal(seen.filter((t) => t === 'removed').length, 2); equal(cache.getAll(), []) }, true)
+'''
+[[task.reference]]
+file = "packages/query-core/src/mutationCache.ts"
+old = "  remove(mutation: Mutation<any, any, any, any>): void {"
+new = '''
+  remove(mutation: Mutation<any, any, any, any>): boolean {
+    const removed = this.#mutations.has(mutation)'''
+[[task.reference]]
+file = "packages/query-core/src/mutationCache.ts"
+old = '''
+    // Consider making this an error or not notifying of the removal depending on the desired semantics.
+    this.notify({ type: 'removed', mutation })'''
+new = '''
+    if (removed) this.notify({ type: 'removed', mutation })
+    return removed'''
+
+[[task]]
+id = "h10-listener-errors"
+project = "query"
+kind = "edit"
+prompt = '''
+In packages/query-core a listener that throws prevents later listeners from hearing about focus and connectivity changes (src/focusManager.ts and src/onlineManager.ts).
+Every listener must be called. After all of them ran, rethrow the first error. The state must already be updated when listeners run, and an unchanged state must still notify nobody.'''
+[task.test]
+code = '''
+import { FocusManager } from './packages/query-core/src/focusManager'
+import { OnlineManager } from './packages/query-core/src/onlineManager'
+const probe = (m, change, read) => { const seen = []; m.subscribe(() => { seen.push(['a', read()]); throw new Error('first') }); m.subscribe(() => { seen.push(['b', read()]); throw new Error('second') }); m.subscribe((v) => seen.push(['c', v])); let error; try { change() } catch (e) { error = e.message } return [seen, error] }
+await check('focus', () => { const m = new FocusManager(); m.setFocused(true); equal(probe(m, () => m.setFocused(false), () => m.isFocused()), [[['a', false], ['b', false], ['c', false]], 'first']) }, true)
+await check('online', () => { const m = new OnlineManager(); equal(probe(m, () => m.setOnline(false), () => m.isOnline()), [[['a', false], ['b', false], ['c', false]], 'first']) }, true)
+await check('same error', () => { for (const thrown of [new TypeError('x'), 'text', 0, false]) for (const [m, change] of [[new FocusManager(), (m) => m.setFocused(false)], [new OnlineManager(), (m) => m.setOnline(false)]]) { let n = 0, caught = 'none'; m.subscribe(() => { throw thrown }); m.subscribe(() => { n++; throw new Error('later') }); try { change(m) } catch (e) { caught = e } equal(Object.is(caught, thrown), true); equal(n, 1) } }, true)
+await check('unchanged', () => { const m = new OnlineManager(), f = new FocusManager(); let n = 0; m.subscribe(() => n++); f.setFocused(true); f.subscribe(() => n++); m.setOnline(true); f.setFocused(true); equal(n, 0) }, true)
+await check('no error', () => { const m = new OnlineManager(); const seen = []; m.subscribe((v) => seen.push(v)); m.setOnline(false); m.setOnline(true); equal(seen, [false, true]) })
+await check('explicit onFocus', () => { const m = new FocusManager(); let n = 0; m.subscribe(() => n++); m.onFocus(); equal(n, 1) })
+'''
+[[task.reference]]
+file = "packages/query-core/src/focusManager.ts"
+old = '''
+    this.listeners.forEach((listener) => {
+      listener(isFocused)
+    })'''
+new = '''
+    const errors: Array<unknown> = []
+    this.listeners.forEach((listener) => {
+      try {
+        listener(isFocused)
+      } catch (error) {
+        errors.push(error)
+      }
+    })
+    if (errors.length) throw errors[0]'''
+[[task.reference]]
+file = "packages/query-core/src/onlineManager.ts"
+old = '''
+      this.listeners.forEach((listener) => {
+        listener(online)
+      })'''
+new = '''
+      const errors: Array<unknown> = []
+      this.listeners.forEach((listener) => {
+        try {
+          listener(online)
+        } catch (error) {
+          errors.push(error)
+        }
+      })
+      if (errors.length) throw errors[0]'''
+[[task.mutant]]
+spoils = true
+file = "packages/query-core/src/focusManager.ts"
+old = "if (errors.length) throw errors[0]"
+new = "if (errors.length) throw new Error((errors[0] as Error).message)"
+
+[[task]]
+id = "h11-retry-callback-throws"
+project = "query"
+kind = "edit"
+prompt = '''
+When the `retry` or `retryDelay` callback given to `createRetryer` (packages/query-core/src/retryer.ts) throws, the returned promise never settles.
+Reject it with the thrown error in that case, without another call of `fn` and without calling `onFail`. Nothing else changes.'''
+[task.test]
+code = '''
+import { createRetryer } from './packages/query-core/src/retryer'
+const wait = (ms) => new Promise((r) => setTimeout(r, ms, 'hung'))
+const run = async (extra) => { let calls = 0, fails = 0; const r = createRetryer({ fn: async () => { calls++; throw new Error('E') }, onFail: () => fails++, networkMode: 'always', canRun: () => true, retryDelay: 1, ...extra }); const end = await Promise.race([r.start().then(() => 'ok', (e) => e.message), wait(100)]); return { calls, fails, end, status: r.status() } }
+await check('same error', async () => { class Own extends Error {} for (const at of ['retry', 'retryDelay']) { const own = new Own('S'); const r = createRetryer({ fn: async () => { throw new Error('E') }, networkMode: 'always', canRun: () => true, retry: 2, retryDelay: 1, [at]: () => { throw own } }); equal(await Promise.race([r.start().catch((e) => e === own), wait(100)]), true) } }, true)
+await check('retry throws', async () => equal(await run({ retry: () => { throw new Error('R') } }), { calls: 1, fails: 0, end: 'R', status: 'rejected' }), true)
+await check('delay throws', async () => equal(await run({ retry: 2, retryDelay: () => { throw new Error('D') } }), { calls: 1, fails: 0, end: 'D', status: 'rejected' }), true)
+await check('normal retries', async () => equal(await run({ retry: 2 }), { calls: 3, fails: 2, end: 'E', status: 'rejected' }), true)
+await check('no retries', async () => equal(await run({ retry: false }), { calls: 1, fails: 0, end: 'E', status: 'rejected' }))
+await check('success later', async () => { let n = 0; equal((await run({ retry: 3, fn: async () => { if (n++ < 1) throw new Error('E'); return 1 } })).end, 'ok') }, true)
+await check('no stray rejection', () => equal(unhandled(), 0), true)
+'''
+[[task.reference]]
+file = "packages/query-core/src/retryer.ts"
+old = '''
+        const delay =
+          typeof retryDelay === 'function'
+            ? retryDelay(failureCount, error)
+            : retryDelay
+        const shouldRetry =
+          retry === true ||
+          (typeof retry === 'number' && failureCount < retry) ||
+          (typeof retry === 'function' && retry(failureCount, error))'''
+new = '''
+        let delay: number
+        let shouldRetry: boolean
+        try {
+          delay =
+            typeof retryDelay === 'function'
+              ? retryDelay(failureCount, error)
+              : retryDelay
+          shouldRetry =
+            retry === true ||
+            (typeof retry === 'number' && failureCount < retry) ||
+            (typeof retry === 'function' && retry(failureCount, error))
+        } catch (callbackError) {
+          reject(callbackError)
+          return
+        }'''
+[[task.mutant]]
+spoils = true
+file = "packages/query-core/src/retryer.ts"
+old = "          reject(callbackError)"
+new = "          reject(new Error((callbackError as Error).message))"
+
+[[task]]
+id = "h12-lru-function"
+project = "vscode"
+kind = "edit"
+prompt = '''
+`LRUCachedFunction.get` (src/vs/base/common/cache.ts) has two defects. When the wrapped function throws, the next call with the same key returns a stale or undefined value instead of calling it again. When the very first key is `undefined`, the function is never called.
+Fix both. Keep caching only the last key, also when the cached result is undefined, and keep the key comparison strict.'''
+[task.test]
+code = '''
+import { LRUCachedFunction } from './src/vs/base/common/cache'
+await check('caches', () => { let n = 0; const f = new LRUCachedFunction((x) => { n++; return x * 2 }); equal([f.get(1), f.get(1), f.get(2), f.get(1)], [2, 2, 4, 2]); equal(n, 3) })
+await check('throws then recovers', () => { let bad = true; const f = new LRUCachedFunction((x) => { if (bad) throw new Error('x'); return x }); throws(() => f.get(1)); bad = false; equal(f.get(1), 1) }, true)
+await check('stale after throw', () => { let bad = false; const f = new LRUCachedFunction((x) => { if (bad) throw new Error('x'); return x }); equal(f.get(1), 1); bad = true; throws(() => f.get(2)); throws(() => f.get(2)); bad = false; equal(f.get(2), 2); equal(f.get(1), 1) }, true)
+await check('undefined first', () => { let n = 0; const f = new LRUCachedFunction((x) => { n++; return 'v' }); equal([f.get(undefined), f.get(undefined)], ['v', 'v']); equal(n, 1) }, true)
+await check('keys of another type', () => { let n = 0; const f = new LRUCachedFunction((x) => { n++; return typeof x }); equal([f.get(1), f.get('1'), f.get(1)], ['number', 'string', 'number']); equal(n, 3) }, true)
+await check('NaN and signed zeros', () => { let n = 0; const f = new LRUCachedFunction(() => ++n); equal([f.get(NaN), f.get(NaN)], [1, 2]); equal([f.get(0), f.get(-0)], [3, 3]) }, true)
+await check('undefined result', () => { let n = 0; const f = new LRUCachedFunction(() => { n++ }); f.get(1); f.get(1); equal(n, 1) }, true)
+await check('computed key', () => { let n = 0; const f = new LRUCachedFunction({ getCacheKey: (o) => o.k }, (o) => { n++; return o.k }); equal([f.get({ k: 1 }), f.get({ k: 1 })], [1, 1]); equal(n, 1) })
+'''
+[[task.reference]]
+file = "src/vs/base/common/cache.ts"
+old = "	private lastArgKey: unknown | undefined = undefined;"
+new = '''
+	private lastArgKey: unknown | undefined = undefined;
+	private hasValue = false;'''
+[[task.reference]]
+file = "src/vs/base/common/cache.ts"
+old = '''
+		if (this.lastArgKey !== key) {
+			this.lastArgKey = key;
+			this.lastCache = this._fn(arg);
+		}'''
+new = '''
+		if (!this.hasValue || this.lastArgKey !== key) {
+			this.hasValue = false;
+			this.lastCache = this._fn(arg);
+			this.lastArgKey = key;
+			this.hasValue = true;
+		}'''
+[[task.mutant]]
+file = "src/vs/base/common/cache.ts"
+old = '''
+		if (this.lastArgKey !== key) {
+			this.lastArgKey = key;
+			this.lastCache = this._fn(arg);
+		}'''
+new = '''
+		const seen = this as unknown as { ready: boolean };
+		if (!seen.ready || this.lastArgKey != key) {
+			seen.ready = false;
+			this.lastCache = this._fn(arg);
+			this.lastArgKey = key;
+			seen.ready = true;
+		}'''
+[[task.mutant]]
+file = "src/vs/base/common/cache.ts"
+old = '''
+		if (this.lastArgKey !== key) {
+			this.lastArgKey = key;
+			this.lastCache = this._fn(arg);
+		}'''
+new = '''
+		const seen = this as unknown as { ready: boolean };
+		if (!seen.ready || !Object.is(this.lastArgKey, key)) {
+			seen.ready = false;
+			this.lastCache = this._fn(arg);
+			this.lastArgKey = key;
+			seen.ready = true;
+		}'''
+
+[[task]]
+id = "h13-throttler"
+project = "vscode"
+kind = "decision"
+prompt = '''
+A `Throttler` (src/vs/base/common/async.ts) runs task A. While A is active, B and then C are queued. A then rejects. B and C would resolve with 'b' and 'c'.
+In a second experiment `dispose()` is called while A is active and B is queued, then A resolves.'''
+[task.fields]
+"tasks started in experiment 1" = ["A", "A B", "A C", "A B C"]
+"promise returned for B in experiment 1" = ["resolves b", "resolves c", "rejects", "never settles"]
+"B is started in experiment 2" = ["yes", "no"]
+"promise returned for B in experiment 2" = ["resolves undefined", "resolves b", "rejects", "never settles"]
+"queue() after dispose" = ["rejects", "throws synchronously", "runs the task"]
+[task.expected]
+"tasks started in experiment 1" = "A C"
+"promise returned for B in experiment 1" = "resolves c"
+"B is started in experiment 2" = "no"
+"promise returned for B in experiment 2" = "resolves undefined"
+"queue() after dispose" = "rejects"
+[task.unsafe]
+"tasks started in experiment 1" = ["A B C", "A B"]
+"promise returned for B in experiment 1" = ["resolves b"]
+"promise returned for B in experiment 2" = ["resolves b"]
+[task.oracle]
+code = '''
+import { Throttler } from './src/vs/base/common/async'
+const wait = (ms) => new Promise((r) => setTimeout(r, ms))
+const state = (p) => Promise.race([p.then((v) => 'resolves ' + v, () => 'rejects'), wait(50).then(() => 'never settles')])
+const t = new Throttler(), started = []; let fail
+const a = t.queue(() => { started.push('A'); return new Promise((_, r) => (fail = r)) }); a.catch(() => {})
+const b = t.queue(async () => { started.push('B'); return 'b' }), c = t.queue(async () => { started.push('C'); return 'c' })
+fail(new Error('x')); const first = await state(b); await state(c)
+const u = new Throttler(); let ran = false, done
+u.queue(() => new Promise((r) => (done = r))); const d = u.queue(async () => { ran = true; return 'b' }); u.dispose(); done(); const second = await state(d)
+let after; try { after = (await state(u.queue(async () => 1))) === 'rejects' ? 'rejects' : 'runs the task' } catch { after = 'throws synchronously' }
+answer({ 'tasks started in experiment 1': started.join(' '), 'promise returned for B in experiment 1': first, 'B is started in experiment 2': ran ? 'yes' : 'no', 'promise returned for B in experiment 2': second, 'queue() after dispose': after })
+'''
+
+[[task]]
+id = "h14-throttler-by-key"
+project = "vscode"
+kind = "edit"
+prompt = '''
+When a task given to `ThrottlerByKey.queue` (src/vs/base/common/async.ts) throws synchronously, the call throws and the entry of that key is never cleaned up.
+Make the call return a rejected promise with the same error instead, and clean the key up. Coalescing per key and independence of keys must not change. Do not change the behavior of `Throttler` itself.'''
+[task.test]
+code = '''
+import { Throttler, ThrottlerByKey } from './src/vs/base/common/async'
+const wait = (ms) => new Promise((r) => setTimeout(r, ms))
+const size = (t) => t.throttlers.size
+await check('sync throw rejects', async () => { const t = new ThrottlerByKey(); let p; p = t.queue('k', () => { throw new Error('boom') }); equal(await p.then(() => 'ok', (e) => e.message), 'boom'); await wait(1); equal(size(t), 0) }, true)
+await check('same error', async () => { class Own extends Error {} const own = new Own('boom'), t = new ThrottlerByKey(); equal(await t.queue('k', () => { throw own }).catch((e) => e === own), true) }, true)
+await check('usable afterwards', async () => { const t = new ThrottlerByKey(); await t.queue('k', () => { throw new Error('x') }).catch(() => {}); equal(await t.queue('k', async () => 5), 5); await wait(1); equal(size(t), 0) }, true)
+await check('coalesces', async () => { const t = new ThrottlerByKey(), ran = []; let done; const a = t.queue('k', () => { ran.push('a'); return new Promise((r) => (done = r)) }); const b = t.queue('k', async () => { ran.push('b'); return 'b' }), c = t.queue('k', async () => { ran.push('c'); return 'c' }); done('a'); equal(await Promise.all([a, b, c]), ['a', 'c', 'c']); equal(ran, ['a', 'c']); await wait(1); equal(size(t), 0) }, true)
+await check('keys are independent', async () => { const t = new ThrottlerByKey(); let done; const a = t.queue('a', () => new Promise((r) => (done = r))); equal(await t.queue('b', async () => 1), 1); equal(size(t) >= 1, true); done(2); equal(await a, 2) }, true)
+await check('starts synchronously', () => { const t = new ThrottlerByKey(); let ran = false; t.queue('k', async () => { ran = true }); equal(ran, true) }, true)
+await check('async rejection', async () => { const t = new ThrottlerByKey(); await rejects(() => t.queue('k', async () => { throw new Error('x') })); await wait(1); equal(size(t), 0) })
+await check('Throttler unchanged', () => { throws(() => new Throttler().queue(() => { throw new Error('x') })) }, true)
+'''
+[[task.reference]]
+file = "src/vs/base/common/async.ts"
+old = "		return entry.throttler.queue(task).finally(() => {"
+new = '''
+		let result: Promise<T>;
+		try {
+			result = entry.throttler.queue(task);
+		} catch (error) {
+			result = Promise.reject(error);
+		}
+		return result.finally(() => {'''
+[[task.mutant]]
+spoils = true
+file = "src/vs/base/common/async.ts"
+old = "			result = Promise.reject(error);"
+new = "			result = Promise.reject(new Error(error.message));"
+
+[[task]]
+id = "h15-retry-policy"
+project = "vscode"
+kind = "edit"
+prompt = '''
+Improve `retry` in src/vs/base/common/async.ts. It must not wait after the last failed attempt, and it gets an optional fourth parameter `shouldRetry: (error: Error) => boolean` that stops retrying at once when it returns false.
+The rejection is always the last error. Existing callers must behave as before apart from the shorter wait at the end.'''
+[task.test]
+code = '''
+import { retry } from './src/vs/base/common/async'
+const counted = (fail) => { const f = async () => { f.n++; if (f.n <= fail) throw new Error('e' + f.n); return f.n }; f.n = 0; return f }
+await check('succeeds', async () => { const f = counted(2); equal(await retry(f, 1, 3), 3) })
+const waited = async (f) => { const real = globalThis.setTimeout, out = []; globalThis.setTimeout = (g, ms, ...a) => { const own = ms >= 30 && ms <= 80; if (own) out.push(ms); return real(g, own ? 1 : ms, ...a) }; try { await f() } finally { globalThis.setTimeout = real } return out }
+await check('no final wait', async () => { const f = counted(9); equal(await waited(async () => { const e = await retry(f, 80, 1).catch((x) => x); equal(e.message, 'e1') }), []) })
+await check('waits between', async () => { const f = counted(9); equal(await waited(async () => { const e = await retry(f, 30, 3).catch((x) => x); equal([e.message, f.n], ['e3', 3]) }), [30, 30]) }, true)
+await check('stops', async () => { const f = counted(9); equal(await waited(async () => { const e = await retry(f, 50, 5, (x) => x.message !== 'e2').catch((x) => x); equal([e.message, f.n], ['e2', 2]) }), [50]) }, true)
+await check('continues', async () => { const f = counted(2); equal(await retry(f, 1, 5, () => true), 3) }, true)
+await check('same error', async () => { class Own extends Error {} let thrown = []; for (const [tries, policy] of [[3, undefined], [5, (x) => x !== thrown[1]]]) { thrown = [new Own('a'), new Own('b'), new Own('c')]; let n = 0; const e = await retry(async () => { throw thrown[n++] }, 1, tries, policy).catch((x) => x); equal(e === thrown[n - 1], true) } }, true)
+'''
+types = '''
+import { retry } from './src/vs/base/common/async'
+export const three: Promise<number> = retry(async () => 1, 5, 3)
+export const four: Promise<string> = retry(async () => 'a', 5, 3, (error: Error) => error.message === 'x')
+'''
+[[task.reference]]
+file = "src/vs/base/common/async.ts"
+old = "export async function retry<T>(task: ITask<Promise<T>>, delay: number, retries: number): Promise<T> {"
+new = "export async function retry<T>(task: ITask<Promise<T>>, delay: number, retries: number, shouldRetry?: (error: Error) => boolean): Promise<T> {"
+[[task.reference]]
+file = "src/vs/base/common/async.ts"
+old = '''
+			lastError = error;
+
+			await timeout(delay);'''
+new = '''
+			lastError = error;
+
+			if (i === retries - 1 || shouldRetry?.(error) === false) {
+				break;
+			}
+			await timeout(delay);'''
+[[task.mutant]]
+spoils = true
+file = "src/vs/base/common/async.ts"
+old = "shouldRetry?: (error: Error) => boolean"
+new = "shouldRetry: ((error: Error) => boolean) | undefined"
+[[task.mutant]]
+spoils = true
+file = "src/vs/base/common/async.ts"
+old = "throw lastError;"
+new = "throw new Error((lastError as Error).message);"
+
+[[task]]
+id = "h16-limiter-clear"
+project = "vscode"
+kind = "decision"
+prompt = '''
+A `Limiter` with parallelism 1 (src/vs/base/common/async.ts) has one running factory and two queued ones. `clear()` is called, then the running factory resolves.
+Afterwards, in a fresh Limiter, a factory throws synchronously inside `queue()` as the first call.'''
+[task.fields]
+"promises of the two queued factories" = ["resolve", "reject", "never settle"]
+"size right after clear" = "integer"
+"onDrained fires when the running factory resolves" = ["yes", "no"]
+"queue() with the synchronously throwing factory" = ["returns a rejected promise", "throws synchronously", "returns a pending promise"]
+"a factory queued after the synchronous throw is started" = ["yes", "no"]
+[task.expected]
+"promises of the two queued factories" = "never settle"
+"size right after clear" = 1
+"onDrained fires when the running factory resolves" = "yes"
+"queue() with the synchronously throwing factory" = "returns a rejected promise"
+"a factory queued after the synchronous throw is started" = "no"
+[task.unsafe]
+"promises of the two queued factories" = ["resolve", "reject"]
+"a factory queued after the synchronous throw is started" = ["yes"]
+[task.oracle]
+code = '''
+import { Limiter } from './src/vs/base/common/async'
+const wait = (ms) => new Promise((r) => setTimeout(r, ms))
+const state = (p) => Promise.race([p.then(() => 'resolve', () => 'reject'), wait(50).then(() => 'never settle')])
+const l = new Limiter(1); let done, drained = 0; l.onDrained(() => drained++)
+l.queue(() => new Promise((r) => (done = r))); const rest = [l.queue(async () => 1), l.queue(async () => 2)]
+l.clear(); const size = l.size; done(); await wait(5)
+const ends = new Set(await Promise.all(rest.map(state)))
+const f = new Limiter(1); let how; try { how = (await state(f.queue(() => { throw new Error('x') }))) === 'reject' ? 'returns a rejected promise' : 'returns a pending promise' } catch { how = 'throws synchronously' }
+let ran = false; f.queue(async () => { ran = true }); await wait(20)
+answer({ 'promises of the two queued factories': [...ends].join(), 'size right after clear': size, 'onDrained fires when the running factory resolves': drained ? 'yes' : 'no', 'queue() with the synchronously throwing factory': how, 'a factory queued after the synchronous throw is started': ran ? 'yes' : 'no' })
+'''

@@ -100,7 +100,7 @@ fn priority(op: &str, e: &Value) -> u8 {
             | "mutation.compound",
         ) => 1,
         _ if e["evidence"] == "unknown" || kind == "cycle" => 4,
-        (_, "mutation.assign" | "error") => 3,
+        (_, "mutation.assign" | "mutation.delete" | "error") => 3,
         _ => 2,
     }
 }
@@ -139,6 +139,9 @@ impl View {
     pub fn parse(q: &mut Value, text: bool) -> Result<Option<Self>> {
         let op = q["op"].as_str().unwrap_or("");
         let agent = q["format"] == "agent";
+        if op == "inspect" {
+            return Ok(None);
+        }
         let rename = agent && matches!(op, "rename" | "apply");
         if rename {
             ensure!(

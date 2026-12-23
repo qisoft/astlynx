@@ -11,16 +11,42 @@ use tempfile::{tempdir, TempDir};
 mod agent;
 #[path = "cases/context.rs"]
 mod context;
+#[path = "cases/control.rs"]
+mod control;
+#[path = "cases/conversions.rs"]
+mod conversions;
 #[path = "cases/cross_check.rs"]
 mod cross_check;
 #[path = "cases/edit.rs"]
 mod edit;
+#[path = "cases/evidence.rs"]
+mod evidence;
 #[path = "cases/find.rs"]
 mod find;
 #[path = "cases/graph.rs"]
 mod graph;
+#[path = "cases/inspect.rs"]
+mod inspect;
+#[path = "cases/later.rs"]
+mod later;
+#[path = "cases/objects.rs"]
+mod objects;
+#[path = "cases/outcomes.rs"]
+mod outcomes;
+#[path = "cases/platform.rs"]
+mod platform;
+#[path = "cases/refusals.rs"]
+mod refusals;
+#[path = "cases/results.rs"]
+mod results;
+#[path = "cases/rounds.rs"]
+mod rounds;
 #[path = "cases/route.rs"]
 mod route;
+#[path = "cases/semantics.rs"]
+mod semantics;
+#[path = "cases/settling.rs"]
+mod settling;
 
 struct Sandbox {
     dir: TempDir,

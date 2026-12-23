@@ -5,6 +5,8 @@ use crate::*;
 #[derive(Default)]
 pub(crate) struct Trace {
     target: String,
+    /// The definition to start at, if a name would not be enough.
+    pub start: Option<Value>,
     source: Option<Value>,
     chain: Option<Vec<Value>>,
     callees: Vec<Value>,
@@ -36,7 +38,13 @@ fn boundary(event: &Value) -> bool {
 }
 
 impl graph::Graph<'_> {
-    pub(crate) fn trace(&self, q: &Value, file: Option<String>, limit: usize) -> Result<Value> {
+    pub(crate) fn trace(
+        &self,
+        q: &Value,
+        file: Option<String>,
+        start: Option<&Value>,
+        limit: usize,
+    ) -> Result<Value> {
         let explain = q["op"] == "explain";
         let target = strv(q, "target");
         let effect = strv(q, "to_effect");
@@ -53,6 +61,7 @@ impl graph::Graph<'_> {
         let name = strv(q, "name");
         let mut trace = Trace {
             target: target.to_owned(),
+            start: start.cloned(),
             ..Trace::default()
         };
         let mut report = self.effects(name, None, file, false, Some(&mut trace))?;

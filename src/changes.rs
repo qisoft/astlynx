@@ -115,7 +115,7 @@ struct Report {
     limit: usize,
 }
 
-fn test_path(path: &str) -> bool {
+pub(crate) fn test_path(path: &str) -> bool {
     let path = path.to_ascii_lowercase();
     let stem = Path::new(&path)
         .file_stem()
@@ -154,6 +154,7 @@ fn definitions(
         "model",
         "calls",
         "imported",
+        "parameter_call",
         "definitions",
     ] {
         let rows = graph.rows(
@@ -247,7 +248,7 @@ fn facts(graph: &Graph, def: Option<&Value>, report: &mut Report) -> Result<Fact
         graph::key(def)
     };
     let mut out = Facts::default();
-    for kind in ["calls", "imported"] {
+    for kind in ["calls", "imported", "parameter_call"] {
         let rows = graph.rows(kind, "", Some((path, &owner)), 257)?;
         report.truncated |= rows.len() > 256;
         out.calls.extend(
@@ -257,8 +258,9 @@ fn facts(graph: &Graph, def: Option<&Value>, report: &mut Report) -> Result<Fact
         );
     }
     let trace = graph.effects(name, None, Some(path.into()), true, None)?;
-    report.truncated |= trace["truncated"] == true;
-    out.incomplete = trace["truncated"] == true;
+    let partial = trace["truncated"] == true || trace.get("repeated_paths_omitted").is_some();
+    report.truncated |= partial;
+    out.incomplete = partial;
     for event in trace["effects"].as_array().unwrap() {
         out.incomplete |= event["evidence"] == "unknown" || event["kind"] == "cycle";
         if event["evidence"] == "unknown" {

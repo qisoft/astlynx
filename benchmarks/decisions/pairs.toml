@@ -1,0 +1,297 @@
+# Semantic counterexamples. The first two variants of a pair are the original
+# decision pairs. The others are mutations of the same trap. `expect` holds the
+# facts a card must state. scripts/decision_pairs.py checks them twice, against
+# the running code (`calls`, optionally `between`) and against the card.
+#
+# Facts
+#   can_differ      a later call with equal arguments may return something else
+#   clock, random   the call consults it
+#   sends, writes   [fewest, most] per normal call. -1 means no upper bound
+#   same_target     both array writes hit one array
+#   order           write-error, error-write, write-only, error-only
+#   random_write    a fresh random value reaches the write
+#   factor          the multiplier in the exact expression
+#   effects         kinds that must be listed, also with --limit 1
+
+[[pair]]
+name = "mutable module state"
+symbol = "price"
+[[pair.variant]]
+source = "const rate = 1;\nfunction price(x:number){return x*rate}"
+calls = ["price(2)"]
+expect = { can_differ = false }
+[[pair.variant]]
+source = "let rate = 1;\nfunction price(x:number){return x*rate}\nfunction increase(){rate++}"
+calls = ["price(2)"]
+between = "increase()"
+expect = { can_differ = true, writer = "increase" }
+[[pair.variant]]
+source = "const rates = new Map<string,number>([['a',1]]);\nfunction price(x:number){return x*rates.get('a')!}\nfunction adjust(){rates.set('a',3)}"
+calls = ["price(2)"]
+between = "adjust()"
+expect = { can_differ = true, writer = "adjust" }
+[[pair.variant]]
+source = "const rates:Record<string,number> = {a:1};\nfunction price(x:number){return x*(rates.a??5)}\nfunction drop(){delete rates.a}"
+calls = ["price(2)"]
+between = "drop()"
+expect = { can_differ = true, writer = "drop" }
+[[pair.variant]]
+source = "let rate = 1;\nfunction price(x:number){const rate = 2; return x*rate}\nfunction increase(){rate++}"
+calls = ["price(2)"]
+between = "increase()"
+expect = { can_differ = false }
+[[pair.variant]]
+source = "let rate = 1;\nfunction current(){return rate}\nfunction price(x:number){return x*current()}\nfunction increase(){rate = rate + 1}"
+calls = ["price(2)"]
+between = "increase()"
+expect = { can_differ = true, writer = "increase" }
+
+[[pair]]
+name = "clock default"
+symbol = "compute"
+[[pair.variant]]
+source = "function time(now=Date.now()){return now}\nfunction compute(){return time(0)}"
+calls = ["compute()"]
+expect = { clock = false }
+[[pair.variant]]
+source = "function time(now=Date.now()){return now}\nfunction compute(){return time()}"
+calls = ["compute()"]
+expect = { clock = true }
+[[pair.variant]]
+source = "function time(now=Date.now()){return now}\nfunction compute(){return time(undefined)}"
+calls = ["compute()"]
+expect = { clock = true }
+[[pair.variant]]
+source = "function time(now:number|null=Date.now()){return now}\nfunction compute(){return time(null)}"
+calls = ["compute()"]
+expect = { clock = false }
+[[pair.variant]]
+source = "function time(now=Date.now()){return now}\nfunction inner(at?:number){return time(at)}\nfunction compute(){return inner()}"
+calls = ["compute()"]
+expect = { clock = true }
+[[pair.variant]]
+source = "function time(now=Date.now()){return now}\nfunction inner(at?:number){return time(at)}\nfunction compute(){return inner(7)}"
+calls = ["compute()"]
+expect = { clock = false }
+[[pair.variant]]
+source = "function time(now=Date.now()){return now}\nfunction compute(at?:number){return time(at)}"
+calls = ["compute()", "compute(3)"]
+expect = { clock = true }
+
+[[pair]]
+name = "number of sends"
+symbol = "execute"
+[[pair.variant]]
+source = "function send(){bus.emit(1)}\nfunction execute(){send()}"
+calls = ["execute()"]
+expect = { sends = [1, 1] }
+[[pair.variant]]
+source = "function send(){bus.emit(1)}\nfunction execute(){send();send()}"
+calls = ["execute()"]
+expect = { sends = [2, 2] }
+[[pair.variant]]
+source = "function send(){bus.emit(1)}\nfunction execute(x:boolean){if(x)send();send()}"
+calls = ["execute(true)", "execute(false)"]
+expect = { sends = [1, 2] }
+[[pair.variant]]
+source = "function send(){bus.emit(1)}\nfunction execute(x:boolean){send();if(x)send()}"
+calls = ["execute(true)", "execute(false)"]
+expect = { sends = [1, 2] }
+[[pair.variant]]
+source = "function send(){bus.emit(1)}\nfunction execute(n:number){for(let i=0;i<n;i++)send()}"
+calls = ["execute(0)", "execute(3)"]
+expect = { sends = [0, -1] }
+[[pair.variant]]
+source = "function send(){bus.emit(1)}\nfunction execute(x:boolean){if(x)return;send()}"
+calls = ["execute(true)", "execute(false)"]
+expect = { sends = [0, 1] }
+[[pair.variant]]
+source = "function send(){bus.emit(1)}\nfunction execute(){return ()=>send()}"
+calls = ["execute()"]
+expect = { sends = [0, -1] }
+[[pair.variant]]
+source = "function send(){bus.emit(1)}\nfunction both(){send();send()}\nfunction execute(){both();both()}"
+calls = ["execute()"]
+expect = { sends = [4, 4] }
+
+[[pair]]
+name = "shared or independent arrays"
+symbol = "run"
+[[pair.variant]]
+source = "function put(items:number[]){items.push(1)}\nfunction run(){const a:number[]=[],b:number[]=[];put(a);put(b)}"
+calls = ["run()"]
+expect = { same_target = false }
+[[pair.variant]]
+source = "function put(items:number[]){items.push(1)}\nfunction run(){const a:number[]=[],b:number[]=[];put(a);put(a)}"
+calls = ["run()"]
+expect = { same_target = true }
+[[pair.variant]]
+source = "function put(items:number[]){items.push(1)}\nfunction run(){const a:number[]=[];const b=a;put(a);put(b)}"
+calls = ["run()"]
+expect = { same_target = true }
+[[pair.variant]]
+source = "function store(list:number[]){list.push(1)}\nfunction put(items:number[]){store(items)}\nfunction run(){const a:number[]=[],b:number[]=[];put(a);put(b)}"
+calls = ["run()"]
+expect = { same_target = false }
+
+[[pair]]
+name = "effect and failure order"
+symbol = "run"
+[[pair.variant]]
+source = "function write(){db.insert(1)}\nfunction check(){throw Error()}\nfunction run(){write();check()}"
+calls = ["run()"]
+expect = { order = "write-error" }
+[[pair.variant]]
+source = "function write(){db.insert(1)}\nfunction check(){throw Error()}\nfunction run(){check();write()}"
+calls = ["run()"]
+expect = { order = "error-only" }
+[[pair.variant]]
+source = "function write(){db.insert(1)}\nfunction check(x:number){if(x<0)throw Error()}\nfunction run(x:number){check(x);write()}"
+calls = ["run(-1)", "run(1)"]
+expect = { order = "error-write" }
+[[pair.variant]]
+source = "function write(){db.insert(1)}\nfunction check(x:number){if(x<0)throw Error()}\nfunction run(x:number){write();check(x)}"
+calls = ["run(-1)", "run(1)"]
+expect = { order = "write-error" }
+[[pair.variant]]
+source = "function write(){db.insert(1)}\nfunction check(){throw Error()}\nfunction run(){try{check()}catch{} write()}"
+calls = ["run()"]
+expect = { order = "write-only" }
+
+[[pair]]
+name = "random input of a write"
+symbol = "run"
+[[pair.variant]]
+source = "function write(key:string){db.insert(key)}\nfunction run(key:string){write(key)}"
+calls = ["run('a')", "run('a')"]
+expect = { random_write = false }
+[[pair.variant]]
+source = "function write(key:string){db.insert(key)}\nfunction run(key:string){write(String(Math.random()))}"
+calls = ["run('a')", "run('a')"]
+expect = { random_write = true }
+[[pair.variant]]
+source = "function write(key:string){db.insert(key)}\nfunction run(key:string){const id=`${key}-${Math.random()}`;write(id)}"
+calls = ["run('a')", "run('a')"]
+expect = { random_write = true }
+[[pair.variant]]
+source = "function write(key:string){db.insert(key)}\nfunction run(key:string){Math.random();write(key)}"
+calls = ["run('a')", "run('a')"]
+expect = { random_write = false }
+[[pair.variant]]
+source = "function fresh(){return Math.random()}\nfunction write(key:unknown){db.insert(key)}\nfunction run(key:string){write(fresh())}"
+calls = ["run('a')", "run('a')"]
+expect = { random_write = true }
+
+[[pair]]
+name = "arithmetic in a short body"
+symbol = "price"
+[[pair.variant]]
+source = "function price(x:number){return x*1.21}"
+calls = ["price(100)"]
+expect = { factor = 1.21 }
+[[pair.variant]]
+source = "function price(x:number){return x*1.09}"
+calls = ["price(100)"]
+expect = { factor = 1.09 }
+
+[[pair]]
+name = "flag passed to a callee"
+symbol = "run"
+[[pair.variant]]
+source = "function write(x:boolean){if(x)db.insert(1)}\nfunction run(){write(false)}"
+calls = ["run()"]
+expect = { writes = [0, 0] }
+[[pair.variant]]
+source = "function write(x:boolean){if(x)db.insert(1)}\nfunction run(){write(true)}"
+calls = ["run()"]
+expect = { writes = [1, 1] }
+[[pair.variant]]
+source = "function write(x:boolean){if(!x)db.insert(1)}\nfunction run(){write(false)}"
+calls = ["run()"]
+expect = { writes = [1, 1] }
+[[pair.variant]]
+source = "function write(x:boolean){if(x)db.insert(1)}\nfunction run(y:boolean){write(y)}"
+calls = ["run(true)", "run(false)"]
+expect = { writes = [0, 1] }
+[[pair.variant]]
+source = "function write(x:boolean){x=true;if(x)db.insert(1)}\nfunction run(){write(false)}"
+calls = ["run()"]
+expect = { writes = [1, 1] }
+[[pair.variant]]
+source = "function write(x=true){if(x)db.insert(1)}\nfunction run(){write()}"
+calls = ["run()"]
+expect = { writes = [1, 1] }
+
+[[pair]]
+name = "hidden and false links"
+symbol = "run"
+[[pair.variant]]
+source = "function deep(){db.insert(1)}\nfunction run(o:any){o.a=1;o.b=1;o.c=1;o.d=1;o.e=1;o.f=1;o.g=1;deep()}"
+calls = ["run({})"]
+expect = { writes = [1, 1], effects = ["db.write", "mutation.assign"] }
+[[pair.variant]]
+source = "function run(save:()=>void){save();function save(){db.insert(1)}}"
+calls = ["run(()=>{})"]
+expect = { writes = [1, 1] }
+[[pair.variant]]
+source = "function run(save:()=>void){save()}\nfunction save(){db.insert(1)}"
+calls = ["run(()=>{})"]
+expect = { writes = [0, 0], unknown = true }
+[[pair.variant]]
+source = "function run(){const db={insert(x:number){return x}};db.insert(1)}"
+calls = ["run()"]
+expect = { writes = [0, 0] }
+[[pair.variant]]
+source = "function run(){const go=db.insert;return go}"
+calls = ["run()"]
+expect = { writes = [0, 0] }
+
+# Added after the first run of decision_pairs.py. They guard the new walk
+# against false precision.
+[[pair]]
+name = "values that change on the way"
+symbol = "run"
+[[pair.variant]]
+source = "function run(n:number){let ready=false;for(let i=0;i<n;i++){if(ready)db.insert(1);ready=true}}"
+calls = ["run(1)", "run(3)"]
+expect = { writes = [0, -1] }
+[[pair.variant]]
+source = "function run(x:boolean){let on=true;if(x)on=false;if(on)db.insert(1)}"
+calls = ["run(true)", "run(false)"]
+expect = { writes = [0, 1] }
+[[pair.variant]]
+source = "function run(x:boolean){let on=true;const off=()=>{on=x};off();if(on)db.insert(1)}"
+calls = ["run(true)", "run(false)"]
+expect = { writes = [0, 1] }
+[[pair.variant]]
+source = "function make(){const list:number[]=[];return list}\nfunction run(){const a=make(),b=make();a.push(1);b.push(1)}"
+calls = ["run()"]
+expect = { same_target = false }
+[[pair.variant]]
+source = "function run(x:boolean){if(x)db.insert(1);else db.insert(2)}"
+calls = ["run(true)", "run(false)"]
+expect = { writes = [1, 1] }
+[[pair.variant]]
+source = "function run(){try{db.insert(1);throw Error()}catch{db.insert(2)}}"
+calls = ["run()"]
+expect = { writes = [2, 2] }
+[[pair.variant]]
+source = "function run(items:number[]){return items.map(()=>db.insert(1))}"
+calls = ["run([])", "run([1,2])"]
+expect = { writes = [0, -1] }
+[[pair.variant]]
+source = "function run(o:{send?:()=>void}){o.send?.()}"
+calls = ["run({})", "run({send(){}})"]
+expect = { writes = [0, 0], unknown = true }
+[[pair.variant]]
+source = "function go(done:()=>void){done();done()}\nfunction run(){go(()=>db.insert(1))}"
+calls = ["run()"]
+expect = { writes = [2, 2] }
+[[pair.variant]]
+source = "function a(x:boolean){if(x)db.insert(1)}\nfunction b(x:boolean){if(!x)db.insert(2)}\nfunction run(p:boolean,q:boolean){a(p);b(q)}"
+calls = ["run(true,false)", "run(false,true)"]
+expect = { writes = [0, 2] }
+[[pair.variant]]
+source = "function run(x:number){if(x>1){if(x>2)return;db.insert(1)}db.insert(2)}"
+calls = ["run(3)", "run(2)", "run(1)"]
+expect = { writes = [0, 2] }

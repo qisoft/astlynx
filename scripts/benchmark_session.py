@@ -72,7 +72,7 @@ class Stream:
             return event["result"]
 
 
-def codex(stream, model, cwd):
+def codex(stream, model, cwd, rules=RULES, effort="low"):
     stream.rpc("initialize", clientInfo={"name": "astlynx_bench", "version": "2"})
     stream.send({"method": "initialized"})
     account = object_field(stream.rpc("account/read")).get("account")
@@ -85,7 +85,7 @@ def codex(stream, model, cwd):
         sandbox="read-only",
         approvalPolicy="never",
         ephemeral=True,
-        baseInstructions=RULES,
+        baseInstructions=rules,
     )
     thread = started["thread"]["id"]
     previous = {}
@@ -93,7 +93,7 @@ def codex(stream, model, cwd):
     def decide(text, record, rates):
         nonlocal previous
         turn = stream.rpc(
-            "turn/start", threadId=thread, input=[{"type": "text", "text": text}], effort="low"
+            "turn/start", threadId=thread, input=[{"type": "text", "text": text}], effort=effort
         )["turn"]["id"]
         current = None
         replies = []
@@ -203,7 +203,7 @@ def claude(stream):
 
 
 @contextmanager
-def session(provider, model, *, live=False):
+def session(provider, model, *, live=False, rules=RULES, effort="low"):
     """Yield decide(new_text, request_record, rates) for one isolated attempt."""
     if not live or not model or provider not in api.KEYS:
         raise ValueError("CLI sessions require live opt-in, provider and model")
@@ -267,14 +267,14 @@ def session(provider, model, *, live=False):
                 "--model",
                 model,
                 "--effort",
-                "low",
+                effort,
                 "--input-format",
                 "stream-json",
                 "--output-format",
                 "stream-json",
                 "--verbose",
                 "--system-prompt",
-                RULES,
+                rules,
             ]
         with subprocess.Popen(
             cmd,
@@ -287,7 +287,11 @@ def session(provider, model, *, live=False):
         ) as process:
             try:
                 stream = Stream(process)
-                yield (codex(stream, model, str(cwd)) if provider == "codex" else claude(stream))
+                yield (
+                    codex(stream, model, str(cwd), rules, effort)
+                    if provider == "codex"
+                    else claude(stream)
+                )
             finally:
                 process.stdin.close()
                 try:

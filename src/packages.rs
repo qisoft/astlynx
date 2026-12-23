@@ -177,7 +177,7 @@ impl<'a> Libraries<'a> {
         let code = fs::read_to_string(&path)?;
         self.bytes += code.len();
         let key = hash(&serde_json::to_vec(&(
-            2,
+            3,
             &m.key,
             &package,
             &version,
@@ -335,6 +335,10 @@ impl<'a> Libraries<'a> {
             let mut path = chain.clone();
             path.push(step.clone());
             let expr = &site.expr;
+            if site.kind == "dispatch" {
+                events.push(json!({"kind":"dispatch","chain":path,"evidence":"unknown","reason":"unresolved library callback or factory"}));
+                continue;
+            }
             if !site.kind.is_empty() {
                 events.push(json!({"kind":site.kind,"chain":path,"evidence":"inferred","reason":"library syntax"}));
                 continue;

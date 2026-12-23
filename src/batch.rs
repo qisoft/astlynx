@@ -33,6 +33,11 @@ pub(crate) fn validate(q: &Value) -> Result<()> {
         serde_json::to_vec(queries)?.len() <= MAX_INPUT,
         "batch exceeds 128 KiB"
     );
+    ensure!(
+        queries.iter().filter(|q| q["op"] == "inspect").count() <= inspect::MAX_BATCH,
+        "expected at most {} inspect queries",
+        inspect::MAX_BATCH
+    );
     Ok(())
 }
 
@@ -55,6 +60,25 @@ fn default_limit() -> usize {
 fn read(graph: &graph::Graph, value: &Value) -> Result<Value> {
     use serde::Deserialize;
     ensure!(value.is_object(), "query object required");
+    if value["op"] == "inspect" {
+        inspect::validate(value)?;
+        ensure!(
+            [
+                "root",
+                "handle",
+                "item",
+                "compare",
+                "save_result",
+                "watch",
+                "verify_lsp"
+            ]
+            .iter()
+            .all(|k| value.get(k).is_none()),
+            "a batched inspect accepts name, owner, file, line, column, intent, select and limit"
+        );
+        let limit = value["limit"].as_u64().unwrap_or(12) as usize;
+        return graph.query(value, limit);
+    }
     let Query {
         op,
         name,
