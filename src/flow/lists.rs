@@ -2,6 +2,9 @@
 //! builds a list.
 use super::{builtin::Method, calls::Call, walk::Use, *};
 
+/// Objects in the result of one callback that are kept apart by round.
+const OBJECTS: usize = 256;
+
 impl<'a> Engine<'a, '_, '_> {
     pub(super) fn builtin(
         &mut self,
@@ -282,8 +285,19 @@ impl<'a> Engine<'a, '_, '_> {
             _ => (item.clone(), item.clone()),
         };
         let rounds = all.map(|all| all.len());
+        // Without a start value the first item has no round of its own.
+        let skipped = usize::from(call.arg(1).is_none());
+        let index = |round: usize| match (rounds, call.name.as_str()) {
+            (Some(count), "reduceRight") => Arg::new(Val::Num((count - round) as f64)),
+            (None, "reduceRight") => Arg::unknown(),
+            _ => Arg::new(Val::Num((round - 1 + skipped) as f64)),
+        };
+        let only = match rounds {
+            Some(1) => index(1),
+            _ => Arg::unknown(),
+        };
         let Some(Val::Func(c)) = call.arg(0).map(|a| &a.val) else {
-            return Ok(vec![start, item]);
+            return Ok(vec![start, item, only, list.clone()]);
         };
         let cx = cx.repeated(false);
         let (mut given, mut last) = (start.clone(), start);
@@ -292,7 +306,7 @@ impl<'a> Engine<'a, '_, '_> {
                 given = given.join(Arg::unknown());
                 break;
             }
-            let args = [last.clone(), item.clone()];
+            let args = [last.clone(), item.clone(), index(round), list.clone()];
             let run = |e: &mut Self| {
                 let this = c.receiver(None);
                 e.again(|e| e.callback_on(call, c, this, &args, &cx, Use::Value))
@@ -304,7 +318,7 @@ impl<'a> Engine<'a, '_, '_> {
             given = given.join(next.clone());
             last = next;
         }
-        Ok(vec![given, item])
+        Ok(vec![given, item, only, list.clone()])
     }
 
     /// Put what a callback has returned into a list, once for each round. Every
@@ -313,30 +327,49 @@ impl<'a> Engine<'a, '_, '_> {
         for round in 0..count {
             let own = match round {
                 0 => value.clone(),
-                _ => self.another(value, round, mark, 0),
+                _ => self.another(value, (round, mark), &mut HashMap::new()),
             };
             self.hold(items, &own);
         }
     }
 
-    /// The same object from another round.
-    fn another(&mut self, value: &Arg<'a>, round: usize, mark: usize, depth: usize) -> Arg<'a> {
+    /// The same object from another round. Objects in it that several names share
+    /// stay one object.
+    fn another(
+        &mut self,
+        value: &Arg<'a>,
+        (round, mark): (usize, usize),
+        known: &mut HashMap<*const Shape<'a>, Rc<Shape<'a>>>,
+    ) -> Arg<'a> {
         let Some(shape) = value.state().cloned() else {
             return value.clone();
         };
         let made = value.home == Home::Local && shape.born.frame > mark;
-        if !made || depth >= MAX_DEPTH {
+        if !made {
             return value.clone();
         }
-        let next = shape.twin(self.here);
-        self.shapes.push(next.clone());
-        for (name, part) in next.entries() {
-            self.work += 1;
-            if part.state().is_some() {
-                let part = self.another(&part, round, mark, depth + 1);
-                next.replace(&name, part);
+        let next = match known.get(&Rc::as_ptr(&shape)) {
+            Some(next) => next.clone(),
+            None => {
+                self.work += 1 + shape.len();
+                if self.work > MAX_WORK || known.len() >= OBJECTS {
+                    // Nobody can tell the objects of both rounds apart.
+                    self.limited = true;
+                    shape.blur();
+                    return value.clone();
+                }
+                let next = shape.twin(self.here);
+                self.shapes.push(next.clone());
+                known.insert(Rc::as_ptr(&shape), next.clone());
+                for (name, part) in next.entries() {
+                    if part.state().is_some() {
+                        let part = self.another(&part, (round, mark), known);
+                        next.replace(&name, part);
+                    }
+                }
+                next
             }
-        }
+        };
         let val = match &value.val {
             Val::Object(kind) => Val::Object(kind.with(next)),
             other => other.clone(),

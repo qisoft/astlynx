@@ -605,7 +605,10 @@ fn only_headers_identify_a_platform_request() {
     let only = "export function run(){ return fetch('/pay', { method: 'POST', idempotencyKey: 'fixed' } as any) }";
     assert_eq!(network(only)["identity"], Value::Null);
     let both = "export function run(){ return fetch('/pay', { headers: { 'Idempotency-Key': 'a', 'idempotency-key': crypto.randomUUID() } }) }";
-    assert!(repeat(both).contains("unknown"));
+    // Both values are sent together.
+    assert!(repeat(both).contains("can send another key"));
+    let pairs = "export function run(){ return fetch('/pay', { headers: [['Idempotency-Key', crypto.randomUUID()]] }) }";
+    assert!(repeat(pairs).contains("can send another key"));
     let getter = "export function run(){ return fetch('/pay', { get method(){ return 'POST' } }) }";
     assert_eq!(network(getter)["method"], "POST");
 }

@@ -203,7 +203,7 @@ pub(super) fn global(path: &str, args: usize) -> Option<&'static str> {
         | ("process", "hrtime" | "hrtime.bigint" | "uptime") => "time",
         ("Date", "") if args == 0 => "time",
         ("Object", "assign" | "defineProperty" | "defineProperties" | "setPrototypeOf")
-        | ("Reflect", "set" | "deleteProperty" | "defineProperty") => "assign",
+        | ("Reflect", "set" | "deleteProperty" | "defineProperty" | "setPrototypeOf") => "assign",
         ("crypto", "randomUUID" | "getRandomValues") => "random",
         ("fetch", "") | ("navigator", "sendBeacon") => "network",
         ("console", _) => "log",
@@ -277,6 +277,26 @@ pub(super) fn buffer(path: &str) -> bool {
 /// A list of numbers in such memory.
 pub(super) fn typed(path: &str) -> bool {
     path.ends_with("Array") && path != "Array" && !path.contains('.')
+}
+
+/// The first argument is an object that the function changes in place: its
+/// numbers, or what other code can do with it.
+pub(super) fn writes_argument(path: &str) -> bool {
+    matches!(
+        path,
+        "Atomics.store"
+            | "Atomics.add"
+            | "Atomics.sub"
+            | "Atomics.and"
+            | "Atomics.or"
+            | "Atomics.xor"
+            | "Atomics.exchange"
+            | "Atomics.compareExchange"
+            | "Object.freeze"
+            | "Object.seal"
+            | "Object.preventExtensions"
+            | "Reflect.preventExtensions"
+    )
 }
 
 /// The method always fails on a list that is frozen or sealed.

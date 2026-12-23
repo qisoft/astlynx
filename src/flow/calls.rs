@@ -735,7 +735,18 @@ impl<'a> Engine<'a, '_, '_> {
         let fills = ["getRandomValues", "randomFillSync", "randomFill"];
         let operation = operation.rsplit('.').next().unwrap_or(operation);
         if kind == "random" && fills.contains(&operation) {
-            return self.fill(call, cx);
+            let Some(buffer) = call.arg(0).cloned() else {
+                return Ok(call.opaque());
+            };
+            let random = BTreeSet::from(["random".to_owned()]);
+            self.writes_argument(call, &buffer, Some(&random), cx);
+            for a in call.args.iter().skip(1) {
+                self.release(a, "callback", cx, 0)?;
+            }
+            // The buffer is the result as well.
+            let mut out = buffer;
+            out.fresh.extend(random);
+            return Ok(out);
         }
         self.escape(call, cx)?;
         let mut out = call.opaque();
@@ -747,36 +758,38 @@ impl<'a> Engine<'a, '_, '_> {
         Ok(out)
     }
 
-    /// Random bytes go into a buffer of the caller, which is the result as well.
-    fn fill(&mut self, call: &Call<'a>, cx: &Cx) -> Result<Arg<'a>> {
-        let Some(buffer) = call.arg(0).cloned() else {
-            return Ok(call.opaque());
-        };
+    /// A built-in changes an object that it was given. The sources belong to
+    /// numbers that go into its memory.
+    pub(super) fn writes_argument(
+        &mut self,
+        call: &Call<'a>,
+        object: &Arg<'a>,
+        sources: Option<&BTreeSet<String>>,
+        cx: &Cx,
+    ) {
         let link = call.link.clone();
         let reason = "built-in writes its argument";
-        if let Some(step) = self.emit(cx, "mutation.array", "proven", reason, link) {
-            step.scope = Some(buffer.home);
-            step.data.insert("target".into(), json!(buffer.id));
-            if !buffer.id.is_empty() {
-                step.data.insert("resource".into(), json!(buffer.id));
+        let kind = match sources {
+            Some(_) => "mutation.array",
+            None => "mutation.assign",
+        };
+        if let Some(step) = self.emit(cx, kind, "proven", reason, link) {
+            step.scope = Some(object.home);
+            step.data.insert("target".into(), json!(object.id));
+            if !object.id.is_empty() {
+                step.data.insert("resource".into(), json!(object.id));
             }
         }
-        let random = "random".to_owned();
-        if let Some(shape) = buffer.shared() {
-            shape.blur();
-            shape.mix([random.clone()]);
-        }
-        if !buffer.id.is_empty() {
-            let known = self.poured.entry(buffer.id.clone()).or_default();
-            known.insert(random.clone());
-        }
         self.epoch += 1;
-        for a in call.args.iter().skip(1) {
-            self.release(a, "callback", cx, 0)?;
+        let Some(sources) = sources else { return };
+        if let Some(shape) = object.shared() {
+            shape.blur();
+            shape.mix(sources.iter().cloned().collect::<Vec<_>>());
         }
-        let mut out = buffer;
-        out.fresh.insert(random);
-        Ok(out)
+        if !object.id.is_empty() {
+            let known = self.poured.entry(object.id.clone()).or_default();
+            known.extend(sources.iter().cloned());
+        }
     }
 
     /// Run a callback of a known function in place. Some built-ins pass a

@@ -9,6 +9,9 @@ use super::{
 /// Objects inside of objects that a copy or a text includes.
 const MAX_SERIALIZED: usize = 32;
 
+/// The reason of a write that an object refuses.
+pub(super) const FIXED: &str = "changes a property that cannot change";
+
 /// What a call makes out of an object.
 pub(super) enum Text {
     /// Another object. Nothing in the first one takes part.
@@ -399,6 +402,11 @@ impl<'a> Engine<'a, '_, '_> {
             _ => None,
         };
         if let Some(Member::Method(def, kind)) = member {
+            if self.blocks(target, name, kind) {
+                self.emit(cx, "error", "inferred", FIXED, link);
+                self.path.leave(Exit::Throw);
+                return Ok(());
+            }
             if self.sets(target, name, kind) {
                 let this = Some(target.clone());
                 self.enter_call(&def, None, this, &[value], link, cx, Use::Discarded)?;
@@ -408,8 +416,7 @@ impl<'a> Engine<'a, '_, '_> {
         if let Val::Object(Kind::Literal(shape)) = &target.val {
             match shape.refuses(name) {
                 Some(true) if target.exact => {
-                    let reason = "changes a property that cannot change";
-                    self.emit(cx, "error", "inferred", reason, link);
+                    self.emit(cx, "error", "inferred", FIXED, link);
                     self.path.leave(Exit::Throw);
                     return Ok(());
                 }

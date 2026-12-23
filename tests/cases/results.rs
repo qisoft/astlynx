@@ -280,6 +280,72 @@ const CASES: &[Case] = &[
         ONE,
         "class C { x = db.insert(1) }\nexport function run(){ const make = Reflect.construct; make(C, []) }",
     ),
+    case(
+        "a promise is an object to a plain loop",
+        "network",
+        Some((1, None)),
+        "export function run(){ for (const p of [Promise.resolve(false)]) { if (p) fetch('/write') } }",
+    ),
+    case(
+        "the promise of an async function settles later",
+        "db.write",
+        ONE,
+        "async function later(){ return Promise.reject(1) }\nexport async function run(){ await Promise.race([later(), 42]); db.insert(1) }",
+    ),
+    case(
+        "a round that may leave does not hide the next item",
+        "network",
+        Some((0, None)),
+        "export async function run(flag){ try { for await (const x of [1, { then(ok){ fetch('/write'); ok(2) } }]) { if (flag) break } } catch {} }",
+    ),
+    case(
+        "a getter alone refuses a write",
+        "db.write",
+        None,
+        "export function run(){ const o: any = { get x(){ return 1 } }; o.x = 2; db.insert(1) }",
+    ),
+    case(
+        "also in a class",
+        "db.write",
+        None,
+        "class C { get x(){ return 1 } }\nexport function run(){ const c: any = new C(); c.x = 2; db.insert(1) }",
+    ),
+    case(
+        "a reducer gets its list",
+        "db.write",
+        Some((0, None)),
+        "export function run(){ [() => db.insert(1)].reduce((acc: any, value, index, array) => array[0](), 0) }",
+    ),
+    case(
+        "and the position",
+        "db.write",
+        None,
+        "export function run(){ [1].reduce((acc: any, value, index) => { if (index) db.insert(1); return acc }, 0) }",
+    ),
+    case(
+        "which starts behind the first item without a start value",
+        "db.write",
+        Some((0, None)),
+        "export function run(){ [1, 2].reduce((acc: any, value, index) => { if (index === 1) db.insert(1); return acc }) }",
+    ),
+    case(
+        "atomic numbers belong to the caller",
+        "mutation.array",
+        ONE,
+        "export function run(view){ Atomics.store(view, 0, 1) }",
+    ),
+    case(
+        "freezing changes the object of the caller",
+        "mutation.assign",
+        ONE,
+        "export function run(o){ Object.freeze(o) }",
+    ),
+    case(
+        "a typed buffer can be filled",
+        "mutation.array",
+        ONE,
+        "export function run(bytes: Uint8Array){ bytes.fill(0) }",
+    ),
 ];
 
 #[test]
@@ -372,6 +438,57 @@ fn a_script_ignores_a_refused_write() {
         "exports.run = function run(){ const o = Object.freeze({ x: 1 }); o.x = 2; db.insert(o.x) }\n",
     );
     let v = inspect(&s, "run", &["--from", "a.js", "--intent", "retry"]);
+    assert_eq!(kind(&v, "db.write")["at_least"], 1, "{v}");
+}
+
+#[test]
+fn a_function_can_be_strict_in_a_script() {
+    let s = Sandbox::new();
+    s.write(
+        "a.js",
+        "exports.run = function run(){ 'use strict'; const o = Object.freeze({ x: 1 }); o.x = 2; db.insert(o.x) }\nclass C { go(){ const o = Object.freeze({ x: 1 }); o.x = 2; db.insert(o.x) } }\nexports.C = C\n",
+    );
+    for name in ["run", "go"] {
+        let v = inspect(&s, name, &["--from", "a.js", "--intent", "retry"]);
+        assert!(kind(&v, "db.write").is_null(), "{v}");
+    }
+}
+
+#[test]
+fn an_object_with_two_names_is_not_stable() {
+    let stable = |code: &str| {
+        let (v, _) = steps(code, "cache");
+        v["inputs"]["items"][0]["stable"].to_string()
+    };
+    let shared = "const original = { rate: 1 }\nconst alias = original\nexport function set(){ original.rate++ }\nexport function run(){ return alias.rate }";
+    assert_eq!(stable(shared), "\"unknown\"");
+    let own = "const rates = { rate: 1 }\nexport function run(){ return rates.rate }";
+    assert_eq!(stable(own), "\"yes\"");
+}
+
+#[test]
+fn an_attribute_can_hold_an_element() {
+    let s = Sandbox::new();
+    s.write(
+        "a.tsx",
+        "export function run(){ return <Panel icon=<Icon src={fetch('/icon')} /> title=<>{db.insert(1)}</> /> }\n",
+    );
+    let v = inspect(&s, "run", &["--from", "a.tsx", "--intent", "retry"]);
+    assert!(!kind(&v, "network").is_null(), "{v}");
+    assert!(!kind(&v, "db.write").is_null(), "{v}");
+}
+
+#[test]
+fn objects_of_every_round_stay_bounded() {
+    let mut body = String::from("const o0 = {}; ");
+    for i in 1..8 {
+        let parts: String = (0..10).map(|p| format!("p{p}: o{}, ", i - 1)).collect();
+        body.push_str(&format!("const o{i} = {{ {parts} }}; "));
+    }
+    let code = format!(
+        "export function run(){{ const all: any[] = [1, 2].map(() => {{ {body} return o7 }}); all[1].p0.p0.x = 1; if (all[1].p1.p1.x) db.insert(1) }}"
+    );
+    let (v, _) = steps(&code, "retry");
     assert_eq!(kind(&v, "db.write")["at_least"], 1, "{v}");
 }
 

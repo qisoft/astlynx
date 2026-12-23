@@ -170,6 +170,15 @@ impl<'a> Engine<'a, '_, '_> {
                     }
                     _ => {}
                 }
+                if let Some(object) = call.arg(0).filter(|a| !a.constant()) {
+                    if builtin::writes_argument(path) {
+                        let numbers = path.starts_with("Atomics.").then(|| {
+                            let given = call.args.iter().skip(1);
+                            given.flat_map(Arg::sources).collect()
+                        });
+                        self.writes_argument(call, object, numbers.as_ref(), cx);
+                    }
+                }
                 if throwing(path, &call.args) {
                     self.risk();
                 }
@@ -246,11 +255,13 @@ impl<'a> Engine<'a, '_, '_> {
                             out.val = Val::Unknown;
                         }
                     }
-                    "Object.freeze" | "Object.seal" => {
+                    "Object.freeze" | "Object.seal" | "Object.preventExtensions" => {
                         if let Some(a) = call.arg(0) {
                             if let Some(shape) = a.shared() {
                                 let lock = match path {
                                     _ if !(a.exact && self.certain(shape, cx)) => Lock::Maybe,
+                                    // Its properties can still be deleted.
+                                    "Object.preventExtensions" => Lock::Maybe,
                                     "Object.seal" => Lock::Sealed,
                                     _ => Lock::Frozen,
                                 };
@@ -615,8 +626,10 @@ impl<'a> Engine<'a, '_, '_> {
 
 impl Method {
     pub(super) fn from(name: &str) -> Self {
-        // Dates and typed arrays have setters. Everything else only reads.
-        if name.starts_with("set") {
+        // Dates, typed arrays, buffers and lists of parameters.
+        let writes = ["fill", "reverse", "sort", "copyWithin", "append", "delete"];
+        let starts = ["set", "write", "swap"];
+        if writes.contains(&name) || starts.iter().any(|start| name.starts_with(start)) {
             Self::Collection
         } else {
             Self::Read

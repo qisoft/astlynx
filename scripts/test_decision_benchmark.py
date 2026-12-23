@@ -57,6 +57,11 @@ class Tasks(unittest.TestCase):
             broken = check("number")
             self.assertFalse(broken["ok"])
             self.assertIn("TS2322", broken["error"])
+            (Path(folder) / "a.ts").write_text("export const f = (x: string) => x.length\nexport const g: Missing = 1\n")
+            self.assertFalse(check("string")["ok"])
+            tools = os.environ["DECISION_TOOLS"]
+            self.assertTrue(tasks.typed(folder, use("string"), tools, trusted=True, whole=False)["ok"])
+            self.assertFalse(tasks.typed(folder, use("number"), tools, trusted=True, whole=False)["ok"])
 
     def test_grading_separates_unsafe_wrong_and_abstained(self):
         task = {"expected": {"a": "yes", "n": 2}, "unsafe": {"n": [1]}}
@@ -250,7 +255,7 @@ class Driver(unittest.TestCase):
             for arm, key in (("new-intent", "intent"), ("new-select", "select")):
                 row = bench.new_row(options(), task, arm, "codex", 1)
                 tools = bench.Tools(project, task, arm, row)
-                for option in ({}, {key: None}, {key: ""}, {key: []}):
+                for option in ({}, {key: None}, {key: ""}, {key: []}, {key: "retry", "limit": 1}, {key: "retry", "line": 3}):
                     with self.assertRaises(bench.ToolError):
                         tools.ast("inspect", "netPrice", option)
                 self.assertEqual(row["inspections"], [])

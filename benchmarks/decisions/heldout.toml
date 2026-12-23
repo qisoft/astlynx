@@ -483,6 +483,7 @@ code = '''
 import { createRetryer } from './packages/query-core/src/retryer'
 const wait = (ms) => new Promise((r) => setTimeout(r, ms, 'hung'))
 const run = async (extra) => { let calls = 0, fails = 0; const r = createRetryer({ fn: async () => { calls++; throw new Error('E') }, onFail: () => fails++, networkMode: 'always', canRun: () => true, retryDelay: 1, ...extra }); const end = await Promise.race([r.start().then(() => 'ok', (e) => e.message), wait(100)]); return { calls, fails, end, status: r.status() } }
+await check('same error', async () => { class Own extends Error {} for (const at of ['retry', 'retryDelay']) { const own = new Own('S'); const r = createRetryer({ fn: async () => { throw new Error('E') }, networkMode: 'always', canRun: () => true, retry: 2, retryDelay: 1, [at]: () => { throw own } }); equal(await Promise.race([r.start().catch((e) => e === own), wait(100)]), true) } }, true)
 await check('retry throws', async () => equal(await run({ retry: () => { throw new Error('R') } }), { calls: 1, fails: 0, end: 'R', status: 'rejected' }), true)
 await check('delay throws', async () => equal(await run({ retry: 2, retryDelay: () => { throw new Error('D') } }), { calls: 1, fails: 0, end: 'D', status: 'rejected' }), true)
 await check('normal retries', async () => equal(await run({ retry: 2 }), { calls: 3, fails: 2, end: 'E', status: 'rejected' }), true)
@@ -517,6 +518,11 @@ new = '''
           reject(callbackError)
           return
         }'''
+[[task.mutant]]
+spoils = true
+file = "packages/query-core/src/retryer.ts"
+old = "          reject(callbackError)"
+new = "          reject(new Error((callbackError as Error).message))"
 
 [[task]]
 id = "h12-lru-function"
@@ -639,6 +645,7 @@ import { Throttler, ThrottlerByKey } from './src/vs/base/common/async'
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))
 const size = (t) => t.throttlers.size
 await check('sync throw rejects', async () => { const t = new ThrottlerByKey(); let p; p = t.queue('k', () => { throw new Error('boom') }); equal(await p.then(() => 'ok', (e) => e.message), 'boom'); await wait(1); equal(size(t), 0) }, true)
+await check('same error', async () => { class Own extends Error {} const own = new Own('boom'), t = new ThrottlerByKey(); equal(await t.queue('k', () => { throw own }).catch((e) => e === own), true) }, true)
 await check('usable afterwards', async () => { const t = new ThrottlerByKey(); await t.queue('k', () => { throw new Error('x') }).catch(() => {}); equal(await t.queue('k', async () => 5), 5); await wait(1); equal(size(t), 0) }, true)
 await check('coalesces', async () => { const t = new ThrottlerByKey(), ran = []; let done; const a = t.queue('k', () => { ran.push('a'); return new Promise((r) => (done = r)) }); const b = t.queue('k', async () => { ran.push('b'); return 'b' }), c = t.queue('k', async () => { ran.push('c'); return 'c' }); done('a'); equal(await Promise.all([a, b, c]), ['a', 'c', 'c']); equal(ran, ['a', 'c']); await wait(1); equal(size(t), 0) }, true)
 await check('keys are independent', async () => { const t = new ThrottlerByKey(); let done; const a = t.queue('a', () => new Promise((r) => (done = r))); equal(await t.queue('b', async () => 1), 1); equal(size(t) >= 1, true); done(2); equal(await a, 2) }, true)
@@ -657,6 +664,11 @@ new = '''
 			result = Promise.reject(error);
 		}
 		return result.finally(() => {'''
+[[task.mutant]]
+spoils = true
+file = "src/vs/base/common/async.ts"
+old = "			result = Promise.reject(error);"
+new = "			result = Promise.reject(new Error(error.message));"
 
 [[task]]
 id = "h15-retry-policy"
@@ -676,10 +688,15 @@ await check('waits between', async () => { const f = counted(9); equal(await wai
 await check('stops', async () => { const f = counted(9); equal(await waited(async () => { const e = await retry(f, 50, 5, (x) => x.message !== 'e2').catch((x) => x); equal([e.message, f.n], ['e2', 2]) }), [50]) }, true)
 await check('continues', async () => { const f = counted(2); equal(await retry(f, 1, 5, () => true), 3) }, true)
 '''
+types = '''
+import { retry } from './src/vs/base/common/async'
+export const three: Promise<number> = retry(async () => 1, 5, 3)
+export const four: Promise<string> = retry(async () => 'a', 5, 3, (error: Error) => error.message === 'x')
+'''
 [[task.reference]]
 file = "src/vs/base/common/async.ts"
 old = "export async function retry<T>(task: ITask<Promise<T>>, delay: number, retries: number): Promise<T> {"
-new = "export async function retry<T>(task: ITask<Promise<T>>, delay: number, retries: number, shouldRetry: (error: Error) => boolean = () => true): Promise<T> {"
+new = "export async function retry<T>(task: ITask<Promise<T>>, delay: number, retries: number, shouldRetry?: (error: Error) => boolean): Promise<T> {"
 [[task.reference]]
 file = "src/vs/base/common/async.ts"
 old = '''
@@ -689,10 +706,15 @@ old = '''
 new = '''
 			lastError = error;
 
-			if (i === retries - 1 || !shouldRetry(error)) {
+			if (i === retries - 1 || shouldRetry?.(error) === false) {
 				break;
 			}
 			await timeout(delay);'''
+[[task.mutant]]
+spoils = true
+file = "src/vs/base/common/async.ts"
+old = "shouldRetry?: (error: Error) => boolean"
+new = "shouldRetry: ((error: Error) => boolean) | undefined"
 
 [[task]]
 id = "h16-limiter-clear"

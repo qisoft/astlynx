@@ -326,13 +326,14 @@ class Tools:
             option = {"file": option}
         if not isinstance(option, dict):
             raise ToolError("expected an options object")
+        # An arm that forces an option offers nothing else that changes the card.
+        forced = {"new-full": set(), "new-default": set(), "new-intent": {"intent"}, "new-select": {"select"}}
         extra = set() if version(self.arm) == "base" else set(NEW_OPTIONS)
-        if unknown := set(option) - {"file", "intent", "select", "limit", *extra}:
+        allowed = forced.get(self.arm, {"intent", "select", "limit", *extra})
+        if unknown := set(option) - {"file", *allowed}:
             raise ToolError(f"unknown inspect option: {', '.join(sorted(unknown))}")
         if self.arm == "new-full":
-            option = {"select": FULL, **{k: option[k] for k in ("file",) if k in option}}
-        elif self.arm == "new-default":
-            option = {k: option[k] for k in ("file",) if k in option}
+            option = {"select": FULL, **option}
         elif self.arm in ("new-intent", "new-select") and not option.get(self.arm[4:]):
             raise ToolError(f"option {self.arm[4:]} is required")
         for key, value in option.items():

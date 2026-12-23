@@ -528,9 +528,12 @@ impl<'a> Engine<'a, '_, '_> {
             value.fresh.clone_from(&outcome.value.fresh);
             return Ok(value);
         }
-        if self.rejected.contains(&promised)
-            || is_async && !suspended && fails == Some(Fate::Rejects)
-        {
+        // The promise of an async function takes over another one only later.
+        let rejected = match is_async {
+            true => !suspended && fails == Some(Fate::Rejects),
+            false => self.rejected.contains(&promised),
+        };
+        if rejected {
             self.rejected.insert(promise.clone());
         }
         Ok(match is_async {

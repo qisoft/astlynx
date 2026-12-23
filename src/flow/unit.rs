@@ -76,15 +76,24 @@ impl<'a> Unit<'a> {
         })
     }
 
-    /// The whole file is strict code. A class or a function in another file can
-    /// be strict on its own.
-    pub fn strict(&self) -> bool {
+    /// A refused write throws here. Modules and classes are strict, and a file
+    /// or a function can ask for it.
+    pub fn strict(&self, at: Span) -> bool {
+        let asks = |all: &[Directive]| all.iter().any(|d| d.directive == "use strict");
         let program = self.program;
-        let mut directives = program.directives.iter();
-        directives.any(|d| d.directive == "use strict")
-            || self.path.ends_with(".mjs")
-            || self.path.ends_with(".mts")
-            || program.body.iter().any(|s| s.is_module_declaration())
+        let module = [".mjs", ".mts"].iter().any(|end| self.path.ends_with(end))
+            || program.body.iter().any(|s| s.is_module_declaration());
+        let around = |span: Span| span.contains_inclusive(at);
+        module
+            || asks(&program.directives)
+            || self.sem.nodes().iter().any(|n| match n.kind() {
+                AstKind::Class(c) => around(c.span),
+                AstKind::Function(f) => {
+                    around(f.span) && f.body.as_ref().is_some_and(|b| asks(&b.directives))
+                }
+                AstKind::ArrowFunctionExpression(f) => around(f.span) && asks(&f.body.directives),
+                _ => false,
+            })
     }
 
     /// 1-based line and byte column, as in graph facts.

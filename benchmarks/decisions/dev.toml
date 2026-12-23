@@ -346,6 +346,7 @@ await check('line total', () => { p.applySurcharge(20); equal(p.lineTotal([{ sku
 await check('same value keeps cache', () => { p.quote('pen', 1); priced = 0; p.applySurcharge(20); equal(p.quote('pen', 1), 260); equal(priced, 0) })
 await check('back again', () => { p.applySurcharge(0); equal(p.quote('pen', 1), 240) }, true)
 await check('net price', () => equal(p.netPrice('pen', 10), 1900))
+await check('private', () => { equal('quotes' in p, false); equal(Object.values(p).some((v) => v instanceof Map), false) })
 '''
 [[task.reference]]
 file = "src/pricing.ts"
@@ -358,6 +359,11 @@ new = '''
 file = "src/pricing.ts"
 old = "  if (known !== undefined) return known"
 new = ""
+[[task.mutant]]
+spoils = true
+file = "src/pricing.ts"
+old = "const quotes ="
+new = "export const quotes ="
 
 [[task]]
 id = "d09-reserve-race"

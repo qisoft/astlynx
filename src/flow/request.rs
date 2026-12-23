@@ -3,7 +3,7 @@ use super::{builtin::Method, calls::Call, *};
 
 impl<'a> Engine<'a, '_, '_> {
     /// Method, address, identity and changing inputs of an outgoing effect.
-    pub(super) fn request(&self, call: &Call<'a>, kind: &str) -> Map<String, Value> {
+    pub(super) fn request(&mut self, call: &Call<'a>, kind: &str) -> Map<String, Value> {
         let mut out = Map::new();
         // The platform ignores everything behind the options.
         let given = match call.fetch {
@@ -40,7 +40,11 @@ impl<'a> Engine<'a, '_, '_> {
             true => {
                 let options = args.iter().filter_map(|a| Some((a.exact, sent(a)?)));
                 let mut options = options.filter_map(|(e, s)| Some((e, s.prop("headers")?)));
-                if let Some((exact, headers)) = options.next() {
+                if let Some((exact, mut headers)) = options.next() {
+                    if !unique(&headers) {
+                        // A list of pairs, or names that only differ in case.
+                        headers = self.headers_of(Some(&headers), String::new());
+                    }
                     let all = sent(&headers).map(|shape| shape.entries());
                     let all = all
                         .into_iter()
@@ -327,6 +331,16 @@ impl<'a> Engine<'a, '_, '_> {
         }
         self.builtin(call, Method::Collection, "mutation.collection", cx)
     }
+}
+
+/// Every header has a property of its own.
+fn unique(headers: &Arg) -> bool {
+    let Val::Object(Kind::Literal(shape)) = &headers.val else {
+        return !matches!(headers.val, Val::Object(Kind::Array(_)));
+    };
+    let mut seen = HashSet::new();
+    let mut names = shape.names().into_iter();
+    names.all(|name| seen.insert(name.to_ascii_lowercase()))
 }
 
 /// The text of a header that has got two values. Both are sent.

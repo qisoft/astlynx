@@ -636,6 +636,10 @@ impl<'a> Engine<'a, '_, '_> {
                 self.accessor(c, &object, &[value], link, cx)?;
                 return Ok(());
             }
+            if certain && name.as_ref().is_some_and(|n| shape.has_getter(n)) && setters.is_empty() {
+                self.refused(f, span, cx);
+                return Ok(());
+            }
             if setters.is_empty() && name.as_ref().is_none_or(|n| shape.has_getter(n)) {
                 // Modules are strict. There a write without a setter throws.
                 self.risk();
@@ -665,6 +669,10 @@ impl<'a> Engine<'a, '_, '_> {
         }
         if let (Val::Class(class), Some(name)) = (&object.val, &name) {
             if let Some(Member::Method(def, kind)) = self.static_member(class, name, true) {
+                if self.blocks(&object, name, kind) {
+                    self.refused(f, span, cx);
+                    return Ok(());
+                }
                 if self.sets(&object, name, kind) {
                     self.property(f, &object, def, Some(value), span, cx)?;
                     return Ok(());
@@ -673,6 +681,10 @@ impl<'a> Engine<'a, '_, '_> {
         }
         if let (Val::Object(Kind::Instance(class, ..)), Some(name)) = (&object.val, &name) {
             if let Some(Member::Method(def, kind)) = self.class_member(class, name, true) {
+                if self.blocks(&object, name, kind) {
+                    self.refused(f, span, cx);
+                    return Ok(());
+                }
                 if self.sets(&object, name, kind) {
                     self.property(f, &object, def, Some(value), span, cx)?;
                     return Ok(());
@@ -693,14 +705,30 @@ impl<'a> Engine<'a, '_, '_> {
 
     /// The object does not take the change. Only strict code throws then.
     fn refused(&mut self, f: &Rc<Frame<'a>>, span: Span, cx: &Cx) {
-        if f.unit.strict() {
+        if f.unit.strict(span) {
             let link = self.link(&f.unit, span);
-            let reason = "changes a property that cannot change";
-            self.emit(cx, "error", "inferred", reason, link);
+            self.emit(cx, "error", "inferred", copies::FIXED, link);
             self.path.leave(Exit::Throw);
         } else {
             self.risk();
         }
+    }
+
+    /// The class only has a getter for the name, and nothing can hide it.
+    pub(super) fn blocks(&self, object: &Arg<'a>, name: &str, kind: MethodDefinitionKind) -> bool {
+        let known = match &object.val {
+            Val::Object(Kind::Instance(_, open, fields)) => {
+                let own = fields
+                    .as_ref()
+                    .is_some_and(|fields| fields.is_open() || fields.prop(name).is_some());
+                object.exact && !open && !own
+            }
+            _ => object.exact,
+        };
+        let id = members::bare(&object.id);
+        kind == MethodDefinitionKind::Get
+            && known
+            && !self.replaced.contains_key(&(id, name.to_owned()))
     }
 
     /// A write runs the setter. An accessor without one lets it throw.

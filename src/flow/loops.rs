@@ -230,7 +230,10 @@ impl<'a> Engine<'a, '_, '_> {
         let end = all.iter().position(ends).filter(|_| waits);
         all.truncate(end.map_or(all.len(), |end| end + 1));
         let reached = &all[..end.unwrap_or(all.len())];
-        let mut reached: Vec<_> = reached.iter().cloned().map(promise::flat).collect();
+        let mut reached = reached.to_vec();
+        if waits {
+            reached = reached.into_iter().map(promise::flat).collect();
+        }
         let last = self.last_round(f, (left, body), &reached, cx, at)?;
         if let Some((round, _)) = &last {
             all.truncate(round + 1);
@@ -266,12 +269,23 @@ impl<'a> Engine<'a, '_, '_> {
             // Nobody takes what is behind the round that ends the loop.
             let early = end.leaves();
             e.adopt(end);
-            let rest = given[..all.len()].iter().skip(1);
-            for item in rest.filter(|_| !(early && cx.caught)) {
-                if !e.path.dead {
-                    let item = e.awaited(f, item.clone(), left.span(), Use::Awaited, cx)?;
-                    e.arrives(&item, cx);
+            let inner = match early {
+                true => cx.guarded("no earlier round leaves the loop"),
+                false => cx.clone(),
+            };
+            for item in given[..all.len()].iter().skip(1) {
+                if e.path.dead {
+                    break;
                 }
+                let next = |e: &mut Self| {
+                    let item = e.awaited(f, item.clone(), left.span(), Use::Awaited, &inner)?;
+                    e.arrives(&item, &inner);
+                    Ok(item)
+                };
+                match early {
+                    true => e.aside(&BTreeSet::new(), next)?,
+                    false => next(e)?,
+                };
             }
             if let Some(exits) = leaves.filter(|_| !e.path.dead) {
                 e.path.dead = true;

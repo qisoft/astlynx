@@ -646,6 +646,8 @@ impl<'a> Engine<'a, '_, '_> {
 
     /// Can a later read see another value? Lists the evidence either way.
     pub fn stability(&mut self, input: &Input<'a>) -> Result<Value> {
+        // Another name of the same object exists.
+        let mut borrowed = false;
         let (uses, declared, fixed) = match &input.source {
             Source::Environment => {
                 return Ok(json!({"stable":"no","reason":"environment"}));
@@ -655,10 +657,11 @@ impl<'a> Engine<'a, '_, '_> {
                 let span = unit.sem.scoping().symbol_span(*id);
                 let fixed = match unit.declaration(*id).1 {
                     AstKind::VariableDeclarator(v) => {
+                        borrowed = v.init.as_ref().is_some_and(|e| !own_object(e));
                         v.kind.is_const()
                             && v.init.as_ref().is_some_and(|e| {
                                 let frozen = unit.slice(e.span()).starts_with("Object.freeze(");
-                                let closed = frozen || sealed(unit, *id);
+                                let closed = frozen || !borrowed && sealed(unit, *id);
                                 e.get_inner_expression().is_literal()
                                     || self
                                         .symbol(unit, *id)
@@ -705,18 +708,37 @@ impl<'a> Engine<'a, '_, '_> {
             out["stable"] = json!("no");
             out["reason"] = json!("written elsewhere");
             out["writers"] = json!(writers.iter().map(|w| w.json()).collect::<Vec<_>>());
-        } else if uses.more || !leaks.is_empty() {
+        } else if uses.more || borrowed || !leaks.is_empty() {
             out["stable"] = json!("unknown");
-            out["reason"] = json!(if uses.more {
-                "not every reference was checked"
-            } else {
-                "the object is handed to other code"
+            out["reason"] = json!(match uses.more {
+                true => "not every reference was checked",
+                false if borrowed => "the same object has another name",
+                false => "the object is handed to other code",
             });
             out["escapes"] = json!(leaks.iter().map(|w| w.json()).collect::<Vec<_>>());
         } else {
             out["stable"] = json!("no writer found");
         }
         Ok(out)
+    }
+}
+
+/// The initializer makes a value of its own. A name or a property can lead to an
+/// object that other code holds as well.
+fn own_object(e: &Expression) -> bool {
+    match e.get_inner_expression() {
+        Expression::Identifier(id) => id.name == "undefined",
+        Expression::StaticMemberExpression(_)
+        | Expression::ComputedMemberExpression(_)
+        | Expression::PrivateFieldExpression(_)
+        | Expression::ChainExpression(_)
+        | Expression::AssignmentExpression(_) => false,
+        Expression::ConditionalExpression(c) => {
+            own_object(&c.consequent) && own_object(&c.alternate)
+        }
+        Expression::LogicalExpression(l) => own_object(&l.left) && own_object(&l.right),
+        Expression::SequenceExpression(s) => s.expressions.last().is_none_or(own_object),
+        _ => true,
     }
 }
 

@@ -281,8 +281,11 @@ def execute(root, code, tools, trusted=False):
     return result
 
 
-def typed(root, code, tools, trusted=False):
-    """Compile a file that uses the project the way its callers do. Returns a check."""
+def typed(root, code, tools, trusted=False, whole=True):
+    """Compile a file that uses the project the way its callers do. Returns a check.
+
+    A public project misses its ambient types here. Then only errors of the callers count.
+    """
     root, modules = Path(root).resolve(), Path(tools).resolve() / "node_modules"
     with tempfile.TemporaryDirectory(dir="/tmp") as folder:
         tmp = Path(folder).resolve()
@@ -302,15 +305,17 @@ def typed(root, code, tools, trusted=False):
     # Without the compiler nobody knows whether the edit is right.
     if ran.returncode and "): error TS" not in ran.stdout:
         raise RuntimeError(f"the compiler did not run: {(ran.stderr or ran.stdout)[-300:]}")
-    problem = ran.stdout.replace(str(root), "")[:300]
-    return {"name": "types", "safety": False, "ok": ran.returncode == 0, "error": problem}
+    problems = [line for line in ran.stdout.splitlines() if whole or line.startswith("callers.ts(")]
+    error = "\n".join(problems).replace(str(root), "")[:300]
+    return {"name": "types", "safety": False, "ok": not problems, "error": error}
 
 
 def examine(root, task, tools, trusted=False):
     """Run the hidden checks of an edit. Some also compile typed callers."""
     result = execute(root, task["test"]["code"], tools, trusted)
     if "types" in task["test"] and "checks" in result:
-        result["checks"].append(typed(root, task["test"]["types"], tools, trusted))
+        whole = "fixture" in PROJECTS[task["project"]]
+        result["checks"].append(typed(root, task["test"]["types"], tools, trusted, whole))
     return result
 
 

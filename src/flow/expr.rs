@@ -671,14 +671,19 @@ impl<'a> Engine<'a, '_, '_> {
                         self.release(&value, "event_handler", cx, 0)?;
                     }
                 }
-                JSXAttributeItem::Attribute(a) => {
-                    if let Some(JSXAttributeValue::ExpressionContainer(c)) = &a.value {
+                JSXAttributeItem::Attribute(a) => match &a.value {
+                    Some(JSXAttributeValue::ExpressionContainer(c)) => {
                         if let Some(e) = c.expression.as_expression() {
                             let value = self.expr(f, e, cx)?;
                             self.release(&value, "event_handler", cx, 0)?;
                         }
                     }
-                }
+                    Some(JSXAttributeValue::Element(e)) => self.jsx(f, e, cx)?,
+                    Some(JSXAttributeValue::Fragment(e)) => {
+                        self.jsx_children(f, &e.children, cx)?
+                    }
+                    Some(JSXAttributeValue::StringLiteral(_)) | None => {}
+                },
             }
         }
         self.jsx_children(f, &j.children, cx)
