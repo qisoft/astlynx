@@ -129,6 +129,23 @@ The engine has changed since then, and no build after 50cfc54 has a confirmation
 - h10 expects the very same first error, also if it is a text. A new error with the same message had passed.
 - d07 checks the host of both requests. An edit that sends payments to another one had passed.
 
+### Navigation
+
+The build of 19d42d2 ran against base on the pinned Angular and VS Code, in both orders, with 40 calls for each number. Both builds found the same callers.
+
+| | Angular base | Angular new | VS Code base | VS Code new |
+| --- | --- | --- | --- | --- |
+| cold index | 23.7 / 23.2 s | 23.3 / 23.9 s | 144.0 / 144.3 s | 143.9 / 147.3 s |
+| callers p50 | 39.6 / 40.4 ms | 39.4 / 41.2 ms | 65.0 / 64.8 ms | 64.0 / 64.7 ms |
+| callers p95 | 47.7 / 48.7 ms | 45.8 / 48.9 ms | 72.2 / 77.3 ms | 73.6 / 75.0 ms |
+| impact p50 | 40.7 / 41.6 ms | 41.3 / 41.7 ms | 84.1 / 88.7 ms | 86.6 / 86.0 ms |
+| inspect p50 | 49.7 / 54.1 ms | 59.1 / 67.1 ms | 67.4 / 65.7 ms | 128.9 / 124.3 ms |
+| inspect p95 | 63.9 / 68.9 ms | 73.2 / 81.6 ms | 80.0 / 74.3 ms | 251.7 / 991.6 ms |
+| peak memory | 725 / 725 MiB | 722 / 725 MiB | 5,131 / 3,373 MiB | 5,642 / 4,335 MiB |
+| index on disk | 318 / 318 MiB | 317 / 317 MiB | 1,961 / 1,961 MiB | 1,962 / 1,962 MiB |
+
+Inspect is slower because it follows more code. Peak memory on VS Code differs so much between runs of one build that these two runs cannot rule out an increase.
+
 ## Semantic pairs
 
 [pairs.toml](../benchmarks/decisions/pairs.toml) holds small programs that differ in one decisive fact, such as a repeated send, a default clock or a failure after a write. [decision_pairs.py](../scripts/decision_pairs.py) runs each program in Node 24 to confirm its label, then compares the claims of the card. A missing warning counts as silent and a contradicting claim as wrong. CI requires zero of both.
