@@ -503,10 +503,20 @@ impl<'a> Engine<'a, '_, '_> {
             }
             _ => {}
         }
-        if let Val::Object(Kind::Namespace(path)) = &value.val {
-            if let Some(value) = self.required(path, true)? {
-                return self.dispatch(call, value, cx, named);
+        let mut target = value.clone();
+        let mut seen = HashSet::new();
+        while let Val::Object(Kind::Namespace(path)) = &target.val {
+            // Modules can hand each other on forever.
+            if !seen.insert(path.clone()) {
+                return self.unresolved(call, "qualified, dynamic or external call", cx);
             }
+            let Some(next) = self.required(path, true)? else {
+                break;
+            };
+            target = next;
+        }
+        if !matches!(target.val, Val::Object(Kind::Namespace(_))) && !seen.is_empty() {
+            return self.dispatch(call, target, cx, named);
         }
         if let Val::Object(Kind::External(module, path)) = &value.val {
             // The reply of a client is a promise as well.

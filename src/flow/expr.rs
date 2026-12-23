@@ -94,6 +94,8 @@ impl<'a> Engine<'a, '_, '_> {
                     }
                     let Some(e) = t.expressions.get(i) else { break };
                     let value = self.expr(f, e, cx)?;
+                    let link = self.link(&f.unit, e.span());
+                    let value = self.converted(&value, true, &link, cx)?;
                     text = text.and_then(|text| match &value.val {
                         Val::Str(s) => Some(text + &**s),
                         Val::Num(n) => Some(text + &number(*n)),
@@ -331,8 +333,25 @@ impl<'a> Engine<'a, '_, '_> {
                 out
             }
             Expression::BinaryExpression(b) => {
-                let left = self.expr(f, &b.left, cx)?;
-                let right = self.expr(f, &b.right, cx)?;
+                let mut left = self.expr(f, &b.left, cx)?;
+                let mut right = self.expr(f, &b.right, cx)?;
+                // Two objects are compared as they are.
+                let plain = |a: &Arg| a.state().is_none() && a.either().is_none();
+                let equal = b.operator.is_equality();
+                let converts = match b.operator {
+                    BinaryOperator::StrictEquality
+                    | BinaryOperator::StrictInequality
+                    | BinaryOperator::In
+                    | BinaryOperator::Instanceof => false,
+                    _ if equal => plain(&left) != plain(&right),
+                    _ => !(plain(&left) && plain(&right)),
+                };
+                let absent = |a: &Arg| a.nullish() == Some(true);
+                if converts && !(equal && (absent(&left) || absent(&right))) {
+                    let link = self.link(&f.unit, b.span);
+                    left = self.converted(&left, false, &link, cx)?;
+                    right = self.converted(&right, false, &link, cx)?;
+                }
                 let mut out = Arg::new(binary(b.operator, &left, &right));
                 out.fresh = left.sources();
                 out.fresh.extend(right.sources());
@@ -506,9 +525,11 @@ impl<'a> Engine<'a, '_, '_> {
                     list
                 }
                 ArrayExpressionElement::Elision(_) => {
+                    let at = items.len();
                     self.hold(&items, &Arg::new(Val::Undefined));
-                    let at = items.len() - 1;
-                    items.hole(&at.to_string());
+                    if items.len() > at {
+                        items.hole(&at.to_string());
+                    }
                     continue;
                 }
                 _ => {

@@ -1,6 +1,6 @@
 //! What methods of lists do with their items and callbacks, and how the platform
 //! builds a list.
-use super::{builtin::Method, calls::Call, locks::Failure, walk::Use, *};
+use super::{builtin::Method, calls::Call, locks::Failure, promise::never_callable, walk::Use, *};
 
 /// Objects in the result of one callback that are kept apart by round.
 const OBJECTS: usize = 256;
@@ -44,6 +44,20 @@ impl<'a> Engine<'a, '_, '_> {
             _ if reduces && call.args.len() == 1 => 2,
             _ => 1,
         };
+        let container = matches!(
+            recv.val,
+            Val::Object(Kind::Array(_) | Kind::Map(_) | Kind::Set(_))
+        );
+        if let (Some((at, true)), true) = (builtin::callback(&call.name), container) {
+            let given = !call.args.iter().any(|a| matches!(a.val, Val::Rest));
+            if given && call.arg(at).is_none_or(never_callable) {
+                // It fails even if there is no item.
+                let reason = "the callback is no function";
+                self.emit(cx, "error", "inferred", reason, call.link.clone());
+                self.path.leave(Exit::Throw);
+                return Ok(Arg::unknown());
+            }
+        }
         let (fewest, most) = self.visited(&recv, &call.name);
         let callback = builtin::callback(&call.name).filter(|_| most >= least);
         if callback.is_none() && matches!(recv.val, Val::Object(Kind::Builtin)) {
@@ -151,6 +165,10 @@ impl<'a> Engine<'a, '_, '_> {
             }
         }
         let mut fresh = call.fresh();
+        if matches!(call.name.as_str(), "join" | "toString") && recv.items().is_some() {
+            // Its items become texts.
+            fresh.extend(self.converted(&recv, true, &call.link, cx)?.fresh);
+        }
         if let Some(value) = &returned {
             fresh.extend(value.fresh.iter().cloned());
         }
@@ -197,6 +215,17 @@ impl<'a> Engine<'a, '_, '_> {
                         self.hold(&items, &Arg::unknown());
                     }
                     (_, "split" | "matchAll") => {}
+                    (_, "flat") => {
+                        let depth = match call.arg(0).map(|depth| &depth.val) {
+                            None | Some(Val::Undefined) => Some(1.0),
+                            Some(Val::Num(depth)) => Some(*depth),
+                            _ => None,
+                        };
+                        self.flattened(&items, &recv, depth.unwrap_or(1.0));
+                        if depth.is_none() {
+                            self.hold(&items, &Arg::unknown());
+                        }
+                    }
                     (_, part @ ("keys" | "entries" | "values")) => match self.every_item(&recv) {
                         Some(all) => {
                             for (i, held) in all.into_iter().enumerate() {
@@ -247,9 +276,15 @@ impl<'a> Engine<'a, '_, '_> {
             builtin::Shape::Plain => {
                 if matches!(
                     call.name.as_str(),
-                    "sort" | "reverse" | "fill" | "set" | "add"
-                ) {
+                    "sort" | "reverse" | "fill" | "copyWithin" | "add"
+                ) || call.name == "set"
+                    && !matches!(recv.val, Val::Object(Kind::Builtin | Kind::Headers(_)))
+                {
                     recv
+                } else if matches!(recv.val, Val::Object(Kind::Headers(_)))
+                    && matches!(call.name.as_str(), "set" | "append" | "delete")
+                {
+                    Arg::new(Val::Undefined)
                 } else if reduces {
                     // Without a round the start value is the result. Without
                     // a start value the first item takes its place.
@@ -267,6 +302,31 @@ impl<'a> Engine<'a, '_, '_> {
         };
         out.fresh.extend(fresh);
         Ok(out)
+    }
+
+    /// Items of the lists in a list, down to this depth.
+    fn flattened(&mut self, items: &Rc<Shape<'a>>, list: &Arg<'a>, depth: f64) {
+        let all = match self.present_items(list) {
+            Some(all) => all.into_iter().map(|(_, item)| item).collect(),
+            None => {
+                items.publish();
+                vec![self.element(list, None)]
+            }
+        };
+        for item in all {
+            self.work += 1;
+            let nested = item.items().is_some() && matches!(item.val, Val::Object(Kind::Array(_)));
+            match nested && depth >= 1.0 && self.work <= MAX_WORK {
+                true => self.flattened(items, &item, depth - 1.0),
+                false => {
+                    self.limited |= self.work > MAX_WORK;
+                    self.hold(items, &item);
+                }
+            }
+            if nested && !item.exact {
+                items.publish();
+            }
+        }
     }
 
     /// Key and value of one of the things that a container holds. A set has its
@@ -461,6 +521,28 @@ impl<'a> Engine<'a, '_, '_> {
             }
         }
         Ok(returned)
+    }
+
+    /// What `Array.from` and its relatives put into the new list.
+    pub(super) fn listed_from(
+        &mut self,
+        call: &Call<'a>,
+        items: &Rc<Shape<'a>>,
+        cx: &Cx,
+    ) -> Result<()> {
+        let first = call.arg(0).cloned().unwrap_or_else(Arg::unknown);
+        let (from, mapped) = match &first.val {
+            Val::Object(Kind::Literal(shape)) => self.array_like(call, &first, shape, cx)?,
+            _ => (first.clone(), false),
+        };
+        if self.path.dead {
+            return Ok(());
+        }
+        match !mapped && call.arg(1).is_some_and(Arg::callable) {
+            true => self.mapped(call, &from, items, cx)?,
+            false => self.hold_items(items, &from),
+        }
+        Ok(())
     }
 
     /// The items of an object with a length, as `Array.from` reads them. Its

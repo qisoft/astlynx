@@ -132,13 +132,35 @@ impl<'a> Engine<'a, '_, '_> {
                     _ => Failure::Halfway,
                 });
             }
-            "fill" => shape.is(Lock::Frozen) && some && call.args.len() < 2,
+            "fill" | "copyWithin" => {
+                shape.is(Lock::Frozen)
+                    && whole
+                    && count.is_some_and(|count| touches(&call.name, &call.args, count))
+            }
             "sort" | "reverse" => {
                 shape.is(Lock::Frozen) && count.is_some_and(|count| count > 1) && whole
             }
             _ => false,
         };
         fails.then_some(Failure::AtOnce)
+    }
+}
+
+/// The call writes at least one item of a list with this length.
+fn touches(method: &str, args: &[Arg], count: usize) -> bool {
+    let count = count as f64;
+    let at = |i: usize, missing: f64| match args.get(i).map(|a| &a.val) {
+        None | Some(Val::Undefined) => Some(missing),
+        Some(Val::Num(n)) if n.is_nan() => Some(0.0),
+        Some(Val::Num(n)) if *n < 0.0 => Some((count + n.trunc()).max(0.0)),
+        Some(Val::Num(n)) => Some(n.trunc().min(count)),
+        _ => None,
+    };
+    let (start, end) = (at(1, 0.0), at(2, count));
+    match (method, start.zip(end), at(0, 0.0)) {
+        ("fill", Some((start, end)), _) => end > start,
+        ("copyWithin", Some((start, end)), Some(to)) => (end - start).min(count - to) > 0.0,
+        _ => false,
     }
 }
 

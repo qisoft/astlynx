@@ -742,7 +742,9 @@ impl<'a> Arg<'a> {
             self.present = present;
             return self;
         }
-        if let Some(choice) = self.choice(&other) {
+        let promise = |a: &Self| matches!(a.val, Val::Object(Kind::Promise(..)));
+        let waits = promise(&self) || promise(&other);
+        if let Some(choice) = self.choice(&other).filter(|_| !waits) {
             return Self {
                 val: Val::Any(Rc::new(choice)),
                 id: String::new(),
@@ -757,8 +759,7 @@ impl<'a> Arg<'a> {
             Val::Object(Kind::Promise(inner, fate)) => ((**inner).clone(), *fate),
             _ => (a.clone(), a.fate()),
         };
-        let promise = |a: &Self| matches!(a.val, Val::Object(Kind::Promise(..)));
-        if promise(&self) || promise(&other) {
+        if waits {
             let ((a, x), (b, y)) = (settled(&self), settled(&other));
             let value = match (x == Fate::Rejects, y == Fate::Rejects) {
                 (true, false) => b,

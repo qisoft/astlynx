@@ -4,6 +4,7 @@ use super::{calls::Call, walk::Use, *};
 /// Properties of the object that stands for the state of a new promise.
 const FATE: &str = "fate";
 const VALUE: &str = "value";
+const REASON: &str = "reason";
 /// Where the walk was when it called one of both functions. What follows there
 /// cannot settle the promise once more.
 const CLOSED: &str = "closed";
@@ -443,8 +444,11 @@ impl<'a> Engine<'a, '_, '_> {
             self.settled.insert(id.clone());
         }
         let value = match fate {
-            Fate::Fulfills | Fate::Rejects => state.prop(VALUE),
-            _ => None,
+            Fate::Fulfills => state.prop(VALUE),
+            Fate::Rejects => state.prop(REASON),
+            // Something else may settle it.
+            Fate::Open => state.prop(VALUE).map(|value| value.join(someday())),
+            Fate::Never => None,
         };
         Ok(Arg {
             id,
@@ -483,7 +487,16 @@ impl<'a> Engine<'a, '_, '_> {
             self.follows(&[&given.id], &id);
         }
         // It takes over the state of a promise.
-        let taken = given.fate();
+        let taken = match &given.val {
+            // It has no `then` method, or it would be a promise by now.
+            Val::Object(Kind::Literal(shape)) if given.exact && !shape.is_open() => Fate::Fulfills,
+            Val::Object(Kind::Instance(_, false, Some(fields)))
+                if given.exact && !fields.is_open() =>
+            {
+                Fate::Fulfills
+            }
+            _ => given.fate(),
+        };
         let waits = !rejects && matches!(given.val, Val::Object(Kind::Promise(..)));
         // A throw before this call rejects the promise instead.
         let doubted = !matches!(state.prop(MARK), Some(m) if matches!(m.val, Val::Num(m) if self.risks.len() as f64 <= m));
@@ -506,11 +519,11 @@ impl<'a> Engine<'a, '_, '_> {
             }
         }
         state.write(FATE.into(), fate, certain);
-        let value = match rejects {
-            true => reason_of(Some(&given)),
-            false => flat(given),
-        };
-        state.write(VALUE.into(), value, certain);
+        match rejects || taken == Fate::Rejects {
+            true if rejects => state.write(REASON.into(), reason_of(Some(&given)), certain),
+            true => state.write(REASON.into(), flat(given), certain),
+            false => state.write(VALUE.into(), flat(given), certain),
+        }
         let closed = if certain {
             Val::Bool(true)
         } else {
@@ -646,7 +659,9 @@ impl<'a> Engine<'a, '_, '_> {
         let value = match path {
             // The reason of the only one that rejects.
             "Promise.all" if fate == Rejects => {
-                let mut failed = items.iter().filter(|item| item.fate() != Fulfills);
+                let mut failed = items
+                    .iter()
+                    .filter(|item| !matches!(item.fate(), Fulfills | Never));
                 let first = failed.next().filter(|_| failed.next().is_none());
                 first.cloned().map(flat)
             }
@@ -708,7 +723,7 @@ impl<'a> Engine<'a, '_, '_> {
 }
 
 /// Calling the value always throws.
-fn never_callable(value: &Arg) -> bool {
+pub(super) fn never_callable(value: &Arg) -> bool {
     match &value.val {
         Val::Undefined | Val::Null | Val::Bool(_) | Val::Num(_) | Val::Str(_) => true,
         Val::Object(Kind::Literal(_) | Kind::Array(_) | Kind::Map(_) | Kind::Set(_)) => {

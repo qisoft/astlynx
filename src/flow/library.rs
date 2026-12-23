@@ -157,6 +157,14 @@ impl<'a> Engine<'a, '_, '_> {
                     out = self.memory_of(call, path, out);
                 }
                 let first = self.steps.len();
+                let plain = self.plain_argument(call, path, cx)?;
+                out.fresh.extend(plain.iter().flat_map(Arg::sources));
+                if path.starts_with("Atomics.")
+                    && !matches!(path, "Atomics.isLockFree" | "Atomics.store")
+                {
+                    // Other threads can write the same memory or answer later.
+                    out.fresh.insert(format!("{MAYBE}shared memory"));
+                }
                 match (path, call.arg(0)) {
                     ("JSON.stringify", Some(value)) => {
                         let written = self.written(call, value, cx)?;
@@ -186,7 +194,13 @@ impl<'a> Engine<'a, '_, '_> {
                     | "Array.of" => {
                         let label = format!("{}:{}::{path}", call.link.at(), call.link.column);
                         let items = self.shape();
-                        let first = call.arg(0).cloned().unwrap_or_else(Arg::unknown);
+                        let mut first = call.arg(0).cloned().unwrap_or_else(Arg::unknown);
+                        if path.starts_with("Object.") && first.shared().is_none() {
+                            // Only the fields of an instance are its own.
+                            if let Some((own, _)) = self.own_fields(&first) {
+                                first = own;
+                            }
+                        }
                         match (path, &first.val) {
                             ("Array.of", _) => {
                                 if call.args.iter().any(|a| matches!(a.val, Val::Rest)) {
@@ -195,18 +209,9 @@ impl<'a> Engine<'a, '_, '_> {
                                 call.args.iter().for_each(|a| self.hold(&items, a));
                             }
                             ("Array.from", _) => {
-                                let (from, mapped) = match &first.val {
-                                    Val::Object(Kind::Literal(shape)) => {
-                                        self.array_like(call, &first, shape, cx)?
-                                    }
-                                    _ => (first.clone(), false),
-                                };
+                                self.listed_from(call, &items, cx)?;
                                 if self.path.dead {
                                     return Ok(Some(Arg::unknown()));
-                                }
-                                match !mapped && call.arg(1).is_some_and(Arg::callable) {
-                                    true => self.mapped(call, &from, &items, cx)?,
-                                    false => self.hold_items(&items, &from),
                                 }
                             }
                             (_, Val::Object(Kind::Literal(shape))) => {
@@ -277,7 +282,7 @@ impl<'a> Engine<'a, '_, '_> {
                     }
                     // With new they are objects.
                     "String" | "Number" | "Boolean" if !call.new => {
-                        if let Some(a) = call.arg(0) {
+                        if let Some(a) = plain.as_ref().or(call.arg(0)) {
                             out.val = match (&a.val, path) {
                                 (Val::Str(s), "String") => Val::Str(s.clone()),
                                 (Val::Num(n), "Number") => Val::Num(*n),
@@ -288,13 +293,10 @@ impl<'a> Engine<'a, '_, '_> {
                             };
                         }
                     }
-                    _ if path.strip_suffix(".from").is_some_and(builtin::typed)
-                        && call.arg(1).is_some_and(Arg::callable) =>
-                    {
+                    _ if path.strip_suffix(".from").is_some_and(builtin::typed) => {
                         // The numbers in it depend on what the callback returns.
                         let results = self.shape();
-                        let from = call.arg(0).cloned().unwrap_or_else(Arg::unknown);
-                        self.mapped(call, &from, &results, cx)?;
+                        self.listed_from(call, &results, cx)?;
                         let all = results.entries();
                         out.fresh
                             .extend(all.iter().flat_map(|(_, value)| value.sources()));

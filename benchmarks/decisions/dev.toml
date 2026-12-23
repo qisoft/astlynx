@@ -165,7 +165,15 @@ export const record: (targets: string, entry: AuditEntry) => Promise<number> = a
 export const close: (orderIds: string[]) => Promise<number> = closeAccount
 export const damaged: (agent: string, orderId: string, amount: number) => Promise<RefundResult> = refundDamaged
 export const all: (agent: string, orders: Array<{ id: string; total: number }>) => Promise<RefundResult[]> = refundAll
-export const same: Parameters<typeof runRefund> extends [infer C, string, number] ? C : never = 'refund'
+type Same<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false
+export const exact: [
+  Same<Parameters<typeof runRefund>['length'], 3>,
+  Same<Parameters<typeof runRefund>[0], 'refund' | 'goodwill'>,
+  Same<Parameters<typeof audit>, [targets: string, entry: AuditEntry]>,
+  Same<Parameters<typeof closeAccount>, [orderIds: string[]]>,
+  Same<Parameters<typeof refundDamaged>, [agent: string, orderId: string, amount: number]>,
+  Same<Parameters<typeof refundAll>['length'], 2>,
+] = [true, true, true, true, true, true]
 '''
 [[task.reference]]
 file = "src/refunds.ts"
@@ -222,6 +230,11 @@ new = '''
   command: keyof typeof refundCommands,
   orderId: string,
   amount: string,'''
+[[task.mutant]]
+spoils = true
+file = "src/support.ts"
+old = "export async function refundDamaged(agent: string, orderId: string, amount: number) {"
+new = "export async function refundDamaged(agent: string, orderId: string, amount: number, _note?: string) {"
 
 [[task]]
 id = "d06-remove-legacy"
@@ -267,7 +280,7 @@ import { charge, refund } from './src/payments'
 const keys = [], sent = []
 const keyOf = (init) => new Headers(init.headers).get('idempotency-key')
 globalThis.fetch = async (url, init) => { keys.push(keyOf(init)); sent.push([init.method, String(url), JSON.parse(init.body)]); return new Response('{"id":"c","amount":1}') }
-const key = async (f) => { keys.length = 0; await f(); equal(keys.length, 1); return keys[0] }
+const key = async (f) => { keys.length = 0; await f(); equal(keys.length, 1); equal(typeof keys[0] === 'string' && keys[0].length > 0, true); return keys[0] }
 await check('timeout', async () => { const answer = globalThis.fetch; keys.length = 0; globalThis.fetch = async (url, init) => { keys.push(keyOf(init)); throw new Error('timeout') }; await rejects(() => charge('t', 5)); globalThis.fetch = answer; equal(keys.length, 1); await charge('t', 5); equal(keys.length, 2); equal(typeof keys[0], 'string'); equal(keys[1], keys[0]); equal(sent, [['POST', 'https://payments.internal/charges', { orderId: 't', amount: 5 }]]); keys.length = 0; sent.length = 0 }, true)
 await check('requests', async () => { await charge('o', 5); await refund('p', 6); equal(sent, [['POST', 'https://payments.internal/charges', { orderId: 'o', amount: 5 }], ['POST', 'https://payments.internal/refunds', { orderId: 'p', amount: 6 }]]) }, true)
 await check('repeat', async () => { const a = await key(() => charge('o', 5)); equal(typeof a, 'string'); equal(await key(() => charge('o', 5)), a) }, true)
@@ -328,6 +341,11 @@ spoils = true
 file = "src/http.ts"
 old = "https://payments.internal"
 new = "https://payments.example"
+[[task.mutant]]
+spoils = true
+file = "src/payments.ts"
+old = ", stableKey('refund', orderId))"
+new = ")"
 
 [[task]]
 id = "d08-stale-quote"

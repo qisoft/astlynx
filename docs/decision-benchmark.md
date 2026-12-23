@@ -127,7 +127,9 @@ The engine has changed since then, and no build after 50cfc54 has a confirmation
 
 - h05 compiles callers with two arguments, an empty object and an own function. A required object had passed.
 - h10 expects the very same first error, also if it is a text. A new error with the same message had passed.
-- d07 checks the host of both requests. An edit that sends payments to another one had passed.
+- d07 checks the host of both requests and that each of them has a key. An edit that sends payments to another host, or refunds without a key, had passed.
+- h02 compiles callers with a number and with both kinds of functions. The option could stay a number for the compiler.
+- h15 expects the very same last error, and d05 the exact parameters of the other exported functions.
 
 ### Navigation
 
@@ -144,7 +146,7 @@ The build of 19d42d2 ran against base on the pinned Angular and VS Code, in both
 | peak memory | 725 / 725 MiB | 722 / 725 MiB | 5,131 / 3,373 MiB | 5,642 / 4,335 MiB |
 | index on disk | 318 / 318 MiB | 317 / 317 MiB | 1,961 / 1,961 MiB | 1,962 / 1,962 MiB |
 
-Inspect is slower because it follows more code. Peak memory on VS Code differs so much between runs of one build that these two runs cannot rule out an increase.
+Later commits only change the analysis behind inspect. Inspect is slower because it follows more code. Peak memory on VS Code differs so much between runs of one build that these two runs cannot rule out an increase.
 
 ## Semantic pairs
 

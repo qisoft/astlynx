@@ -13,6 +13,8 @@ mod agent;
 mod context;
 #[path = "cases/control.rs"]
 mod control;
+#[path = "cases/conversions.rs"]
+mod conversions;
 #[path = "cases/cross_check.rs"]
 mod cross_check;
 #[path = "cases/edit.rs"]

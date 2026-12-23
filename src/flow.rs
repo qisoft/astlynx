@@ -40,6 +40,7 @@ mod shape;
 mod source;
 pub(crate) mod state;
 mod summary;
+mod texts;
 mod types;
 mod unit;
 mod value;

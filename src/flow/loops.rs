@@ -50,10 +50,16 @@ impl<'a> Engine<'a, '_, '_> {
             other => matches!(other, Val::Func(_) | Val::Any(_) | Val::Class(_)),
         };
         let binds = f.binds.borrow();
-        let names = binds.iter().filter(|(_, a)| holds(a)).map(|(id, _)| *id);
-        let names: Vec<_> = names
-            .filter(|id| f.unit.mutated(*id) && f.unit.written_in(*id, s.span()))
-            .collect();
+        // An empty one can get its first function in a round.
+        let empty = |a: &Arg| matches!(a.val, Val::Undefined | Val::Null | Val::Unknown);
+        let names = binds.iter().filter(|(id, a)| {
+            f.unit.mutated(**id)
+                && match holds(a) {
+                    true => f.unit.written_in(**id, s.span()),
+                    false => empty(a) && gets_object(&f.unit, **id, s.span()),
+                }
+        });
+        let mut names: Vec<_> = names.map(|(id, _)| *id).collect();
         drop(binds);
         if names.is_empty() {
             return Ok(());
@@ -70,6 +76,10 @@ impl<'a> Engine<'a, '_, '_> {
             let mut after = self.swap(f, start.clone());
             walked?;
             let mut grows = false;
+            names.retain(|id| {
+                let code = |all: &HashMap<_, Arg<'a>>| all.get(id).is_some_and(holds);
+                code(&start) || code(&after)
+            });
             for id in &names {
                 let (Some(old), Some(new)) = (start.get(id), after.remove(id)) else {
                     continue;
@@ -443,6 +453,26 @@ impl<'a> Engine<'a, '_, '_> {
         self.adopt(end);
         Ok(())
     }
+}
+
+/// The code here can assign a function or an object to the name.
+fn gets_object(unit: &Unit, id: SymbolId, part: Span) -> bool {
+    let mut uses = unit.sem.scoping().get_resolved_references(id);
+    uses.any(|r| {
+        let AstKind::AssignmentExpression(a) = unwrap_parent(unit, r.node_id()).1 else {
+            return false;
+        };
+        let right = a.right.get_inner_expression();
+        let plain = right.is_literal()
+            || matches!(
+                right,
+                Expression::BinaryExpression(_)
+                    | Expression::UnaryExpression(_)
+                    | Expression::UpdateExpression(_)
+                    | Expression::TemplateLiteral(_)
+            );
+        r.is_write() && !a.operator.is_arithmetic() && !plain && part.contains_inclusive(a.span)
+    })
 }
 
 /// No round of a loop can change the value of the expression.

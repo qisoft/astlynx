@@ -241,16 +241,27 @@ impl<'a> Engine<'a, '_, '_> {
         let list = value.items().is_some();
         let names = match text {
             // They decide about the order as well.
-            Text::Only(names) if !list => {
-                self.inherited_getters(call, value, names, cx)?;
-                let has = |name: &&Rc<str>| shape.prop(name).is_some() || shape.has_getter(name);
-                names.iter().filter(has).cloned().collect()
-            }
+            Text::Only(names) if !list => names.clone(),
             _ => shape.names(),
         };
         for name in names.into_iter().filter(|name| !hidden(name)) {
             if self.path.dead {
                 break;
+            }
+            if shape.prop(&name).is_none() && !shape.has_getter(&name) {
+                // A list of names also reaches the getters of a class.
+                let class = match &value.val {
+                    Val::Object(Kind::Instance(class, ..)) => class.clone(),
+                    _ => continue,
+                };
+                let member = self.class_member(&class, &name, false);
+                if let Some(Member::Method(def, MethodDefinitionKind::Get)) = member {
+                    let (this, link) = (Some(value.clone()), call.link.clone());
+                    let given = self.enter_call(&def, None, this, &[], link, cx, Use::Value)?;
+                    fresh.extend(given.sources());
+                    fresh.extend(self.serialize(call, &given, (text, &name), cx, around)?);
+                }
+                continue;
             }
             let getters = shape.getters(&name);
             let known = value.exact && !shape.is_loose(&name) && getters.len() == 1;
@@ -276,27 +287,6 @@ impl<'a> Engine<'a, '_, '_> {
         }
         around.pop();
         Ok(fresh)
-    }
-
-    /// A list of names also reaches the getters of a class.
-    fn inherited_getters(
-        &mut self,
-        call: &Call<'a>,
-        value: &Arg<'a>,
-        names: &[Rc<str>],
-        cx: &Cx,
-    ) -> Result<()> {
-        let Val::Object(Kind::Instance(class, ..)) = &value.val else {
-            return Ok(());
-        };
-        for name in names {
-            let member = self.class_member(class, name, false);
-            if let Some(Member::Method(def, MethodDefinitionKind::Get)) = member {
-                let (this, link) = (Some(value.clone()), call.link.clone());
-                self.enter_call(&def, None, this, &[], link, cx, Use::Value)?;
-            }
-        }
-        Ok(())
     }
 
     /// The object with the properties that a copy of it gets. A class keeps its

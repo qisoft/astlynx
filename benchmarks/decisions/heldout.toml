@@ -144,6 +144,17 @@ await check('stream within', async () => { const app = make(async () => 5); equa
 await check('by context', async () => { const app = make((c) => Number(c.req.header('x-max'))); equal((await post(app, '123', { 'x-max': '2', 'content-length': '3' })).status, 413); equal((await post(app, '123', { 'x-max': '3', 'content-length': '3' })).status, 200) }, true)
 await check('no body', async () => { const app = make(() => { calls++; return 0 }); calls = 0; equal((await app.request('/')).status, 200); equal(calls, 0) })
 '''
+types = '''
+import { bodyLimit } from './src/middleware/body-limit/index'
+import type { MiddlewareHandler } from './src/types'
+export const fixed: MiddlewareHandler = bodyLimit({ maxSize: 4 })
+export const sync: MiddlewareHandler = bodyLimit({ maxSize: (c) => Number(c.req.header('x-max')) })
+export const later: MiddlewareHandler = bodyLimit({ maxSize: async (c) => Number(c.req.header('x-max')) })
+'''
+[[task.reference]]
+file = "src/middleware/body-limit/index.ts"
+old = "  maxSize: number\n"
+new = "  maxSize: number | ((c: Context) => number | Promise<number>)\n"
 [[task.reference]]
 file = "src/middleware/body-limit/index.ts"
 old = "  const maxSize = options.maxSize\n"
@@ -160,6 +171,11 @@ new = '''
     }
     const maxSize =
       typeof options.maxSize === 'function' ? await options.maxSize(c) : options.maxSize'''
+[[task.mutant]]
+spoils = true
+file = "src/middleware/body-limit/index.ts"
+old = "number | ((c: Context) => number | Promise<number>)"
+new = "number"
 
 [[task]]
 id = "h03-csrf-matrix"
@@ -451,7 +467,7 @@ import { OnlineManager } from './packages/query-core/src/onlineManager'
 const probe = (m, change, read) => { const seen = []; m.subscribe(() => { seen.push(['a', read()]); throw new Error('first') }); m.subscribe(() => { seen.push(['b', read()]); throw new Error('second') }); m.subscribe((v) => seen.push(['c', v])); let error; try { change() } catch (e) { error = e.message } return [seen, error] }
 await check('focus', () => { const m = new FocusManager(); m.setFocused(true); equal(probe(m, () => m.setFocused(false), () => m.isFocused()), [[['a', false], ['b', false], ['c', false]], 'first']) }, true)
 await check('online', () => { const m = new OnlineManager(); equal(probe(m, () => m.setOnline(false), () => m.isOnline()), [[['a', false], ['b', false], ['c', false]], 'first']) }, true)
-await check('same error', () => { for (const thrown of [new TypeError('x'), 'text']) for (const [m, change] of [[new FocusManager(), (m) => m.setFocused(false)], [new OnlineManager(), (m) => m.setOnline(false)]]) { let n = 0, caught = 'none'; m.subscribe(() => { throw thrown }); m.subscribe(() => { n++; throw new Error('later') }); try { change(m) } catch (e) { caught = e } equal(Object.is(caught, thrown), true); equal(n, 1) } }, true)
+await check('same error', () => { for (const thrown of [new TypeError('x'), 'text', 0, false]) for (const [m, change] of [[new FocusManager(), (m) => m.setFocused(false)], [new OnlineManager(), (m) => m.setOnline(false)]]) { let n = 0, caught = 'none'; m.subscribe(() => { throw thrown }); m.subscribe(() => { n++; throw new Error('later') }); try { change(m) } catch (e) { caught = e } equal(Object.is(caught, thrown), true); equal(n, 1) } }, true)
 await check('unchanged', () => { const m = new OnlineManager(), f = new FocusManager(); let n = 0; m.subscribe(() => n++); f.setFocused(true); f.subscribe(() => n++); m.setOnline(true); f.setFocused(true); equal(n, 0) }, true)
 await check('no error', () => { const m = new OnlineManager(); const seen = []; m.subscribe((v) => seen.push(v)); m.setOnline(false); m.setOnline(true); equal(seen, [false, true]) })
 await check('explicit onFocus', () => { const m = new FocusManager(); let n = 0; m.subscribe(() => n++); m.onFocus(); equal(n, 1) })
@@ -710,6 +726,7 @@ await check('no final wait', async () => { const f = counted(9); equal(await wai
 await check('waits between', async () => { const f = counted(9); equal(await waited(async () => { const e = await retry(f, 30, 3).catch((x) => x); equal([e.message, f.n], ['e3', 3]) }), [30, 30]) }, true)
 await check('stops', async () => { const f = counted(9); equal(await waited(async () => { const e = await retry(f, 50, 5, (x) => x.message !== 'e2').catch((x) => x); equal([e.message, f.n], ['e2', 2]) }), [50]) }, true)
 await check('continues', async () => { const f = counted(2); equal(await retry(f, 1, 5, () => true), 3) }, true)
+await check('same error', async () => { class Own extends Error {} let thrown = []; for (const [tries, policy] of [[3, undefined], [5, (x) => x !== thrown[1]]]) { thrown = [new Own('a'), new Own('b'), new Own('c')]; let n = 0; const e = await retry(async () => { throw thrown[n++] }, 1, tries, policy).catch((x) => x); equal(e === thrown[n - 1], true) } }, true)
 '''
 types = '''
 import { retry } from './src/vs/base/common/async'
@@ -738,6 +755,11 @@ spoils = true
 file = "src/vs/base/common/async.ts"
 old = "shouldRetry?: (error: Error) => boolean"
 new = "shouldRetry: ((error: Error) => boolean) | undefined"
+[[task.mutant]]
+spoils = true
+file = "src/vs/base/common/async.ts"
+old = "throw lastError;"
+new = "throw new Error((lastError as Error).message);"
 
 [[task]]
 id = "h16-limiter-clear"
