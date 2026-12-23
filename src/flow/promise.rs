@@ -37,10 +37,14 @@ impl<'a> Engine<'a, '_, '_> {
             _ => Fate::Open,
         };
         let value = flat(recv);
+        let reason = match fate {
+            Fate::Rejects => value.clone(),
+            _ => Arg::unknown(),
+        };
         // How the next promise settles if this one fulfills, and if it rejects.
         let mut ends = [
             (value.clone(), Fate::Fulfills),
-            (Arg::unknown(), Fate::Rejects),
+            (reason.clone(), Fate::Rejects),
         ];
         let possible = match fate {
             Fate::Open => [true, true],
@@ -113,7 +117,7 @@ impl<'a> Engine<'a, '_, '_> {
             let input = match (call.name.as_str(), handles) {
                 ("finally", _) => None,
                 (_, [true, false]) => Some(value.clone()),
-                _ => Some(Arg::unknown()),
+                _ => Some(reason.clone()),
             };
             let input: Vec<_> = input.into_iter().collect();
             let result = if self.overlaps || !awaited && call.usage != Use::Returned {
@@ -161,7 +165,9 @@ impl<'a> Engine<'a, '_, '_> {
                             (value.join(end.0), fate.join(end.1))
                         }
                     };
-                } else if matches!(next, Fate::Rejects | Fate::Never) || n == 0 {
+                } else if matches!(next, Fate::Rejects | Fate::Never) {
+                    ends[n] = (flat(given.clone()), next);
+                } else if n == 0 {
                     ends[n].1 = next;
                 }
             }
@@ -172,7 +178,8 @@ impl<'a> Engine<'a, '_, '_> {
         let ends = ends.into_iter().zip(possible).filter(|(_, p)| *p);
         let ends: Vec<_> = ends.map(|(end, _)| end).collect();
         let fate = ends.iter().map(|e| e.1).reduce(Fate::join);
-        let values = ends.into_iter().filter(|e| e.1 != Fate::Rejects);
+        let fails = fate == Some(Fate::Rejects);
+        let values = ends.into_iter().filter(|e| fails || e.1 != Fate::Rejects);
         let value = values.map(|e| e.0).reduce(Arg::join);
         let mut next = promise_of(
             value.unwrap_or_else(Arg::unknown),
@@ -221,13 +228,23 @@ impl<'a> Engine<'a, '_, '_> {
             true => Fate::Never,
             false => Fate::Rejects,
         });
-        Ok(given.map(|given| (given, ended)))
+        // Nobody knows what it has thrown.
+        Ok(given.map(|given| match ended {
+            Some(_) => (Arg::unknown(), ended),
+            None => (given, None),
+        }))
     }
 
     /// `new Promise(executor)`.
     pub(super) fn promise_by(&mut self, call: &Call<'a>, cx: &Cx) -> Result<Arg<'a>> {
         match call.arg(0).map(|a| &a.val) {
             Some(Val::Func(c)) => self.settled_by(call, c, c.receiver(None), cx),
+            _ if call.arg(0).is_none_or(never_callable) => {
+                let link = call.link.clone();
+                self.emit(cx, "error", "proven", "the executor is no function", link);
+                self.path.leave(Exit::Throw);
+                Ok(Arg::unknown())
+            }
             _ => {
                 self.escape(call, cx)?;
                 Ok(promise_of(someday(), Fate::Open))
@@ -248,6 +265,10 @@ impl<'a> Engine<'a, '_, '_> {
                 step.groups.push((group, control::LATE));
             }
             self.wait_for(vec![out.id.clone()], group, false);
+        }
+        if call.usage == Use::Returned {
+            // The function has returned its own promise by then.
+            self.steps[first..].iter_mut().for_each(|s| s.late = true);
         }
         Ok(out)
     }
@@ -404,7 +425,7 @@ impl<'a> Engine<'a, '_, '_> {
             _ => Fate::Open,
         };
         let value = match fate {
-            Fate::Fulfills => state.prop(VALUE),
+            Fate::Fulfills | Fate::Rejects => state.prop(VALUE),
             _ => None,
         };
         Ok(Arg {
@@ -436,15 +457,15 @@ impl<'a> Engine<'a, '_, '_> {
         let depth = self.stack.len() as f64 - 1.0;
         let direct =
             matches!(state.prop(DEPTH), Some(d) if matches!(d.val, Val::Num(d) if d == depth));
-        let mut given = call.arg(0).cloned();
-        if let (Some(value), false) = (given.take(), rejects) {
-            let value = self.adopted(call, value, cx)?;
-            self.inherits(&value.id, &id, cx);
-            self.follows(&[&value.id], &id);
-            given = Some(value);
+        let none = Arg::new(Val::Undefined);
+        let mut given = call.arg(0).cloned().unwrap_or(none);
+        if !rejects {
+            given = self.adopted(call, given, cx)?;
+            self.inherits(&given.id, &id, cx);
+            self.follows(&[&given.id], &id);
         }
         // It takes over the state of a promise.
-        let taken = given.as_ref().map_or(Fate::Fulfills, Arg::fate);
+        let taken = given.fate();
         // A throw before this call rejects the promise instead.
         let doubted = !matches!(state.prop(MARK), Some(m) if matches!(m.val, Val::Num(m) if self.risks.len() as f64 <= m));
         let fate = match taken {
@@ -466,7 +487,10 @@ impl<'a> Engine<'a, '_, '_> {
             }
         }
         state.write(FATE.into(), fate, certain);
-        let value = given.map_or_else(|| Arg::new(Val::Undefined), flat);
+        let value = match rejects {
+            true => reason_of(Some(&given)),
+            false => flat(given),
+        };
         state.write(VALUE.into(), value, certain);
         let closed = if certain {
             Val::Bool(true)
@@ -556,6 +580,9 @@ impl<'a> Engine<'a, '_, '_> {
             "Promise.race" => items.iter().position(instant),
             _ => None,
         };
+        // None of those before it ever settles.
+        let silent = |at: &usize| items[..*at].iter().all(|item| item.fate() == Fate::Never);
+        let winner = wins.filter(silent).map(|at| items[at].clone());
         let fulfills = path == "Promise.any" && any(Fate::Fulfills);
         for (i, item) in items.iter().enumerate() {
             // Nobody sees such a failure any more.
@@ -586,14 +613,21 @@ impl<'a> Engine<'a, '_, '_> {
             "Promise.any" if any(Fulfills) => Fulfills,
             "Promise.any" if all(&[Rejects]) => Rejects,
             "Promise.any" if all(&[Rejects, Never]) => Never,
-            "Promise.race" if wins == Some(0) => items[0].fate(),
+            "Promise.race" if winner.is_some() => winner.as_ref().map_or(Open, Arg::fate),
             // A list without promises that settle leaves it open for good.
             "Promise.race" if all(&[Never]) => Never,
             "Promise.race" if all(&[Fulfills, Never]) => Fulfills,
             "Promise.race" if all(&[Rejects, Never]) => Rejects,
             _ => Open,
         };
+        let may_win = |item: &&Arg| matches!(item.fate(), Fulfills | Open);
         let value = match path {
+            // The reason of the only one that rejects.
+            "Promise.all" if fate == Rejects => {
+                let mut failed = items.iter().filter(|item| item.fate() != Fulfills);
+                let first = failed.next().filter(|_| failed.next().is_none());
+                first.cloned().map(flat)
+            }
             "Promise.all" => {
                 let list = self.shape();
                 for item in &items {
@@ -601,14 +635,76 @@ impl<'a> Engine<'a, '_, '_> {
                 }
                 Some(Arg::object(Kind::Array(list), id.into(), Home::Local))
             }
-            "Promise.race" if wins == Some(0) => Some(flat(items[0].clone())),
+            "Promise.allSettled" => {
+                let list = self.shape();
+                for (i, item) in items.iter().enumerate() {
+                    let entry = self.settled_entry(item, format!("{id}[{i}]"));
+                    self.hold(&list, &entry);
+                }
+                Some(Arg::object(Kind::Array(list), id.into(), Home::Local))
+            }
+            "Promise.race" if winner.is_some() => winner.map(flat),
+            "Promise.any" | "Promise.race" if matches!(fate, Fulfills | Open) => {
+                let several = items.iter().filter(may_win).count() > 1;
+                let known = items.iter().filter(may_win).cloned().map(flat);
+                known.reduce(Arg::join).map(|mut value| {
+                    if several {
+                        value.fresh.insert(format!("{MAYBE}which promise wins"));
+                    }
+                    value
+                })
+            }
             _ => None,
         };
         Ok((fate, value))
     }
+
+    /// What `Promise.allSettled` tells about one promise.
+    fn settled_entry(&mut self, item: &Arg<'a>, id: String) -> Arg<'a> {
+        let entry = self.shape();
+        let value = flat(item.clone());
+        let text = |text: &str| Arg::new(Val::Str(text.into()));
+        match item.fate() {
+            Fate::Rejects => {
+                entry.put("status".into(), text("rejected"));
+                self.define(&entry, "reason".into(), value);
+            }
+            Fate::Fulfills => {
+                entry.put("status".into(), text("fulfilled"));
+                self.define(&entry, "value".into(), value);
+            }
+            _ => {
+                entry.put("status".into(), Arg::unknown());
+                self.define(&entry, "value".into(), value.join(Arg::new(Val::Undefined)));
+                entry.put("reason".into(), Arg::unknown());
+                entry.doubt("value");
+                entry.doubt("reason");
+            }
+        }
+        Arg::object(Kind::Literal(entry), id, Home::Local)
+    }
 }
 
-/// What a promise fulfills with that other code settles.
+/// Calling the value always throws.
+fn never_callable(value: &Arg) -> bool {
+    match &value.val {
+        Val::Undefined | Val::Null | Val::Bool(_) | Val::Num(_) | Val::Str(_) => true,
+        Val::Object(Kind::Literal(_) | Kind::Array(_) | Kind::Map(_) | Kind::Set(_)) => {
+            value.exact && value.home == Home::Local
+        }
+        _ => false,
+    }
+}
+
+/// What a promise rejects with. It does not wait for a promise.
+pub(super) fn reason_of<'a>(given: Option<&Arg<'a>>) -> Arg<'a> {
+    match given {
+        None => Arg::new(Val::Undefined),
+        Some(value) if matches!(value.val, Val::Object(Kind::Promise(..))) => Arg::unknown(),
+        Some(value) => value.clone(),
+    }
+}
+
 /// Anything else than a function would be ignored.
 fn certainly_callable(value: &Arg) -> bool {
     match &value.val {
@@ -618,6 +714,7 @@ fn certainly_callable(value: &Arg) -> bool {
     }
 }
 
+/// What a promise fulfills with that other code settles.
 fn someday<'a>() -> Arg<'a> {
     Arg {
         home: Home::Unknown,
@@ -625,12 +722,15 @@ fn someday<'a>() -> Arg<'a> {
     }
 }
 
-/// A promise never fulfills with another promise.
+/// What a promise settles with, which is never another promise. What selects
+/// the promise decides about it as well.
 pub(super) fn flat(value: Arg) -> Arg {
-    match value.val {
-        Val::Object(Kind::Promise(inner, _)) => (*inner).clone(),
-        _ => value,
-    }
+    let Val::Object(Kind::Promise(inner, _)) = &value.val else {
+        return value;
+    };
+    let mut out = (**inner).clone();
+    out.fresh.extend(value.fresh);
+    out
 }
 
 /// A promise for a value, or for what another promise fulfills with.

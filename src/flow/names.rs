@@ -232,6 +232,17 @@ impl<'a> Engine<'a, '_, '_> {
                     return self.enter_call(&def, None, this, &[], link, cx, Use::Value);
                 }
             }
+            Val::Object(Kind::Interface(..)) => {
+                if let Some(given) = self.declared_property(f, object, name, None, span, cx)? {
+                    let mut value = self.member(object, name);
+                    if matches!(value.val, Val::Unknown) {
+                        return Ok(value.join(given));
+                    }
+                    // The declared type tells more than one of its classes.
+                    value.fresh.extend(given.sources());
+                    return Ok(value);
+                }
+            }
             Val::Object(Kind::Namespace(path)) => {
                 let found = self.exported(path, name, 0)?;
                 if let Some(Found::Symbol(unit, symbol)) = found {
@@ -357,6 +368,14 @@ impl<'a> Engine<'a, '_, '_> {
         }
         if self.absent(f, &object, m.span(), cx) {
             return Ok(Arg::unknown());
+        }
+        if let Some(shape) = object.shared().filter(|shape| shape.is_locked()) {
+            let known = name.as_ref().filter(|_| object.exact);
+            if known.is_some_and(|name| shape.keeps(name)) {
+                self.refused(f, span, cx);
+                return Ok(Arg::new(Val::Bool(false)));
+            }
+            self.risk();
         }
         let kind = "mutation.delete";
         self.mutation(f, cx, kind, span, m.span(), &object, name.clone());
@@ -583,11 +602,20 @@ impl<'a> Engine<'a, '_, '_> {
             return Ok(());
         }
         if let Some(shape) = object.shared().filter(|shape| shape.is_locked()) {
-            self.risk();
-            let refuses = |name: &String| object.exact && shape.refuses(name) == Some(true);
-            if name.as_ref().is_some_and(refuses) {
+            let refuses = match (&name, object.items()) {
+                (Some(name), None) => shape.refuses(name) == Some(true),
+                // An array has a length besides its items.
+                _ => shape.is_frozen() && shape.any_setter().is_empty(),
+            };
+            if object.exact && refuses {
+                self.refused(f, span, cx);
                 return Ok(());
             }
+            self.risk();
+        }
+        if let Some(name) = &name {
+            let given = Some(value.clone());
+            self.declared_property(f, &object, name, given, span, cx)?;
         }
         if let Some(items) = object.items() {
             items.publish();
@@ -661,6 +689,18 @@ impl<'a> Engine<'a, '_, '_> {
         }
         self.mutation(f, cx, kind, span, m.span(), &object, name);
         Ok(())
+    }
+
+    /// The object does not take the change. Only strict code throws then.
+    fn refused(&mut self, f: &Rc<Frame<'a>>, span: Span, cx: &Cx) {
+        if f.unit.strict() {
+            let link = self.link(&f.unit, span);
+            let reason = "changes a property that cannot change";
+            self.emit(cx, "error", "inferred", reason, link);
+            self.path.leave(Exit::Throw);
+        } else {
+            self.risk();
+        }
     }
 
     /// A write runs the setter. An accessor without one lets it throw.

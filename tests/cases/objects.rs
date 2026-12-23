@@ -182,7 +182,7 @@ const CASES: &[Case] = &[
     case(
         "a field keeps its list",
         "db.write",
-        MAYBE,
+        ONE,
         "class C { callbacks: any[] = []; on(f){ this.callbacks.push(f) } fire(){ const [f] = this.callbacks; f() } }\nexport function run(){ const c = new C(); c.on(() => db.insert(1)); c.fire() }",
     ),
     case(
@@ -414,9 +414,9 @@ const CASES: &[Case] = &[
         "class C { save(){ db.insert(1) } }\nexport function run(flag){ const c: any = new C(); c.save = () => {}; if (flag) delete c.save; c.save() }",
     ),
     case(
-        "a deleted field may be absent",
+        "a deleted field is absent",
         "db.write",
-        MAYBE,
+        None,
         "class C { on = true }\nexport function run(){ const c: any = new C(); delete c.on; if (c.on) db.insert(1) }",
     ),
     case(

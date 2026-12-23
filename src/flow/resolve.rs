@@ -87,7 +87,8 @@ impl<'a> Engine<'a, '_, '_> {
                                         .filter_map(|i| match i {
                                             ClassElement::MethodDefinition(o)
                                                 if o.value.body.is_some()
-                                                    && o.kind == m.kind
+                                                    && (o.kind, o.r#static)
+                                                        == (m.kind, m.r#static)
                                                     && unit.key(&o.key) == name =>
                                             {
                                                 Some(&**o)
@@ -591,7 +592,7 @@ impl<'a> Engine<'a, '_, '_> {
                 _ => {}
             }
         }
-        if let Some(value) = assigned_export(&unit, name) {
+        if let Some(value) = assigned_export(&unit, Some(name)) {
             return Ok(value.map(|value| Found::Value(unit.clone(), value)));
         }
         let mut found = None;
@@ -612,6 +613,33 @@ impl<'a> Engine<'a, '_, '_> {
             }
         }
         Ok(found)
+    }
+
+    /// What `require` returns for a CommonJS module that gives away a single
+    /// value, such as a function. None if its names tell more, unless the value
+    /// itself is called.
+    pub(super) fn required(&mut self, path: &str, called: bool) -> Result<Option<Arg<'a>>> {
+        let Some(unit) = self.units.get(path)? else {
+            return Ok(None);
+        };
+        let Some(Some(value)) = assigned_export(&unit, None) else {
+            return Ok(None);
+        };
+        let whole = matches!(
+            value.get_inner_expression(),
+            Expression::ObjectExpression(_)
+        );
+        if whole
+            || !(called
+                || unit
+                    .sem
+                    .nodes()
+                    .iter()
+                    .all(|n| !names_export(&unit, n.kind())))
+        {
+            return Ok(None);
+        }
+        self.found(Found::Value(unit, value)).map(Some)
     }
 
     pub(super) fn follow_symbol(&mut self, unit: &Rc<Unit<'a>>, id: SymbolId) -> Result<Found<'a>> {
@@ -641,9 +669,19 @@ impl<'a> Engine<'a, '_, '_> {
     }
 }
 
-/// What the assignments of a CommonJS module leave under a name. None if it has
-/// none, and nothing inside if that is not certain.
-fn assigned_export<'a>(unit: &Unit<'a>, name: &str) -> Option<Option<&'a Expression<'a>>> {
+/// The code gives the exports of a CommonJS module another name.
+fn names_export(unit: &Unit, kind: AstKind) -> bool {
+    let AstKind::AssignmentExpression(a) = kind else {
+        return false;
+    };
+    let left = unit.slice(a.left.span());
+    left.starts_with("module.exports.") || left.starts_with("module.exports[")
+}
+
+/// What the assignments of a CommonJS module leave under a name, or in place of
+/// the whole module. None if there is nothing, and nothing inside if that is not
+/// certain.
+fn assigned_export<'a>(unit: &Unit<'a>, name: Option<&str>) -> Option<Option<&'a Expression<'a>>> {
     let targets = |a: &'a AssignmentExpression<'a>| {
         // Several targets can share one value.
         let mut lefts = vec![unit.slice(a.left.span())];
@@ -656,9 +694,9 @@ fn assigned_export<'a>(unit: &Unit<'a>, name: &str) -> Option<Option<&'a Express
     };
     let member = |left: &str, whole: &str| {
         let rest = left.strip_prefix(whole)?.strip_prefix('.')?;
-        (rest == name).then_some(())
+        (Some(rest) == name).then_some(())
     };
-    let mut found = None;
+    let mut found: Option<Option<&'a Expression<'a>>> = None;
     // The module gives another object away than the one behind `exports`.
     let mut apart = false;
     let mut top = HashSet::new();
@@ -674,13 +712,18 @@ fn assigned_export<'a>(unit: &Unit<'a>, name: &str) -> Option<Option<&'a Express
         if lefts.contains(&"module.exports") {
             apart = !lefts.contains(&"exports");
             found = match value.get_inner_expression() {
-                _ if name == "default" => Some(value),
+                _ if name.is_none_or(|name| name == "default") => Some(Some(value)),
+                // The last definition counts.
                 Expression::ObjectExpression(o) => {
                     o.properties.iter().rev().find_map(|p| match p {
-                        ObjectPropertyKind::ObjectProperty(p) if unit.key(&p.key) == name => {
-                            Some(&p.value)
+                        ObjectPropertyKind::ObjectProperty(p) if p.computed => Some(None),
+                        ObjectPropertyKind::ObjectProperty(p) => {
+                            let plain = p.kind == PropertyKind::Init;
+                            let same = Some(unit.key(&p.key).as_str()) == name;
+                            same.then(|| plain.then_some(&p.value))
                         }
-                        _ => None,
+                        // It can have the name as well.
+                        ObjectPropertyKind::SpreadProperty(_) => Some(None),
                     })
                 }
                 _ => None,
@@ -691,7 +734,7 @@ fn assigned_export<'a>(unit: &Unit<'a>, name: &str) -> Option<Option<&'a Express
             member(left, "module.exports").is_some() || !apart && member(left, "exports").is_some()
         };
         if lefts.iter().any(own) {
-            found = Some(value);
+            found = Some(Some(value));
         }
     }
     // Code inside of a branch or a function can still replace it.
@@ -709,6 +752,6 @@ fn assigned_export<'a>(unit: &Unit<'a>, name: &str) -> Option<Option<&'a Express
     });
     match other {
         true => Some(None),
-        false => found.map(Some),
+        false => found,
     }
 }

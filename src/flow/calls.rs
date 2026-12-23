@@ -484,11 +484,13 @@ impl<'a> Engine<'a, '_, '_> {
                 return self.function(call, c, cx);
             }
             Val::Any(choice) => {
-                let (mut out, throws) =
-                    self.alternatives(call, (choice, &value.sources()), cx, false)?;
-                if throws {
-                    self.path.leave(Exit::Throw);
+                if !value.present {
+                    // Null can be one of the values.
+                    self.risk();
                 }
+                let (mut out, end) =
+                    self.alternatives(call, (choice, &value.sources()), cx, false)?;
+                self.path.ended(end);
                 out.fresh.extend(value.sources());
                 return Ok(out);
             }
@@ -500,6 +502,11 @@ impl<'a> Engine<'a, '_, '_> {
                 return Ok(Arg::unknown());
             }
             _ => {}
+        }
+        if let Val::Object(Kind::Namespace(path)) = &value.val {
+            if let Some(value) = self.required(path, true)? {
+                return self.dispatch(call, value, cx, named);
+            }
         }
         if let Val::Object(Kind::External(module, path)) = &value.val {
             // The reply of a client is a promise as well.
@@ -590,7 +597,7 @@ impl<'a> Engine<'a, '_, '_> {
         }
         if named {
             if let Some(kind) = self.spelled(call) {
-                return self.effectful(call, &kind, "call spelling model", cx);
+                return self.effectful(call, (&kind, &call.name), "call spelling model", cx);
             }
         }
         if let Some(recv) = &call.recv {
@@ -700,10 +707,11 @@ impl<'a> Engine<'a, '_, '_> {
         }
     }
 
+    /// A call with an effect. The code can give the operation another name.
     pub(super) fn effectful(
         &mut self,
         call: &Call<'a>,
-        kind: &str,
+        (kind, operation): (&str, &str),
         reason: &str,
         cx: &Cx,
     ) -> Result<Arg<'a>> {
@@ -725,7 +733,8 @@ impl<'a> Engine<'a, '_, '_> {
             }
         }
         let fills = ["getRandomValues", "randomFillSync", "randomFill"];
-        if kind == "random" && fills.contains(&call.name.as_str()) {
+        let operation = operation.rsplit('.').next().unwrap_or(operation);
+        if kind == "random" && fills.contains(&operation) {
             return self.fill(call, cx);
         }
         self.escape(call, cx)?;

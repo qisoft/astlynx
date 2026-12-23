@@ -26,6 +26,7 @@ mod enter;
 mod expr;
 mod items;
 mod library;
+mod lists;
 mod loops;
 mod members;
 mod names;
@@ -48,6 +49,8 @@ pub(crate) use value::*;
 
 const MAX_DEPTH: usize = 8;
 const MAX_FRAMES: usize = 256;
+/// Numbers for decisions. Each new one adds to the last.
+const MAX_ACTIVATIONS: usize = usize::MAX / 4;
 const MAX_STEPS: usize = 512;
 const MAX_GUARDS: usize = 6;
 /// Nonlocal values that one card lists.

@@ -210,7 +210,7 @@ const CASES: &[Case] = &[
     case(
         "a write to a frozen object throws",
         "db.write",
-        MAYBE,
+        None,
         "export function run(){ const o = Object.freeze({x: 1}); try { o.x = 2; db.insert(1) } catch {} }",
     ),
 ];

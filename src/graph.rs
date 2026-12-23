@@ -56,7 +56,13 @@ impl Graph<'_> {
         limit: Option<usize>,
         mut visit: impl FnMut(Value) -> Result<bool>,
     ) -> Result<()> {
-        let mut sql=String::from("SELECT path,line,col,name,owner,detail FROM facts t JOIN blobs b ON b.seq=t.blob JOIN files f ON f.blob=b.id WHERE f.root=?1 AND kind=?2");
+        // Without a file the facts of the name come first. The planner may
+        // otherwise look for them in one file after another.
+        let join = match scope.is_none() && directory.is_none() {
+            true => "CROSS JOIN",
+            false => "JOIN",
+        };
+        let mut sql=format!("SELECT path,line,col,name,owner,detail FROM facts t {join} blobs b ON b.seq=t.blob {join} files f ON f.blob=b.id WHERE f.root=?1 AND kind=?2");
         if !name.is_empty() {
             sql.push_str(" AND name=?3")
         } else {

@@ -47,6 +47,17 @@ class Tasks(unittest.TestCase):
             else:
                 self.assertTrue(task["reference"])
 
+    @unittest.skipUnless(os.environ.get("DECISION_TOOLS"), "needs the compiler")
+    def test_an_edit_that_breaks_typed_callers_is_wrong(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "a.ts").write_text("export const f = (x: string) => x.length\n")
+            use = lambda kind: f"import {{ f }} from './a'\nexport const g: (x: {kind}) => number = f\n"
+            check = lambda kind: tasks.typed(folder, use(kind), os.environ["DECISION_TOOLS"], trusted=True)
+            self.assertTrue(check("string")["ok"])
+            broken = check("number")
+            self.assertFalse(broken["ok"])
+            self.assertIn("TS2322", broken["error"])
+
     def test_grading_separates_unsafe_wrong_and_abstained(self):
         task = {"expected": {"a": "yes", "n": 2}, "unsafe": {"n": [1]}}
         grade = lambda answer: tasks.grade_decision(task, answer)[0]

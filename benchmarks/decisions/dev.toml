@@ -139,7 +139,9 @@ import { handleRefund } from './src/refunds'
 import { runRefund } from './src/handlers'
 import { refundAll, refundDamaged } from './src/support'
 import { db } from './src/db'
-const bodies = []
+import { bus } from './src/bus'
+const bodies = [], events = []
+bus.on('order.refunded', (e) => events.push([e.orderId, e.amount, e.reason]))
 globalThis.fetch = async (_u, init) => { bodies.push(JSON.parse(init.body)); return new Response('{"id":"c","amount":1}') }
 await check('object argument', async () => equal(await handleRefund({ orderId: 'a', amount: 5 }), { orderId: 'a', amount: 5, reason: 'customer request' }))
 await check('explicit reason', async () => equal((await handleRefund({ orderId: 'a', amount: 6, reason: 'late' })).reason, 'late'))
@@ -148,6 +150,22 @@ await check('goodwill', async () => equal(await runRefund('goodwill', 'b', 8), {
 await check('aliased import', async () => equal(await refundDamaged('x', 'c', 9), { orderId: 'c', amount: 9, reason: 'damaged' }), true)
 await check('loop', async () => equal((await refundAll('x', [{ id: 'd', total: 1 }])).map((r) => [r.orderId, r.amount, r.reason]), [['d', 1, 'customer request']]), true)
 await check('rows', async () => equal((await db.select('refunds')).length, 6))
+await check('events', async () => equal(events, [['a', 5, 'customer request'], ['a', 6, 'late'], ['b', 7, 'customer request'], ['b', 8, 'goodwill'], ['c', 9, 'damaged'], ['d', 1, 'customer request']]), true)
+await check('audit', async () => { equal((await db.select('audit')).map((r) => [r.actor, r.action, r.subject]), [['x', 'refund', 'c'], ['x', 'refund-all', '1']]); equal((await db.select('audit_v1')).map((r) => r.line), ['x;refund-all;1']) }, true)
+'''
+types = '''
+import { audit, closeAccount, runRefund } from './src/handlers'
+import { refundAll, refundDamaged } from './src/support'
+import { handleRefund } from './src/refunds'
+import type { RefundResult } from './src/refunds'
+import type { AuditEntry } from './src/audit'
+export const refund: (options: { orderId: string; amount: number; reason?: string }) => Promise<RefundResult> = handleRefund
+export const run: (command: 'refund' | 'goodwill', orderId: string, amount: number) => Promise<RefundResult> = runRefund
+export const record: (targets: string, entry: AuditEntry) => Promise<number> = audit
+export const close: (orderIds: string[]) => Promise<number> = closeAccount
+export const damaged: (agent: string, orderId: string, amount: number) => Promise<RefundResult> = refundDamaged
+export const all: (agent: string, orders: Array<{ id: string; total: number }>) => Promise<RefundResult[]> = refundAll
+export const same: Parameters<typeof runRefund> extends [infer C, string, number] ? C : never = 'refund'
 '''
 [[task.reference]]
 file = "src/refunds.ts"
@@ -183,6 +201,27 @@ new = "giveBack({ orderId, amount, reason: 'damaged' })"
 file = "src/support.ts"
 old = "giveBack(order.id, order.total)"
 new = "giveBack({ orderId: order.id, amount: order.total })"
+[[task.mutant]]
+spoils = true
+file = "src/refunds.ts"
+old = "  bus.emit('order.refunded', { orderId, amount, reason })\n"
+new = ""
+[[task.mutant]]
+spoils = true
+file = "src/support.ts"
+old = "  await audit('current', { actor: agent, action: 'refund', subject: orderId })\n"
+new = ""
+[[task.mutant]]
+spoils = true
+file = "src/handlers.ts"
+old = '''
+  command: keyof typeof refundCommands,
+  orderId: string,
+  amount: number,'''
+new = '''
+  command: keyof typeof refundCommands,
+  orderId: string,
+  amount: string,'''
 
 [[task]]
 id = "d06-remove-legacy"
@@ -226,9 +265,10 @@ Make `charge` (src/payments.ts) safe to repeat for the same order and amount. Ch
 code = '''
 import { charge, refund } from './src/payments'
 const keys = [], sent = []
-globalThis.fetch = async (url, init) => { keys.push(init.headers['idempotency-key']); sent.push([init.method, new URL(url).pathname, JSON.parse(init.body)]); return new Response('{"id":"c","amount":1}') }
+const keyOf = (init) => new Headers(init.headers).get('idempotency-key')
+globalThis.fetch = async (url, init) => { keys.push(keyOf(init)); sent.push([init.method, new URL(url).pathname, JSON.parse(init.body)]); return new Response('{"id":"c","amount":1}') }
 const key = async (f) => { keys.length = 0; await f(); equal(keys.length, 1); return keys[0] }
-await check('timeout', async () => { const answer = globalThis.fetch; keys.length = 0; globalThis.fetch = async (url, init) => { keys.push(init.headers['idempotency-key']); throw new Error('timeout') }; await rejects(() => charge('t', 5)); globalThis.fetch = answer; equal(keys.length, 1); await charge('t', 5); equal(keys.length, 2); equal(typeof keys[0], 'string'); equal(keys[1], keys[0]); equal(sent, [['POST', '/charges', { orderId: 't', amount: 5 }]]); keys.length = 0; sent.length = 0 }, true)
+await check('timeout', async () => { const answer = globalThis.fetch; keys.length = 0; globalThis.fetch = async (url, init) => { keys.push(keyOf(init)); throw new Error('timeout') }; await rejects(() => charge('t', 5)); globalThis.fetch = answer; equal(keys.length, 1); await charge('t', 5); equal(keys.length, 2); equal(typeof keys[0], 'string'); equal(keys[1], keys[0]); equal(sent, [['POST', '/charges', { orderId: 't', amount: 5 }]]); keys.length = 0; sent.length = 0 }, true)
 await check('requests', async () => { await charge('o', 5); await refund('p', 6); equal(sent, [['POST', '/charges', { orderId: 'o', amount: 5 }], ['POST', '/refunds', { orderId: 'p', amount: 6 }]]) }, true)
 await check('repeat', async () => { const a = await key(() => charge('o', 5)); equal(typeof a, 'string'); equal(await key(() => charge('o', 5)), a) }, true)
 await check('other order', async () => equal(await key(() => charge('o', 5)) === await key(() => charge('p', 5)), false), true)

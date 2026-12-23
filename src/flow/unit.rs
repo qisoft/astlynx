@@ -76,6 +76,17 @@ impl<'a> Unit<'a> {
         })
     }
 
+    /// The whole file is strict code. A class or a function in another file can
+    /// be strict on its own.
+    pub fn strict(&self) -> bool {
+        let program = self.program;
+        let mut directives = program.directives.iter();
+        directives.any(|d| d.directive == "use strict")
+            || self.path.ends_with(".mjs")
+            || self.path.ends_with(".mts")
+            || program.body.iter().any(|s| s.is_module_declaration())
+    }
+
     /// 1-based line and byte column, as in graph facts.
     pub fn pos(&self, offset: u32) -> (usize, usize) {
         let line = self.lines.partition_point(|&start| start <= offset);

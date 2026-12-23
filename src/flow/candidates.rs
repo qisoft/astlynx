@@ -54,10 +54,8 @@ impl<'a> Engine<'a, '_, '_> {
             open: more,
             ..Choice::default()
         };
-        let (out, throws) = self.alternatives(call, (&choice, &BTreeSet::new()), cx, more)?;
-        if throws {
-            self.path.leave(Exit::Throw);
-        }
+        let (out, end) = self.alternatives(call, (&choice, &BTreeSet::new()), cx, more)?;
+        self.path.ended(end);
         Ok(out)
     }
 
@@ -75,33 +73,79 @@ impl<'a> Engine<'a, '_, '_> {
             Some(_) => (MethodDefinitionKind::Set, Use::Discarded),
             None => (MethodDefinitionKind::Get, Use::Value),
         };
-        let link = self.link(&f.unit, span);
         let args: Vec<_> = given.into_iter().collect();
         if let Val::Object(Kind::Instance(class, true, _)) = &object.val {
             let (unit, ty) = (class.unit.clone(), class.name.clone());
             let (mut others, more) = self.implementers(&unit, &ty, &def.name, kind)?;
             others.retain(|d| (&d.unit.path, d.at) != (&def.unit.path, def.at));
             if more || !others.is_empty() {
-                let text = compact(f.unit.slice(span), 80);
-                let call = Call {
-                    unit: f.unit.clone(),
-                    recv: Some(object.clone()),
-                    name: def.name.clone(),
-                    raw: text.clone(),
-                    text,
-                    args,
-                    link,
-                    new: false,
-                    usage,
-                    each: vec![],
-                    fetch: false,
-                };
+                let call = self.access(f, object, &def.name, args, usage, span);
                 let own = Rc::new(Closure::new(def, None, Some(object.clone())));
                 return self.overridden_by(&call, &own, others, more, cx);
             }
         }
+        let link = self.link(&f.unit, span);
         let this = Some(object.clone());
         self.enter_call(&def, None, this, &args, link, cx, usage)
+    }
+
+    /// Accessors of project classes behind a declared interface. None if no
+    /// known class has one.
+    pub(super) fn declared_property(
+        &mut self,
+        f: &Rc<Frame<'a>>,
+        object: &Arg<'a>,
+        name: &str,
+        given: Option<Arg<'a>>,
+        span: Span,
+        cx: &Cx,
+    ) -> Result<Option<Arg<'a>>> {
+        let Val::Object(Kind::Interface(unit, ty)) = &object.val else {
+            return Ok(None);
+        };
+        let (kind, usage) = match given {
+            Some(_) => (MethodDefinitionKind::Set, Use::Discarded),
+            None => (MethodDefinitionKind::Get, Use::Value),
+        };
+        let (found, more) = self.implementers(&unit.clone(), &ty.clone(), name, kind)?;
+        if found.is_empty() {
+            return Ok(None);
+        }
+        let call = self.access(f, object, name, given.into_iter().collect(), usage, span);
+        let this = |def| Rc::new(Closure::new(def, None, Some(object.clone())));
+        let choice = Choice {
+            functions: found.into_iter().map(this).collect(),
+            open: more,
+            ..Choice::default()
+        };
+        let known = (&choice, &BTreeSet::new());
+        Ok(Some(self.alternatives(&call, known, cx, more)?.0))
+    }
+
+    /// The call of an accessor that a read or a write of a property makes.
+    fn access(
+        &self,
+        f: &Rc<Frame<'a>>,
+        object: &Arg<'a>,
+        name: &str,
+        args: Vec<Arg<'a>>,
+        usage: Use,
+        span: Span,
+    ) -> Call<'a> {
+        let text = compact(f.unit.slice(span), 80);
+        Call {
+            unit: f.unit.clone(),
+            recv: Some(object.clone()),
+            name: name.into(),
+            raw: text.clone(),
+            text,
+            args,
+            link: self.link(&f.unit, span),
+            new: false,
+            usage,
+            each: vec![],
+            fetch: false,
+        }
     }
 
     fn report<'d>(
@@ -136,16 +180,16 @@ impl<'a> Engine<'a, '_, '_> {
         }
     }
 
-    /// Every candidate stays visible. None of them is certain. The flag tells
-    /// that there are no others and all of them throw. The sources tell what
-    /// selects one.
+    /// Every candidate stays visible. None of them is certain. If there are no
+    /// others and none of them returns, the result tells how they end. The
+    /// sources tell what selects one.
     pub(super) fn alternatives(
         &mut self,
         call: &Call<'a>,
         (choice, fresh): (&Choice<'a>, &BTreeSet<String>),
         cx: &Cx,
         more: bool,
-    ) -> Result<(Arg<'a>, bool)> {
+    ) -> Result<(Arg<'a>, Option<Fate>)> {
         let all = &choice.functions;
         let bodies = |c: &&Rc<Closure<'a>>| c.def.call.body().is_some();
         let omitted = all
@@ -159,8 +203,9 @@ impl<'a> Engine<'a, '_, '_> {
         }
         let single = all.len() == 1 && choice.globals.is_empty() && !more;
         let mut out: Option<Arg> = None;
-        let complete = !(more || choice.open) && choice.globals.is_empty();
-        let mut throws = complete && all.iter().all(|c| bodies(&c));
+        let complete = !(more || choice.open) && all.iter().all(|c| bodies(&c));
+        let mut ends = vec![];
+        let (first, risk) = (self.steps.len(), self.risks.len());
         let activation = self.activation();
         for (i, c) in all.iter().filter(bodies).enumerate().take(ALTERNATIVES) {
             let label = match &c.def.class {
@@ -197,7 +242,7 @@ impl<'a> Engine<'a, '_, '_> {
                 )?;
                 Ok(())
             })?;
-            throws &= end.fails();
+            ends.push(end);
             out = Some(match out {
                 Some(old) => old.join(value),
                 None => value,
@@ -210,7 +255,14 @@ impl<'a> Engine<'a, '_, '_> {
                 branch: ALTERNATIVES + i,
                 of: 0,
             });
-            if let Some(value) = self.global(call, path, &inner)? {
+            let before = self.path.clone();
+            let mut value = None;
+            let end = self.arm(&before, fresh, |e| {
+                value = e.global(call, path, &inner)?;
+                Ok(())
+            })?;
+            ends.push(end);
+            if let Some(value) = value {
                 out = Some(match out {
                     Some(old) => old.join(value),
                     None => value,
@@ -230,7 +282,14 @@ impl<'a> Engine<'a, '_, '_> {
                 None => value,
             });
         }
-        Ok((out.unwrap_or_else(|| call.opaque()), throws))
+        let fails = complete && !ends.is_empty() && ends.iter().all(Path::fails);
+        let end = fails.then(
+            || match ends.iter().all(|end| self.stuck(end, first, risk)) {
+                true => Fate::Never,
+                false => Fate::Rejects,
+            },
+        );
+        Ok((out.unwrap_or_else(|| call.opaque()), end))
     }
 
     /// The receiver has a declared type without an implementation of its own.
@@ -247,7 +306,8 @@ impl<'a> Engine<'a, '_, '_> {
         if found.is_empty() {
             if named {
                 if let Some(kind) = self.spelled(call) {
-                    return self.effectful(call, &kind, "call spelling model", cx);
+                    let model = (kind.as_str(), call.name.as_str());
+                    return self.effectful(call, model, "call spelling model", cx);
                 }
             }
             return self.unresolved(call, "no implementation found for the declared type", cx);

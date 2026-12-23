@@ -220,8 +220,19 @@ impl<'a> Engine<'a, '_, '_> {
 }
 
 impl<'a> Engine<'a, '_, '_> {
-    /// `new Headers(init)`: a copy with names in lower case.
-    pub(super) fn headers_of(&mut self, init: Option<&Arg<'a>>, id: String) -> Arg<'a> {
+    /// `new Headers(init)` runs the getters of the given object first.
+    pub(super) fn headers_by(&mut self, call: &Call<'a>, cx: &Cx) -> Result<Arg<'a>> {
+        let init = match call.arg(0) {
+            Some(init) => Some(self.settled(call, init, None, cx)?),
+            None => None,
+        };
+        let id = format!("{}:{}::headers", call.link.at(), call.link.column);
+        Ok(self.headers_of(init.as_ref(), id))
+    }
+
+    /// A copy with names in lower case. The platform sends the values of names
+    /// that only differ in case together.
+    fn headers_of(&mut self, init: Option<&Arg<'a>>, id: String) -> Arg<'a> {
         let own = self.shape();
         let none = Arg::new(Val::Undefined);
         let init = init.unwrap_or(&none);
@@ -243,14 +254,18 @@ impl<'a> Engine<'a, '_, '_> {
                     if !init.exact || from.is_doubted(&name) {
                         own.doubt(&to);
                     }
-                    own.put(to, value.unwrap_or_else(Arg::unknown));
+                    let value = value.unwrap_or_else(Arg::unknown);
+                    own.put(to.clone(), together(own.prop(&to), value));
                 }
                 own.mix(init.fresh.iter().cloned());
             }
             (_, Some(pairs)) => {
                 for (name, value) in pairs {
                     match name {
-                        Val::Str(name) => own.put(name.to_ascii_lowercase().into(), value),
+                        Val::Str(name) => {
+                            let to: Rc<str> = name.to_ascii_lowercase().into();
+                            own.put(to.clone(), together(own.prop(&to), value));
+                        }
                         _ => own.publish(),
                     }
                 }
@@ -283,7 +298,10 @@ impl<'a> Engine<'a, '_, '_> {
         if call.name == "get" {
             self.builtin(call, Method::Read, "mutation.collection", cx)?;
             let value = name.map_or_else(Arg::unknown, |name| known(shape, &name));
-            return Ok(value);
+            return Ok(match value.missing() {
+                Some(true) => Arg::new(Val::Null),
+                _ => value,
+            });
         }
         if !matches!(call.name.as_str(), "set" | "append" | "delete") {
             return self.builtin(call, Method::Read, "mutation.collection", cx);
@@ -302,19 +320,25 @@ impl<'a> Engine<'a, '_, '_> {
             (Some(name), action) => {
                 let old = known(shape, &name);
                 if action == "append" && old.missing() != Some(true) {
-                    // Both texts are sent.
-                    value.fresh.extend(old.sources());
-                    let fixed = old.constant() && value.constant();
-                    value.val = match fixed {
-                        true => Val::Object(Kind::Builtin),
-                        false => Val::Unknown,
-                    };
+                    value = together(Some(old), value);
                 }
                 shape.write(name, value, certain);
             }
         }
         self.builtin(call, Method::Collection, "mutation.collection", cx)
     }
+}
+
+/// The text of a header that has got two values. Both are sent.
+fn together<'a>(old: Option<Arg<'a>>, value: Arg<'a>) -> Arg<'a> {
+    let Some(old) = old else { return value };
+    let mut value = value;
+    value.val = match old.constant() && value.constant() {
+        true => Val::Object(Kind::Builtin),
+        false => Val::Unknown,
+    };
+    value.fresh.extend(old.sources());
+    value
 }
 
 /// What the platform reads from the options of a request, in the order of Node.

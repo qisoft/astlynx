@@ -265,8 +265,27 @@ pub(super) fn hands_back(path: &str) -> bool {
 
 /// The call creates memory that other calls can write.
 pub(super) fn buffer(path: &str) -> bool {
-    let typed = path.ends_with("Array") && path != "Array";
-    typed || path == "DataView" || path.starts_with("Buffer.alloc")
+    let whole = |name: &str| typed(name) || matches!(name, "DataView" | "ArrayBuffer");
+    let made = path.split_once('.');
+    whole(path)
+        || made.is_some_and(|(name, by)| typed(name) && matches!(by, "from" | "of"))
+        || ["Buffer.alloc", "Buffer.from", "Buffer.concat"]
+            .iter()
+            .any(|p| path.starts_with(p))
+}
+
+/// A list of numbers in such memory.
+pub(super) fn typed(path: &str) -> bool {
+    path.ends_with("Array") && path != "Array" && !path.contains('.')
+}
+
+/// The method always fails on a list that is frozen or sealed.
+pub(super) fn resizes(method: &str, args: usize, list: &super::shape::Shape) -> bool {
+    match method {
+        "push" | "unshift" if args > 0 => list.is_sealed(),
+        "push" | "unshift" | "pop" | "shift" | "splice" => list.is_frozen(),
+        _ => false,
+    }
 }
 
 /// Functions that run a callback later.

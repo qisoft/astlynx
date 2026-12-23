@@ -163,7 +163,7 @@ pub(crate) enum Kind<'a> {
     Array(Rc<Shape<'a>>),
     Map(Rc<Shape<'a>>),
     Set(Rc<Shape<'a>>),
-    /// The value it fulfills with.
+    /// The value it fulfills with, or the reason if it certainly rejects.
     Promise(Rc<Arg<'a>>, Fate),
     /// The flag marks a declared type. A subclass may be behind it. An
     /// instance that the walk has created comes with its fields.
@@ -215,8 +215,12 @@ impl<'a> Kind<'a> {
             _ => self.items(),
         }
     }
-    fn with(&self, shape: Rc<Shape<'a>>) -> Self {
+    /// The same kind of object with these properties or items.
+    pub fn with(&self, shape: Rc<Shape<'a>>) -> Self {
         match self {
+            Kind::Instance(class, open, Some(_)) => {
+                Kind::Instance(class.clone(), *open, Some(shape))
+            }
             Kind::Array(_) => Kind::Array(shape),
             Kind::Map(_) => Kind::Map(shape),
             Kind::Set(_) => Kind::Set(shape),
@@ -737,11 +741,16 @@ impl<'a> Arg<'a> {
         let promise = |a: &Self| matches!(a.val, Val::Object(Kind::Promise(..)));
         if promise(&self) || promise(&other) {
             let ((a, x), (b, y)) = (settled(&self), settled(&other));
+            let value = match (x == Fate::Rejects, y == Fate::Rejects) {
+                (true, false) => b,
+                (false, true) => a,
+                _ => a.join(b),
+            };
             return Self {
                 exact: false,
                 home: self.home.max(other.home),
                 fresh: self.fresh,
-                ..Self::new(Val::Object(Kind::Promise(Rc::new(a.join(b)), x.join(y))))
+                ..Self::new(Val::Object(Kind::Promise(Rc::new(value), x.join(y))))
             };
         }
         let absent = |a: &Self| matches!(a.val, Val::Undefined | Val::Null);

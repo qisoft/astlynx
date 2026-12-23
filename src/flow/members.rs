@@ -257,6 +257,8 @@ impl<'a> Engine<'a, '_, '_> {
         );
         let next = match shared {
             true => None,
+            // Its method shows again. It is not followed here.
+            false if self.shares(&class, name) => Some(Arg::unknown()),
             false => Some(Arg::new(Val::Undefined)),
         };
         if let Some(old) = old {
@@ -267,6 +269,25 @@ impl<'a> Engine<'a, '_, '_> {
             // A copy of the object does not get it at all.
             state.doubt(name);
         }
+    }
+
+    /// A class or one of its bases has a method or an accessor with the name,
+    /// also if a field hides it.
+    fn shares(&mut self, class: &Rc<ClassRef<'a>>, name: &str) -> bool {
+        let mut class = class.clone();
+        for _ in 0..8 {
+            let shared = class.class.body.body.iter().any(|item| {
+                matches!(item, ClassElement::MethodDefinition(m)
+                    if !m.r#static && class.unit.key(&m.key) == name)
+            });
+            match self.superclass(&class).map(|base| base.val) {
+                _ if shared => return true,
+                Some(Val::Class(next)) => class = next,
+                Some(_) => return true,
+                None => return false,
+            }
+        }
+        true
     }
 
     /// Other code can reach the object. It may change everything in it.
@@ -486,8 +507,12 @@ impl<'a> Engine<'a, '_, '_> {
         let known = |v: &Arg| matches!(v.val, Val::Object(_) | Val::Func(_) | Val::Any(_));
         let member = self.class_member(class, name, false);
         let method = matches!(member, Some(Member::Method(..)));
+        // A definite null is a value as well. Only the declaration has code.
+        let gone = |v: &Arg| matches!(v.val, Val::Undefined | Val::Null);
         let held = match held {
-            Some(value) if own && (known(&value) || method) => return attached(value, object),
+            Some(value) if own && (known(&value) || method || gone(&value)) => {
+                return attached(value, object)
+            }
             // Other code may have replaced it.
             Some(value) if object.home == Home::Local && known(&value) => {
                 return attached(value, object).join(Arg::stored(part.id, part.home));
@@ -514,7 +539,12 @@ impl<'a> Engine<'a, '_, '_> {
             }
             Some(Member::Property(owner, p)) => {
                 if let Some(def) = field(&owner, p) {
-                    return self.method_of(def, object, class);
+                    let declared = self.method_of(def, object, class);
+                    // Something else has taken its place.
+                    return match first {
+                        Some(other) => declared.join(other).join(Arg::unknown()),
+                        None => declared,
+                    };
                 }
                 let kind = p.type_annotation.as_ref().map_or(Kind::Unknown, |t| {
                     self.type_kind(&owner.unit, &t.type_annotation)
@@ -673,7 +703,8 @@ pub(super) fn own_member<'a>(
 ) -> Option<Member<'a>> {
     let unit = &class.unit;
     let mut declared = None;
-    let mut other = None;
+    // The last definition counts. An accessor and a method replace each other.
+    let (mut plain, mut get, mut set, mut field) = (None, None, None, None);
     for item in &class.class.body.body {
         match item {
             ClassElement::MethodDefinition(m)
@@ -683,24 +714,34 @@ pub(super) fn own_member<'a>(
                     continue;
                 }
                 let found = Member::Method(method(class, m), m.kind);
-                if (m.kind == MethodDefinitionKind::Set) != setter {
-                    other = Some(found);
+                if m.value.body.is_none() {
+                    let wanted = (m.kind == MethodDefinitionKind::Set) == setter;
+                    if wanted || declared.is_none() {
+                        declared = Some(found);
+                    }
                     continue;
                 }
-                if m.value.body.is_some() {
-                    return Some(found);
+                match m.kind {
+                    MethodDefinitionKind::Get => (get, plain) = (Some(found), None),
+                    MethodDefinitionKind::Set => (set, plain) = (Some(found), None),
+                    _ => (plain, get, set) = (Some(found), None, None),
                 }
-                declared = Some(found);
             }
             ClassElement::PropertyDefinition(p)
                 if p.r#static == statics && unit.key(&p.key) == name =>
             {
-                return Some(Member::Property(class.clone(), p));
+                field = Some(Member::Property(class.clone(), p));
             }
             _ => {}
         }
     }
-    if declared.is_none() && other.is_none() && !statics {
+    let accessor = match setter {
+        true => set.or(get),
+        false => get.or(set),
+    };
+    // A field belongs to the object itself and hides what the class shares.
+    let found = field.or(plain).or(accessor).or(declared);
+    if found.is_none() && !statics {
         let ctor = constructor(class);
         let params = ctor.map(|ctor| ctor.call.params());
         for p in params.iter().flat_map(|p| &p.items) {
@@ -713,7 +754,7 @@ pub(super) fn own_member<'a>(
             }
         }
     }
-    declared.or(other)
+    found
 }
 
 /// The member at this position is static.

@@ -38,7 +38,7 @@ jobs:
           python3 scripts/comprehension.py
       - name: Check engineering decisions without model calls
         run: |
-          npm install --prefix "$RUNNER_TEMP/decisions" esbuild@0.28.2
+          npm install --prefix "$RUNNER_TEMP/decisions" esbuild@0.28.2 typescript@5.9.3
           DECISION_TOOLS="$RUNNER_TEMP/decisions" python3 -m unittest discover -s scripts -p 'test_decision_benchmark.py'
           python3 scripts/decision_tasks.py --tools "$RUNNER_TEMP/decisions" --projects orders
           python3 scripts/decision_pairs.py

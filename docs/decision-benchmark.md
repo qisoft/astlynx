@@ -92,6 +92,7 @@ All of these were made after the development baseline and before any confirmatio
 - An unbounded label of a semantic pair needs a program that repeats the effect. Returned callbacks are called for it.
 - A pair counts as silent when an incomplete or missing summary says nothing about an effect. It used to be read as a claim of none.
 - d09 now looks for a stored row of the losing call. An edit that stores first and checks later had passed. h12 checks keys that differ only in type, as its prompt demands, again without showing a candidate. Both have a mutant that proves the check.
+- d05 now checks the events, the audit rows and the types of every exported function around the change. An edit that dropped one of these effects or changed another signature had passed. d07 reads the key the way the platform does, so it no longer depends on the case of the name or the kind of the headers object.
 - Results are split at line feeds only, and one that cannot be read counts as a crash of the edited code.
 - d07 now repeats a charge whose first request ended in a timeout. An edit that remembers its key only after a success had passed, although it charges twice. A mutant proves the check.
 - Output of edited code that is no text no longer counts as a broken tool. A source line behind a cut that falls between two lines is not counted.

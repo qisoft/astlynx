@@ -1,6 +1,7 @@
 //! Loops: how often a round runs and what the next one starts with.
 use super::{
     control::{Exit, ROUND},
+    walk::Use,
     *,
 };
 
@@ -213,32 +214,51 @@ impl<'a> Engine<'a, '_, '_> {
             fresh: list.sources(),
             ..Round::default()
         };
+        let given = all.clone();
+        if waits {
+            // An object with a `then` method settles like a promise.
+            let settled = |e: &mut Self| {
+                let all = all.iter().cloned();
+                let all = all.map(|item| e.awaited(f, item, left.span(), Use::Awaited, cx));
+                all.collect::<Result<Vec<_>>>()
+            };
+            all = self.quietly(settled)?;
+        }
         // The items of a plain list can be promises. No round gets past one that
         // does not fulfill.
         let ends = |a: &Arg| matches!(a.fate(), Fate::Rejects | Fate::Never);
         let end = all.iter().position(ends).filter(|_| waits);
         all.truncate(end.map_or(all.len(), |end| end + 1));
         let reached = &all[..end.unwrap_or(all.len())];
-        let reached = reached.iter().cloned().reduce(Arg::join);
+        let mut reached: Vec<_> = reached.iter().cloned().map(promise::flat).collect();
+        let last = self.last_round(f, (left, body), &reached, cx, at)?;
+        if let Some((round, _)) = &last {
+            all.truncate(round + 1);
+            reached.truncate(round + 1);
+        }
+        let reached = reached.into_iter().reduce(Arg::join);
+        let leaves = last.map(|(_, exits)| exits);
         self.repeat(f, cx, round, |e, cx| {
             let mut item = item;
             if waits {
-                e.arrives(all.first().unwrap_or(&item), cx);
+                let first = given.first().unwrap_or(&item).clone();
+                item = e.awaited(f, first, left.span(), Use::Awaited, cx)?;
+                e.arrives(&item, cx);
                 if e.path.dead {
                     return Ok(());
                 }
-                item = promise::flat(reached.unwrap_or(item));
+                item = promise::flat(item);
             }
-            match left {
-                ForStatementLeft::VariableDeclaration(d) => {
-                    if let Some(d) = d.declarations.first() {
-                        e.bind(f, &d.id, Some(item), cx)?
-                    }
-                }
-                _ => e.assign(f, left.to_assignment_target(), item, "mutation.assign", cx)?,
-            }
+            e.take(f, left, reached.unwrap_or(item), cx)?;
             if !waits || all.len() < 2 {
-                return e.statement(f, body, cx);
+                e.statement(f, body, cx)?;
+                if let Some(exits) = leaves {
+                    let mut now = std::mem::take(&mut e.path.exits);
+                    now.retain(|exit| !e.next_round(exit, at));
+                    now.extend(exits);
+                    (e.path.dead, e.path.exits) = (true, now);
+                }
+                return Ok(());
             }
             let before = e.path.clone();
             let mut end = e.arm(&before, &BTreeSet::new(), |e| e.statement(f, body, cx))?;
@@ -246,10 +266,17 @@ impl<'a> Engine<'a, '_, '_> {
             // Nobody takes what is behind the round that ends the loop.
             let early = end.leaves();
             e.adopt(end);
-            for item in all[1..].iter().filter(|_| !(early && cx.caught)) {
+            let rest = given[..all.len()].iter().skip(1);
+            for item in rest.filter(|_| !(early && cx.caught)) {
                 if !e.path.dead {
-                    e.arrives(item, cx);
+                    let item = e.awaited(f, item.clone(), left.span(), Use::Awaited, cx)?;
+                    e.arrives(&item, cx);
                 }
+            }
+            if let Some(exits) = leaves.filter(|_| !e.path.dead) {
+                e.path.dead = true;
+                e.path.exits.extend(exits);
+                return Ok(());
             }
             match all.last().map(Arg::fate) {
                 _ if e.path.dead => {}
@@ -259,6 +286,70 @@ impl<'a> Engine<'a, '_, '_> {
             }
             Ok(())
         })
+    }
+
+    /// The variable of a loop gets an item.
+    fn take(
+        &mut self,
+        f: &Rc<Frame<'a>>,
+        left: &'a ForStatementLeft<'a>,
+        item: Arg<'a>,
+        cx: &Cx,
+    ) -> Result<()> {
+        match left {
+            ForStatementLeft::VariableDeclaration(d) => match d.declarations.first() {
+                Some(d) => self.bind(f, &d.id, Some(item), cx),
+                None => Ok(()),
+            },
+            _ => self.assign(f, left.to_assignment_target(), item, "mutation.assign", cx),
+        }
+    }
+
+    /// The first round over known items that always leaves the loop, and how.
+    fn last_round(
+        &mut self,
+        f: &Rc<Frame<'a>>,
+        (left, body): (&'a ForStatementLeft<'a>, &'a Statement<'a>),
+        items: &[Arg<'a>],
+        cx: &Cx,
+        at: u32,
+    ) -> Result<Option<(usize, BTreeSet<Exit>)>> {
+        /// Later rounds are not looked at one by one.
+        const ROUNDS: usize = 8;
+        let exits = |kind: &AstKind| {
+            matches!(
+                kind,
+                AstKind::ReturnStatement(_)
+                    | AstKind::BreakStatement(_)
+                    | AstKind::ThrowStatement(_)
+                    | AstKind::ContinueStatement(_)
+            )
+        };
+        let mut nodes = f.unit.sem.nodes().iter().map(|n| n.kind());
+        let exits = nodes.any(|k| exits(&k) && body.span().contains_inclusive(k.span()));
+        if self.path.dead || self.silent > 1 || !exits {
+            return Ok(None);
+        }
+        for (round, item) in items.iter().enumerate().take(ROUNDS) {
+            let count = f.returns.borrow().len();
+            let binds = self.snapshot(f);
+            let walked = self.quietly(|e| {
+                e.again(|e| {
+                    let before = e.path.clone();
+                    e.arm(&before, &BTreeSet::new(), |e| {
+                        e.take(f, left, item.clone(), cx)?;
+                        e.statement(f, body, cx)
+                    })
+                })
+            });
+            f.returns.borrow_mut().truncate(count);
+            self.swap(f, binds);
+            let end = walked?;
+            if end.dead && !end.exits.iter().any(|exit| self.next_round(exit, at)) {
+                return Ok(Some((round, end.exits)));
+            }
+        }
+        Ok(None)
     }
 
     /// A loop waits for this item of its list.

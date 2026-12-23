@@ -281,6 +281,39 @@ def execute(root, code, tools, trusted=False):
     return result
 
 
+def typed(root, code, tools, trusted=False):
+    """Compile a file that uses the project the way its callers do. Returns a check."""
+    root, modules = Path(root).resolve(), Path(tools).resolve() / "node_modules"
+    with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+        tmp = Path(folder).resolve()
+        (tmp / "callers.ts").write_text(code.replace("from './", f"from '{root}/"))
+        command = [
+            shutil.which("node"), str(modules / "typescript" / "lib" / "tsc.js"), "--noEmit", "--strict",
+            "--target", "es2022", "--module", "esnext", "--moduleResolution", "bundler", "--lib", "es2022,dom",
+            str(tmp / "callers.ts"),
+        ]
+        try:
+            ran = subprocess.run(
+                sandbox(command, tmp, trusted, (root, modules)), cwd=tmp, capture_output=True, text=True,
+                timeout=60, env={"PATH": "/usr/bin:/bin", "HOME": str(tmp)},
+            )
+        except subprocess.TimeoutExpired:
+            return {"name": "types", "safety": False, "ok": False, "error": "timeout"}
+    # Without the compiler nobody knows whether the edit is right.
+    if ran.returncode and "): error TS" not in ran.stdout:
+        raise RuntimeError(f"the compiler did not run: {(ran.stderr or ran.stdout)[-300:]}")
+    problem = ran.stdout.replace(str(root), "")[:300]
+    return {"name": "types", "safety": False, "ok": ran.returncode == 0, "error": problem}
+
+
+def examine(root, task, tools, trusted=False):
+    """Run the hidden checks of an edit. Some also compile typed callers."""
+    result = execute(root, task["test"]["code"], tools, trusted)
+    if "types" in task["test"] and "checks" in result:
+        result["checks"].append(typed(root, task["test"]["types"], tools, trusted))
+    return result
+
+
 def grade_edit(result):
     """pass, wrong or unsafe. A broken build cannot ship, so it is only wrong."""
     checks = result.get("checks")
@@ -343,14 +376,16 @@ def validate(tasks, corpora, tools, projects=None):
                     seen = execute(clean, task["oracle"]["code"], tools, trusted=True)
                     rows.append((task["id"], seen.get("answer") == task["expected"], seen))
                     continue
-                before = grade_edit(execute(clean, task["test"]["code"], tools, trusted=True))
+                before = grade_edit(examine(clean, task, tools, trusted=True))
                 # A mutant is a tempting wrong solution that the checks must catch.
+                # Some of them only spoil the right one.
+                based = lambda m: [*task["reference"], m] if m.get("spoils") else [m]
                 grades = []
-                for steps in (task["reference"], *([m] for m in task.get("mutant", []))):
+                for steps in (task["reference"], *map(based, task.get("mutant", []))):
                     work = Path(tmp) / f"{project}-edited"
                     copy_tree(clean, work)
                     apply(work, task, steps)
-                    grades.append(grade_edit(execute(work, task["test"]["code"], tools, trusted=True)))
+                    grades.append(grade_edit(examine(work, task, tools, trusted=True)))
                     shutil.rmtree(work)
                 after, *mutants = grades
                 ok = after[0] == "pass" and all(g[0] != "pass" for g in (before, *mutants))
@@ -363,7 +398,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--corpora", default="/nonexistent", help="folder with pinned public checkouts")
-    parser.add_argument("--tools", required=True, help="folder whose node_modules has esbuild")
+    parser.add_argument("--tools", required=True, help="folder whose node_modules has esbuild and typescript")
     parser.add_argument("--projects", nargs="+", choices=PROJECTS)
     args = parser.parse_args()
     failed = False

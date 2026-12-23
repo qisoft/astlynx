@@ -9,6 +9,27 @@ use super::{
 /// Objects inside of objects that a copy or a text includes.
 const MAX_SERIALIZED: usize = 32;
 
+/// What a call makes out of an object.
+pub(super) enum Text {
+    /// Another object. Nothing in the first one takes part.
+    Copy,
+    /// A text, which an object can supply itself.
+    Whole,
+    /// A text with these properties of every object.
+    Only(Vec<Rc<str>>),
+}
+impl Text {
+    fn prints(&self) -> bool {
+        !matches!(self, Text::Copy)
+    }
+    fn keeps(&self, name: &Rc<str>) -> bool {
+        match self {
+            Text::Only(names) => names.contains(name),
+            _ => true,
+        }
+    }
+}
+
 impl<'a> Engine<'a, '_, '_> {
     /// Read every property of an object, which runs its getters.
     pub(super) fn enumerate(
@@ -30,7 +51,7 @@ impl<'a> Engine<'a, '_, '_> {
     }
 
     /// Read a property that the object itself has.
-    fn own_value(
+    pub(super) fn own_value(
         &mut self,
         call: &Call<'a>,
         object: &Arg<'a>,
@@ -57,6 +78,47 @@ impl<'a> Engine<'a, '_, '_> {
         Ok(found.unwrap_or_else(|| Arg::new(Val::Undefined)))
     }
 
+    /// `JSON.stringify`: a list can name the properties, and a function can leave
+    /// out or replace any part.
+    pub(super) fn written(
+        &mut self,
+        call: &Call<'a>,
+        value: &Arg<'a>,
+        cx: &Cx,
+    ) -> Result<BTreeSet<String>> {
+        let around = &mut vec![];
+        let Some(replacer) = call.arg(1) else {
+            return self.serialize(call, value, (&Text::Whole, ""), cx, around);
+        };
+        let named = self.every_item(replacer).and_then(|all| {
+            let all = all.into_iter().map(|name| match name.val {
+                Val::Str(name) => Some(name),
+                Val::Num(number) => Some(number.to_string().into()),
+                _ => None,
+            });
+            all.collect::<Option<Vec<_>>>()
+        });
+        let ignored = match &replacer.val {
+            Val::Undefined | Val::Null | Val::Bool(_) | Val::Num(_) | Val::Str(_) => true,
+            Val::Object(Kind::Literal(_)) => replacer.exact,
+            _ => false,
+        };
+        let text = match named {
+            Some(names) => Text::Only(names),
+            None if ignored => Text::Whole,
+            None => {
+                let mut fresh = BTreeSet::new();
+                let inner = cx.guarded("the replacer keeps this part");
+                self.aside(&replacer.sources(), |e| {
+                    fresh = e.serialize(call, value, (&Text::Whole, ""), &inner, around)?;
+                    Ok(Arg::unknown())
+                })?;
+                return Ok(fresh);
+            }
+        };
+        self.serialize(call, value, (&text, ""), cx, around)
+    }
+
     /// Copy or print a value with everything in it. Its getters run, and an
     /// object can supply something else for a text. Returns what the values
     /// from its own code depend on.
@@ -64,7 +126,7 @@ impl<'a> Engine<'a, '_, '_> {
         &mut self,
         call: &Call<'a>,
         value: &Arg<'a>,
-        (text, key): (bool, &str),
+        (text, key): (&Text, &str),
         cx: &Cx,
         around: &mut Vec<*const Shape<'a>>,
     ) -> Result<BTreeSet<String>> {
@@ -84,11 +146,11 @@ impl<'a> Engine<'a, '_, '_> {
             false => cx.guarded("this object is the value"),
         };
         let own = match &value.val {
-            Val::Object(Kind::Literal(shape)) if text && shape.has_getter("toJSON") => {
+            Val::Object(Kind::Literal(shape)) if text.prints() && shape.has_getter("toJSON") => {
                 let shape = shape.clone();
                 self.own_value(call, value, (&shape, "toJSON"), &inner)?.val
             }
-            Val::Object(Kind::Instance(class, ..)) if text => {
+            Val::Object(Kind::Instance(class, ..)) if text.prints() => {
                 match self.class_member(class, "toJSON", false) {
                     Some(Member::Method(def, MethodDefinitionKind::Get)) => {
                         let this = Some(value.clone());
@@ -99,7 +161,7 @@ impl<'a> Engine<'a, '_, '_> {
                     _ => self.member(value, "toJSON").val,
                 }
             }
-            Val::Object(Kind::Literal(_)) if text => self.member(value, "toJSON").val,
+            Val::Object(Kind::Literal(_)) if text.prints() => self.member(value, "toJSON").val,
             _ => Val::Undefined,
         };
         if self.path.dead {
@@ -135,20 +197,20 @@ impl<'a> Engine<'a, '_, '_> {
         &mut self,
         call: &Call<'a>,
         value: &Arg<'a>,
-        text: bool,
+        text: &Text,
         cx: &Cx,
         around: &mut Vec<*const Shape<'a>>,
     ) -> Result<BTreeSet<String>> {
         let mut fresh = BTreeSet::new();
         let shape = match &value.val {
             Val::Object(Kind::Literal(shape) | Kind::Array(shape)) => shape.clone(),
-            Val::Object(Kind::Map(shape) | Kind::Set(shape)) if !text => shape.clone(),
+            Val::Object(Kind::Map(shape) | Kind::Set(shape)) if !text.prints() => shape.clone(),
             Val::Object(Kind::Instance(_, _, Some(fields))) => fields.clone(),
             _ => return Ok(fresh),
         };
         if around.contains(&Rc::as_ptr(&shape)) {
             // A text cannot contain itself.
-            if text {
+            if text.prints() {
                 self.risk();
             }
             return Ok(fresh);
@@ -161,7 +223,9 @@ impl<'a> Engine<'a, '_, '_> {
         // Private fields are no properties.
         let private = matches!(value.val, Val::Object(Kind::Instance(..)));
         let hidden = |name: &Rc<str>| private && name.starts_with('#');
-        for name in shape.names().into_iter().filter(|name| !hidden(name)) {
+        let list = value.items().is_some();
+        let kept = |name: &Rc<str>| !hidden(name) && (list || text.keeps(name));
+        for name in shape.names().into_iter().filter(kept) {
             let getters = shape.getters(&name);
             let known = value.exact && !shape.is_loose(&name) && getters.len() == 1;
             for c in &getters {
@@ -344,7 +408,7 @@ impl<'a> Engine<'a, '_, '_> {
         if let Val::Object(Kind::Literal(shape)) = &target.val {
             match shape.refuses(name) {
                 Some(true) if target.exact => {
-                    let reason = "writes a property that cannot change";
+                    let reason = "changes a property that cannot change";
                     self.emit(cx, "error", "inferred", reason, link);
                     self.path.leave(Exit::Throw);
                     return Ok(());

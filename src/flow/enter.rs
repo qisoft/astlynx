@@ -244,10 +244,19 @@ impl<'a> Engine<'a, '_, '_> {
         let key = signature(def, scope.as_ref(), this.as_ref(), args, state);
         // Decisions of a repeated call are made anew.
         let mut shift = 0;
-        let outcome = match key.as_ref().and_then(|k| self.memo.get(k)).cloned() {
+        let known = key.as_ref().and_then(|k| self.memo.get(k)).cloned();
+        let taken = known.as_ref().map_or(0, |known| known.ids.len());
+        if self.activations.saturating_add(taken) > MAX_ACTIVATIONS {
+            // Repeated calls of repeated calls multiply their decisions.
+            self.limited = true;
+            self.overlaps = around;
+            self.emit(cx, "dispatch", "unknown", "analysis depth limit", link);
+            return Ok(Arg::unknown());
+        }
+        let outcome = match known {
             Some(known) => {
                 shift = self.activations + 1 - known.ids.start;
-                self.activations += known.ids.len();
+                self.activations += taken;
                 self.recall(&known);
                 known
             }

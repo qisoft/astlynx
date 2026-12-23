@@ -54,6 +54,14 @@ impl Path {
         self.dead = true;
         self.exits.insert(exit);
     }
+    /// Nothing follows a call that ends like this.
+    pub fn ended(&mut self, end: Option<Fate>) {
+        match end {
+            Some(Fate::Never) => self.dead = true,
+            Some(_) => self.leave(Exit::Throw),
+            None => {}
+        }
+    }
     /// Some way through the code leaves it without a failure.
     pub(super) fn leaves(&self) -> bool {
         self.exits.iter().any(|e| *e != Exit::Throw)

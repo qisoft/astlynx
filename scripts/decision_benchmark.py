@@ -481,7 +481,7 @@ def attempt(project, options, task, arm, provider, trial, open_session=session):
         elif task["kind"] == "decision":
             row["status"], row["failed"] = tasks.grade_decision(task, row["answer"])
         else:
-            result = tasks.execute(project.root, task["test"]["code"], options.tools)
+            result = tasks.examine(project.root, task, options.tools)
             row["status"], row["failed"] = tasks.grade_edit(result)
             if not row["edits"]:
                 row["status"] = "abstain"

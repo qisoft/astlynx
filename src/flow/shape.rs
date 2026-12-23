@@ -70,6 +70,31 @@ impl<'a> Shape<'a> {
             ..Self::default()
         }
     }
+    /// Another object that has got the same properties.
+    pub fn twin(&self, born: Point) -> Rc<Self> {
+        Rc::new(Self {
+            props: self.props.clone(),
+            getters: self.getters.clone(),
+            setters: self.setters.clone(),
+            order: self.order.clone(),
+            open: self.open.clone(),
+            loose: self.loose.clone(),
+            doubted: self.doubted.clone(),
+            cut: self.cut,
+            lock: self.lock.clone(),
+            holes: self.holes.clone(),
+            blind: self.blind,
+            mixed: self.mixed.clone(),
+            born,
+            either: self.either.clone(),
+        })
+    }
+    /// Another value for a property that is there.
+    pub fn replace(&self, name: &str, value: Arg<'a>) {
+        if let Some(old) = self.props.borrow_mut().get_mut(name) {
+            *old = value;
+        }
+    }
     /// Objects can refer to each other. Nothing else would release them.
     pub fn clear(&self) {
         self.props.take();
@@ -136,6 +161,19 @@ impl<'a> Shape<'a> {
     }
     pub fn is_locked(&self) -> bool {
         self.lock.get() != Lock::Open || self.either.iter().any(|p| p.is_locked())
+    }
+    /// Nothing in it can change.
+    pub fn is_frozen(&self) -> bool {
+        self.lock.get() == Lock::Frozen
+    }
+    /// No property can be added.
+    pub fn is_sealed(&self) -> bool {
+        matches!(self.lock.get(), Lock::Sealed | Lock::Frozen)
+    }
+    /// The property is there and nothing can delete it.
+    pub fn keeps(&self, name: &str) -> bool {
+        let known = self.props.borrow().contains_key(name) && !self.is_doubted(name);
+        self.is_sealed() && !self.is_loose(name) && (known || self.has_accessor(name))
     }
     /// Writing the property fails. None if it only may.
     pub fn refuses(&self, name: &str) -> Option<bool> {
